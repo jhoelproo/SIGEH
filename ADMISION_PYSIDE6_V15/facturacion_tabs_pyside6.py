@@ -91,6 +91,7 @@ from openpyxl.styles import Font as XLFont, Alignment as XLAlignment, Border as 
 # el subconjunto de Tk/ttkbootstrap utilizado por la aplicación sobre widgets Qt.
 try:
     from . import qt_compat
+    from . import derivaciones_gineco
     from .qt_compat import (
         tk, ttk, tb, messagebox, Toplevel, filedialog, simpledialog, TBDateEntry,
         PRIMARY, SECONDARY, SUCCESS, INFO, WARNING, DANGER, LIGHT, DARK,
@@ -98,6 +99,7 @@ try:
     )
 except ImportError:  # Ejecución directa del entrypoint standalone.
     import qt_compat
+    import derivaciones_gineco
     from qt_compat import (
         tk, ttk, tb, messagebox, Toplevel, filedialog, simpledialog, TBDateEntry,
         PRIMARY, SECONDARY, SUCCESS, INFO, WARNING, DANGER, LIGHT, DARK,
@@ -1588,6 +1590,8 @@ class DatabaseManager:
     def _init_db(self):
         result = migrate_database(self.db_name, self.backup_manager, APP_LOG)
         journal_mode = prepare_sqlite_database(self.db_name)
+        with self._connect() as conn:
+            derivaciones_gineco.preparar_bandeja(conn)
         APP_LOG.info("Base de datos lista en esquema v%s: %s", self.SCHEMA_VERSION, result)
         APP_LOG.info(
             "SQLite local privado preparado journal_mode=%s busy_timeout_ms=5000",
@@ -2454,9 +2458,20 @@ class DatabaseManager:
                 actor_role=self.session_context.role,
                 session_id=self.session_context.session_id,
             )
+            derivaciones_gineco.encolar(conn, atencion_id, hoja, datos)
             conn.commit()
             self._emit_contract_event("attention_created", event_ref)
             return atencion_id
+
+    def derivada_a_gineco(self, atencion_id):
+        with closing(self._connect()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM gineco_envio WHERE visita=?", (atencion_id,)
+            ).fetchone() is not None
+
+    def enviar_derivaciones_pendientes(self):
+        with closing(self._connect()) as conn:
+            return derivaciones_gineco.entregar_pendientes(conn)
 
     def obtener_revision_nss_atencion(self, atencion_id):
         with closing(self._connect()) as conn:
@@ -6354,6 +6369,9 @@ class App:
         self.lbl_sexo_f.pack(side="left", padx=(0, 10))
 
         self.check_embarazada = tb.Checkbutton(sexo_frame, text="Embarazada", variable=self.var_embarazada, bootstyle=INFO)
+        self.var_ginecologia = tk.BooleanVar(value=False)
+        self.check_ginecologia = tb.Checkbutton(
+            sexo_frame, text="Ginecología", variable=self.var_ginecologia, bootstyle=INFO)
 
         self.var_sexo.trace_add("write", lambda *args: self.actualizar_embarazada())
         self.var_embarazada.trace_add("write", lambda *args: self.actualizar_embarazada())
@@ -6521,6 +6539,7 @@ class App:
         self._output_payloads = {}
         self._output_inflight = set()
         self._output_lock = threading.Lock()
+        self._envio_gineco = None
 
         self.menu_contextual = tk.Menu(self.root, tearoff=0)
         self.menu_contextual.add_command(label="Copiar", command=self._copiar)
@@ -6579,6 +6598,7 @@ class App:
             self._summary_after_id = self.root.after(1800, self._programar_refresco_resumen_en_vivo)
             self._date_after_id = self.root.after(1000, self._actualizar_fecha_actual)
             self.root.after(2200, self._avisar_trabajos_salida_pendientes)
+            self.root.after(1000, self._sincronizar_ginecologia)
             self.root.after(2600, self._retry_excel_export_jobs)
         except Exception:
             pass
@@ -10182,13 +10202,35 @@ class App:
         if len(current) > max_len:
             entry.delete(max_len, tk.END)
 
+    def _sincronizar_ginecologia(self):
+        if self._shutdown_complete:
+            return
+        if self._envio_gineco is None or not self._envio_gineco.is_alive():
+            self._envio_gineco = self._start_worker(self._entregar_ginecologia, name="envio-ginecologia")
+        self.root.after(5000, self._sincronizar_ginecologia)
+
+    def _entregar_ginecologia(self):
+        try:
+            if self.db.enviar_derivaciones_pendientes():
+                self._post_to_ui(lambda: self.set_status("Admisiones entregadas a Ginecología.", "ok"))
+        except ValueError:
+            self._post_to_ui(lambda: self.set_status(
+                "Envío pendiente a Ginecología. Vincula esta PC de Admisión.", "warning"))
+        except (OSError, sqlite3.Error):
+            self._post_to_ui(lambda: self.set_status(
+                "Envío a Ginecología pendiente. Se reintentará automáticamente.", "warning"))
+
     def actualizar_embarazada(self):
         try:
             es_femenino = (self.var_sexo.get() == "Femenino")
             if es_femenino:
+                if not self.check_ginecologia.winfo_ismapped():
+                    self.check_ginecologia.pack(side="left", padx=(10, 0))
                 if not self.check_embarazada.winfo_ismapped():
                     self.check_embarazada.pack(side="left", padx=(10, 0))
             else:
+                self.check_ginecologia.pack_forget()
+                self.var_ginecologia.set(False)
                 if self.check_embarazada.winfo_ismapped():
                     self.check_embarazada.pack_forget()
                 self.var_embarazada.set(False)
@@ -10196,7 +10238,9 @@ class App:
             pass
 
     def determinar_hoja(self):
-        if self.var_sexo.get() == "Femenino" and self.var_embarazada.get():
+        if self.var_sexo.get() == "Femenino" and (
+            self.var_embarazada.get() or self.var_ginecologia.get()
+        ):
             return "GINECOLOGIA"
 
         try:
@@ -10674,6 +10718,7 @@ class App:
                 "nss":         self.entry_nss.get(),
                 "sexo":        self.var_sexo.get(),
                 "embarazada":  self.var_embarazada.get(),
+                "ginecologia": self.var_ginecologia.get(),
                 "urgencia":    self.var_urgencia.get(),
                 "hoja":        self.determinar_hoja() or "GENERAL",
                 "_widget_foco": widget_con_foco,
@@ -10702,6 +10747,7 @@ class App:
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
             self.var_sexo.set(form.get("sexo") or "Femenino")
             self.var_embarazada.set(form.get("embarazada", False))
+            self.var_ginecologia.set(form.get("ginecologia", False))
             self.var_urgencia.set(form.get("urgencia", False))
 
             self._restore_all_styles()
@@ -10761,6 +10807,7 @@ class App:
         self._local_patient_revision = 0
         self._final_revalidation_ready = False
         self.var_sexo.set("Femenino")
+        self.var_ginecologia.set(False)
         self.var_embarazada.set(False)
         try:
             self.var_urgencia.set(False)
@@ -10823,7 +10870,9 @@ class App:
             if not (cedula.isdigit() and len(cedula) == 11):
                 self._highlight_error(self.entry_cedula, "La cédula debe tener 11 dígitos.")
                 return None
-        elif not bool(self.app_settings.get("validation_allow_missing_cedula", True)):
+        elif not bool(self.app_settings.get("validation_allow_missing_cedula", True)) and not (
+            self.determinar_hoja() == "GINECOLOGIA"
+        ):
             self._highlight_error(self.entry_cedula, "La cédula es obligatoria según las preferencias actuales.")
             return None
 
@@ -11163,21 +11212,19 @@ class App:
         errores = {}
         trabajo = self.db.obtener_trabajo_salida(atencion_id) or {}
         output = None
+        derivada = hoja == "GINECOLOGIA" and self.db.derivada_a_gineco(atencion_id)
         should_print = self._should_print_immediate_attention(trabajo)
         try:
-            output = self._render_immediate_attention_pdf(
-                atencion_id,
-                hoja,
-                datos_pdf,
-                should_open=abrir_pdf_final,
-                should_print=should_print,
-                flow_started_at=flow_started_at,
-            )
-            opened = self._open_immediate_attention_pdf(output)
-            self._post_to_ui(
-                lambda result=output, was_opened=opened:
-                self._apply_immediate_pdf_open_result(result, was_opened)
-            )
+            if not derivada:
+                output = self._render_immediate_attention_pdf(
+                    atencion_id, hoja, datos_pdf, should_open=abrir_pdf_final,
+                    should_print=should_print, flow_started_at=flow_started_at,
+                )
+                opened = self._open_immediate_attention_pdf(output)
+                self._post_to_ui(
+                    lambda result=output, was_opened=opened:
+                    self._apply_immediate_pdf_open_result(result, was_opened)
+                )
         except Exception as exc:
             errores["PDF"] = str(exc)
             APP_LOG.exception("PDF_RENDER_ERROR attention_id=%s", atencion_id)
@@ -11255,6 +11302,7 @@ class App:
             "errores": errores,
             "trabajo": trabajo,
             "output_created": bool(output),
+            "derivada": derivada,
         }
         APP_LOG.info(
             "PDF_OUTPUT_JOB_DONE attention_id=%s elapsed_ms=%.1f thread=%s",
@@ -11289,7 +11337,10 @@ class App:
             self._dialogo_salida_pendiente(atencion_id, None, errores)
         elif trabajo.get("excel_estado") == "COMPLETADO":
             self.db.notify_detail_sheet_generated(atencion_id)
-            if trabajo.get("impresion_estado") == "ENVIADO_A_IMPRESORA":
+            if resultado.get("derivada"):
+                self._notify_embedded_visual_event("pdf_complete")
+                self.set_status(f"Atención #{atencion_id} registrada para Ginecología.", "ok")
+            elif trabajo.get("impresion_estado") == "ENVIADO_A_IMPRESORA":
                 self.set_status("Hoja enviada a la impresora correctamente.", "ok")
             else:
                 self.set_status(
@@ -11533,7 +11584,9 @@ class App:
             else:
                 msg = "¿Guardar esta atención y actualizar el listado?"
 
-            if bool(self.app_settings.get("validation_confirm_before_generate", True)):
+            if hoja == "GINECOLOGIA":
+                msg += "\n\nLa visita se enviará a Ginecología en cuanto haya conexión."
+            if hoja == "GINECOLOGIA" or bool(self.app_settings.get("validation_confirm_before_generate", True)):
                 if not messagebox.askyesno("Confirmación", msg):
                     return
 
