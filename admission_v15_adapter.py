@@ -2217,7 +2217,7 @@ class _HybridDatabaseProxy:
     }
     _write_prefixes = (
         "guardar_", "actualizar_", "borrar_", "eliminar_", "reemplazar_",
-        "normalizar_", "resolver_", "restaurar_", "registrar_", "limpiar_",
+        "normalizar_", "resolver_", "restaurar_", "registrar_", "limpiar_", "reenviar_",
     )
     _history_methods: ClassVar[set[str]] = {
         "listar_atenciones",

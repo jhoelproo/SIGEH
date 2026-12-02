@@ -14,7 +14,8 @@ from tests import test_billing_consistency_postgres as pg
 server = pg.server
 
 
-def test_patient_edit_updates_master_and_recent_attention(demographic_database):
+@pytest.mark.parametrize("prefix", ["", "RN- "])
+def test_patient_edit_updates_master_and_recent_attention(demographic_database, prefix):
     patient_id, attention_id, session, source = (str(uuid4()) for _ in range(4))
     with demographic_database() as con:
         con.execute(
@@ -32,7 +33,7 @@ def test_patient_edit_updates_master_and_recent_attention(demographic_database):
                 patient_id,
                 json.dumps(
                     {
-                        "name": "ORIGINAL",
+                        "name": prefix + "ORIGINAL",
                         "age": 42,
                         "generation": 99,
                         "turn_id": 99,
@@ -59,7 +60,7 @@ def test_patient_edit_updates_master_and_recent_attention(demographic_database):
     assert result["corrected_attentions"] == 1
     with demographic_database() as con:
         row = con.execute("SELECT * FROM admission_attention_projection").fetchone()
-        assert row["patient_name"] == "CORREGIDO"
+        assert row["patient_name"] == prefix + "CORREGIDO"
         assert row["latest_payload_json"]["age"] == 42
         assert row["latest_payload_json"]["generation"] == row["generation"] == 3
         assert row["latest_payload_json"]["turn_id"] == row["turn_id"] == 10
@@ -236,3 +237,26 @@ def test_demographics_inclusive_seven_days_and_identity(demographic_database):
             con.execute("SELECT patient_name FROM recibos").fetchone()["patient_name"]
             == "ORIGINAL"
         )
+
+
+def test_rn_attention_keeps_mother_name_in_central_autocomplete(demographic_database):
+    from patient_directory import upsert_patient_from_attention_connection
+
+    identity = str(uuid4())
+    with demographic_database() as con:
+        upsert_patient_from_attention_connection(
+            con, global_patient_id=identity, source_instance_id="QA",
+            legacy_patient_id=None, patient_name="RN- MADRE CENTRAL",
+            cedula="00100000011", nss="001002003", phone="8095550101",
+            address="CALLE DEMO", nationality="DOMINICANA", ars="HUMANO",
+            server_revision=1,
+        )
+    with demographic_database() as con:
+        row = con.execute(
+            "SELECT patient_name,phone,address,nationality FROM admission_patient_directory WHERE global_patient_id=%s",
+            (identity,),
+        ).fetchone()
+        assert dict(row) == {
+            "patient_name": "MADRE CENTRAL", "phone": "8095550101",
+            "address": "CALLE DEMO", "nationality": "DOMINICANA",
+        }

@@ -34,8 +34,8 @@ def cola(monkeypatch):
     monkeypatch.setenv("GINECO_TOKEN_ADMISION", "estacion-ficticia")
     with closing(sqlite3.connect(":memory:")) as db:
         db.executescript("""
-            create table atenciones(id integer primary key, estado text);
-            insert into atenciones values(1,'ACTIVA'),(2,'ANULADA');
+            create table atenciones(id integer primary key, estado text, hoja text default 'GINECOLOGIA');
+            insert into atenciones(id,estado) values(1,'ACTIVA'),(2,'ANULADA');
         """)
         enlace.preparar_bandeja(db)
         enlace.preparar_bandeja(db)
@@ -190,8 +190,8 @@ def test_dos_visitas_se_entregan_con_la_conexion_real_de_sigeh(tmp_path, monkeyp
     monkeypatch.setenv("GINECO_TOKEN_ADMISION", "QA")
     with closing(connect_local_sqlite(tmp_path / "varias.db", operation="qa")) as db:
         db.executescript("""
-            create table atenciones(id integer primary key, estado text);
-            insert into atenciones values(1,'ACTIVA'),(2,'ACTIVA');
+            create table atenciones(id integer primary key, estado text, hoja text default 'GINECOLOGIA');
+            insert into atenciones(id,estado) values(1,'ACTIVA'),(2,'ACTIVA');
         """)
         enlace.preparar_bandeja(db)
         for visita in (1, 2):

@@ -1,7 +1,20 @@
 """Bounded demographic correction using the canonical patient identity."""
 
 import json
+import re
 from uuid import NAMESPACE_URL, uuid5
+
+
+def patient_autocomplete_name(name):
+    value = re.sub(r"^\s*RN\s*[-–—:]\s*", "", str(name or ""), flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def attention_display_name(name):
+    value = str(name or "").strip()
+    if re.match(r"^RN\s*[-–—:]", value, flags=re.IGNORECASE):
+        return "RN- " + patient_autocomplete_name(value)
+    return value
 
 
 ATTENTION_DEMOGRAPHIC_FIELDS = {
@@ -144,7 +157,12 @@ def _correct_snapshot(connection, row, patient, edited_at, *, attention_patch=No
             event["origin_username" if key == "admission_username" else key] = row[key]
     _apply_authoritative_fields(payload, row)
     previous_coverage = (payload.get("ars"), payload.get("nss"))
+    newborn = attention_display_name(payload.get("name")).startswith("RN- ")
     payload.update(demographic_patch(patient))
+    if newborn:
+        payload["name"] = attention_display_name(
+            "RN- " + patient_autocomplete_name(payload["name"])
+        )
     payload.update(attention_patch or {})
     event["operational_session_id"] = _snapshot_session(connection, event, row)
     payload["operational_session_id"] = event["operational_session_id"]

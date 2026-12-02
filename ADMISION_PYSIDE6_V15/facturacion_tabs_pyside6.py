@@ -693,10 +693,7 @@ DEFAULT_APP_SETTINGS = {
     "validation_warn_duplicate_turno": True,
 
     # Preferencias de recién nacido
-    "rn_strip_db": True,
-    "rn_show_pdf": True,
     "rn_warn": True,
-    "rn_format_display": "RN- NOMBRE DE LA MADRE",
 
     # Preferencias visuales avanzadas
     "button_size": "Normal",
@@ -966,9 +963,9 @@ def formatear_nss_para_pdf(nss: str, ars: str) -> str:
 
 
 def limpiar_nombre_rn_para_db(nombre: str) -> str:
-    txt = str(nombre or "").strip()
-    txt = re.sub(r"^\s*RN\s*[-–—:]\s*", "", txt, flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", txt).strip()
+    from admission_demographics import patient_autocomplete_name
+
+    return patient_autocomplete_name(nombre)
 
 
 def nombre_tiene_prefijo_rn(nombre: str) -> bool:
@@ -2233,7 +2230,7 @@ class DatabaseManager:
         cedula_clean = re.sub(r"\D", "", cedula)
         telefono = (datos.get("Teléfono", "") or "").strip()
         telefono_clean = re.sub(r"\D", "", telefono)
-        nombre = (datos.get("Nombre", "") or "").strip() or "SIN NOMBRE"
+        nombre = limpiar_nombre_rn_para_db(datos.get("Nombre", "")) or "SIN NOMBRE"
         nombre_clean = normalizar_nombre_clave(nombre)
         cedula_valida = is_valid_cedula_key(cedula_clean)
         nss_valido = is_valid_nss_key(nss_clean)
@@ -2428,6 +2425,9 @@ class DatabaseManager:
         return event_hash
 
     def guardar_atencion(self, datos, hoja, turno_cfg=None):
+        from admission_demographics import attention_display_name
+
+        datos = {**datos, "Nombre": attention_display_name(datos.get("Nombre"))}
         administrative_override = bool((turno_cfg or {}).get("administrative_override"))
         if not turno_cfg or (
             not administrative_override and not turno_config_es_vigente(turno_cfg)
@@ -2589,6 +2589,30 @@ class DatabaseManager:
             return derivaciones_gineco.entregar_pendientes(
                 conn, puede_entregar=puede_entregar
             )
+
+    def reenviar_a_ginecologia(self, atencion_id, *, preferencias, usuario="", global_attention_id=""):
+        modo = derivaciones_gineco.modo_efectivo(preferencias)
+        if not derivaciones_gineco.requiere_envio(modo):
+            raise ValueError("Habilita el envío a Ginecología y selecciona un modo con envío.")
+        with closing(self._connect()) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM atenciones WHERE id=?", (int(atencion_id),)).fetchone()
+            if row is None:
+                raise ValueError("No se encontró la atención seleccionada.")
+            if global_attention_id and str(dict(row).get("global_attention_id") or "") != global_attention_id:
+                raise ValueError("La identidad local no coincide con la atención seleccionada. Actualice el historial.")
+            if row["estado"] != "ACTIVA" or row["hoja"] != "GINECOLOGIA":
+                raise ValueError("Seleccione una atención activa de Ginecología.")
+            datos = App._snapshot_a_datos(None, dict(row))
+            datos[derivaciones_gineco.PREFERENCIA] = modo
+            derivaciones_gineco.encolar(conn, int(atencion_id), row["hoja"], datos)
+            self._registrar_auditoria_conn(
+                conn, int(atencion_id), "REENVIO_GINECOLOGIA",
+                "Reenvío solicitado desde el historial", usuario or self.session_context.audit_actor,
+                {}, {"hoja": row["hoja"]}, self.session_context.role,
+            )
+        return True
 
     def obtener_revision_nss_atencion(self, atencion_id):
         with closing(self._connect()) as conn:
@@ -3768,7 +3792,9 @@ class DatabaseManager:
         correction_reason = str(motivo or "").strip()
         if len(correction_reason) < 5:
             raise ValueError("Debe indicar un motivo de rectificación de al menos 5 caracteres.")
-        nombre = (nuevos.get("Nombre") or "").strip()
+        from admission_demographics import attention_display_name
+
+        nombre = attention_display_name(nuevos.get("Nombre"))
         fecha = (nuevos.get("Fecha") or "").strip()
         hora = (nuevos.get("Hora") or "").strip()
         hoja = (nuevos.get("Hoja") or "").strip().upper()
@@ -3929,7 +3955,7 @@ class DatabaseManager:
                     WHERE id=?
                     """,
                     (
-                        nombre,
+                        limpiar_nombre_rn_para_db(nombre),
                         cedula_clean if is_valid_cedula_key(cedula_clean) else None,
                         telefono_db,
                         direccion,
@@ -3979,6 +4005,14 @@ class DatabaseManager:
                 session_id=self.session_context.session_id,
             )
 
+            if hoja != "GINECOLOGIA":
+                conn.execute("UPDATE gineco_envio SET sobre=NULL WHERE visita=?", (atencion_id,))
+            elif str(snapshot["hoja"] or "").upper() != "GINECOLOGIA":
+                modo = derivaciones_gineco.modo_efectivo(nuevos)
+                derivaciones_gineco.encolar(
+                    conn, atencion_id, hoja,
+                    {**nuevos, derivaciones_gineco.PREFERENCIA: modo},
+                )
             conn.commit()
             self._emit_contract_event("attention_updated", event_ref)
             return rowcount
@@ -12461,7 +12495,7 @@ class App:
             avisos.append("La ARS fue detectada como SIN SEGURO.")
 
         if bool(self.app_settings.get("rn_warn", True)) and nombre_tiene_prefijo_rn(nombre):
-            avisos.append("El nombre tiene prefijo RN-. Según preferencias, puede guardarse sin RN- en la base de datos.")
+            avisos.append("El historial y el PDF mostrarán RN- seguido del nombre de la madre. Autocompletar conservará el nombre de la madre.")
 
         if avisos:
             if not messagebox.askyesno("Revisión de datos", "Revise estos datos antes de continuar:\n\n- " + "\n- ".join(avisos) + "\n\n¿Desea continuar?"):
@@ -13338,9 +13372,6 @@ class App:
             datos_db = dict(datos)
             if hoja == "GINECOLOGIA":
                 datos_db[derivaciones_gineco.PREFERENCIA] = modo_gineco
-            if nombre_tiene_prefijo_rn(datos_db.get("Nombre", "")):
-                if bool(self.app_settings.get("rn_strip_db", True)):
-                    datos_db["Nombre"] = limpiar_nombre_rn_para_db(datos_db.get("Nombre", ""))
 
             self.set_status("Guardando atención en la base de datos...", "process")
             save_started = _time.perf_counter()
@@ -14007,6 +14038,10 @@ class App:
         tb.Button(frm_btn, text="📄  Abrir hoja", bootstyle=SUCCESS, command=lambda: self.ver_pdf_seleccionado(tree)).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_EDIT_RECORDS):
             tb.Button(frm_btn, text="🖉  Editar atención", bootstyle=SECONDARY, command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar)).pack(side="left", padx=4, ipady=4)
+            tb.Button(
+                frm_btn, text="Reenviar a Ginecología", bootstyle=SECONDARY,
+                command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
+            ).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_VOID_RECORDS):
             tb.Button(frm_btn, text="Anular seleccionado", bootstyle=DANGER, command=lambda: self.eliminar_atencion_seleccionada(tree, reordenar_ids=True, refrescar_callback=buscar)).pack(side="left", padx=4, ipady=4)
         tb.Button(frm_btn, text="🛡  Historial sin seguros", bootstyle=WARNING, command=self.abrir_historial_sin_seguros).pack(side="left", padx=4, ipady=4)
@@ -14133,6 +14168,10 @@ class App:
 
         if self._puede(CAP_EDIT_RECORDS):
             menu_historial.add_command(label="🖉 Editar atención", command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar))
+            menu_historial.add_command(
+                label="Reenviar a Ginecología",
+                command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
+            )
         if self._puede(CAP_EDIT_PATIENT):
             menu_historial.add_command(label="⚙ Editar datos del paciente", command=_editar_paciente_desde_historial)
         if self._puede(CAP_EDIT_RECORDS) or self._puede(CAP_EDIT_PATIENT):
@@ -14147,6 +14186,31 @@ class App:
 
         tree.bind("<Button-3>", _mostrar_menu_historial)
         tree.bind("<Double-1>", lambda e: self.ver_pdf_seleccionado(tree))
+
+    def reenviar_ginecologia_seleccionada(self, tree, rows=None):
+        if not self._exigir_permiso(CAP_EDIT_RECORDS, "reenviar a Ginecología"):
+            return
+        selected = tree.selection()
+        row = (rows or {}).get(selected[0]) if selected else None
+        if not selected or (rows is not None and row is None):
+            self._mostrar_dialogo_modal_unico("Ginecología", "Seleccione una atención.")
+            return
+        identity = int(row["id"] if row is not None else tree.item(selected[0], "values")[0])
+        global_id = str((row or {}).get("global_attention_id") or "")
+        preferences = dict(self.app_settings)
+        actor = self._actor_actual()
+
+        def completed(_result):
+            self._mostrar_notificacion("Reenvío a Ginecología pendiente de entrega.")
+
+        self._ejecutar_en_segundo_plano(
+            "Preparando reenvío a Ginecología…",
+            lambda: self.db.reenviar_a_ginecologia(
+                identity, preferencias=preferences, usuario=actor, global_attention_id=global_id,
+            ),
+            al_terminar=completed,
+            al_error=lambda error: self._mostrar_dialogo_modal_unico("Ginecología", str(error)),
+        )
 
     def cargar_tabla(self, tree, filtro):
         for i in tree.get_children():
@@ -14718,6 +14782,8 @@ class App:
                 "Teléfono": tel,
                 "Dirección": _get("Dirección"),
                 "Nacionalidad": _get("Nacionalidad"),
+                derivaciones_gineco.PREFERENCIA: derivaciones_gineco.modo_configurado(self.app_settings),
+                derivaciones_gineco.PREFERENCIA_ENVIO: derivaciones_gineco.envio_activo(self.app_settings),
             }
 
             motivo_rectificacion = simpledialog.askstring(
@@ -17086,10 +17152,7 @@ class App:
                 allow_phone_var = tk.BooleanVar(value=bool(pref.get("validation_allow_missing_phone", False)))
                 warn_dup_var = tk.BooleanVar(value=bool(pref.get("validation_warn_duplicate_turno", True)))
 
-                rn_strip_var = tk.BooleanVar(value=bool(pref.get("rn_strip_db", True)))
-                rn_show_pdf_var = tk.BooleanVar(value=bool(pref.get("rn_show_pdf", True)))
                 rn_warn_var = tk.BooleanVar(value=bool(pref.get("rn_warn", True)))
-                rn_format_var = tk.StringVar(value=pref.get("rn_format_display", "RN- NOMBRE DE LA MADRE"))
 
                 button_size_var = tk.StringVar(value=pref.get("button_size", "Normal"))
                 table_row_height_var = tk.StringVar(value=str(pref.get("table_row_height", 29)))
@@ -17178,10 +17241,9 @@ class App:
 
                 p_rn = tb.Frame(pref_nb, padding=14, style="Card.TFrame")
                 pref_nb.add(p_rn, text="Recién nacido")
-                tb.Checkbutton(p_rn, text="No guardar RN- en la base de datos", variable=rn_strip_var).grid(row=0, column=0, sticky="w", padx=6, pady=6)
-                tb.Checkbutton(p_rn, text="Mostrar RN- solo en el PDF", variable=rn_show_pdf_var).grid(row=1, column=0, sticky="w", padx=6, pady=6)
+                tb.Label(p_rn, text="Historial y PDF: RN- seguido del nombre de la madre.").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+                tb.Label(p_rn, text="Autocompletar utiliza la ficha de la madre.").grid(row=1, column=0, sticky="w", padx=6, pady=6)
                 tb.Checkbutton(p_rn, text="Mostrar aviso cuando el nombre tenga RN-", variable=rn_warn_var).grid(row=2, column=0, sticky="w", padx=6, pady=6)
-                add_labeled_combo(p_rn, 3, "Formato visual:", rn_format_var, ["RN- NOMBRE DE LA MADRE", "RN DE NOMBRE DE LA MADRE", "RECIÉN NACIDO DE NOMBRE"], 32)
 
                 p_visual = tb.Frame(pref_nb, padding=14, style="Card.TFrame")
                 pref_nb.add(p_visual, text="Visual")
@@ -17272,10 +17334,7 @@ class App:
                         "validation_allow_missing_phone": bool(allow_phone_var.get()),
                         "validation_warn_duplicate_turno": bool(warn_dup_var.get()),
 
-                        "rn_strip_db": bool(rn_strip_var.get()),
-                        "rn_show_pdf": bool(rn_show_pdf_var.get()),
                         "rn_warn": bool(rn_warn_var.get()),
-                        "rn_format_display": rn_format_var.get(),
 
                         "button_size": button_size_var.get(),
                         "table_row_height": _int_pref(table_row_height_var, 29, 20),

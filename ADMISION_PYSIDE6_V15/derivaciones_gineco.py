@@ -59,6 +59,8 @@ def preparar_bandeja(conn):
         conn.execute(
             "ALTER TABLE gineco_envio ADD COLUMN modo TEXT NOT NULL DEFAULT 'Solo enviar'"
         )
+    if "ultimo_sobre" not in columnas:
+        conn.execute("ALTER TABLE gineco_envio ADD COLUMN ultimo_sobre TEXT")
 
 
 def hora_de_llegada(datos):
@@ -75,8 +77,17 @@ def encolar(conn, visita, hoja, datos):
         return
     modo = modo_configurado(datos)
     sobre = crear_sobre(visita, datos) if requiere_envio(modo) else None
+    anterior = conn.execute(
+        "SELECT COALESCE(sobre,ultimo_sobre) FROM gineco_envio WHERE visita=?",
+        (visita,),
+    ).fetchone()
+    if sobre and anterior and anterior[0]:
+        payload = json.loads(sobre)
+        payload["id"] = json.loads(anterior[0])["id"]
+        sobre = json.dumps(payload, ensure_ascii=False)
     conn.execute(
-        "INSERT INTO gineco_envio(visita,sobre,modo) VALUES (?,?,?)",
+        """INSERT INTO gineco_envio(visita,sobre,modo) VALUES (?,?,?)
+           ON CONFLICT(visita) DO UPDATE SET sobre=excluded.sobre,modo=excluded.modo""",
         (visita, sobre, modo),
     )
 
@@ -140,14 +151,19 @@ def enviar(sobre):
 def entregar_pendientes(conn, entregar=enviar, *, puede_entregar=None):
     filas = conn.execute(
         """SELECT g.visita,g.sobre FROM gineco_envio g JOIN atenciones a ON a.id=g.visita
-           WHERE g.sobre IS NOT NULL AND a.estado='ACTIVA' ORDER BY g.visita LIMIT 50"""
+           WHERE g.sobre IS NOT NULL AND a.estado='ACTIVA' AND a.hoja='GINECOLOGIA'
+           ORDER BY g.visita LIMIT 50"""
     ).fetchall()
     entregadas = 0
     for visita, sobre in filas:
         if puede_entregar is not None and not puede_entregar():
             break
         entregar(sobre)
-        conn.execute("UPDATE gineco_envio SET sobre=NULL WHERE visita=?", (visita,))
+        conn.execute(
+            """UPDATE gineco_envio SET sobre=NULL,ultimo_sobre=?
+               WHERE visita=? AND sobre=?""",
+            (sobre, visita, sobre),
+        )
         conn.commit()
         entregadas += 1
     return entregadas

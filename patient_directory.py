@@ -731,6 +731,9 @@ def upsert_patient_from_attention_connection(
     server_revision: int,
 ) -> None:
     """Mantiene el directorio al materializar un evento de atención cloud."""
+    from admission_demographics import patient_autocomplete_name
+
+    patient_name = patient_autocomplete_name(patient_name)
     patient_uuid = _uuid_or_empty(global_patient_id)
     if not patient_uuid:
         return

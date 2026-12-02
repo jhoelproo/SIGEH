@@ -30,7 +30,7 @@ from admission_contract import (
     assess_coverage,
     normalize_service_type,
 )
-from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, restore_attention_demographics
+from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, patient_autocomplete_name, restore_attention_demographics
 from patient_directory import (
     POSTGRES_PATIENT_DIRECTORY_SCHEMA,
     upsert_patient_from_attention_connection,
@@ -3415,7 +3415,7 @@ class OfflineAdmissionStore:
                         con,
                         "pacientes",
                         {
-                            "nombre": str(payload.get("name") or "SIN NOMBRE"),
+                            "nombre": patient_autocomplete_name(payload.get("name")) or "SIN NOMBRE",
                             "sexo": str(payload.get("sex") or ""),
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
