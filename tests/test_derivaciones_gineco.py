@@ -587,6 +587,7 @@ def test_el_formulario_guarda_el_modo_configurado_al_confirmar(
         enlace.PREFERENCIA: modo,
         enlace.PREFERENCIA_ENVIO: activa,
         "validation_confirm_before_generate": confirmar,
+        "validation_warn_ars_sin_seguro": False,
     }
     app._final_revalidation_ready = True
     app._begin_sheet_operational_validation.return_value = False

@@ -1,0 +1,171 @@
+{
+  "version": "1.3.17",
+  "date": "2026-12-03",
+  "timezone": "America/La_Paz",
+  "baseline_commit": "1360ca0423c6b41ede047a2fc5ac576303ebe57d",
+  "regression": {
+    "status": "PASS",
+    "collected_nodes": 4261,
+    "verified_node_results": 4261,
+    "passed_nodes": 4260,
+    "failed": 0,
+    "errors": 0,
+    "skipped": [
+      {
+        "test": "tests.test_database_capacity_optimization_20260824.test_real_capacity_dry_run_preserves_operational_counts",
+        "reason": "explicit real PostgreSQL capacity integration test"
+      }
+    ],
+    "reported_cases": 4261,
+    "reported_passed_cases": 4260,
+    "pytest_reported_passed_subtests": 14,
+    "reports": [
+      "output/v1317-final-full-1.xml",
+      "output/v1317-workspace-isolated.xml",
+      "output/v1317-final-viewport-1.xml",
+      "output/v1317-final-viewport-10.xml",
+      "output/v1317-final-viewport-11.xml",
+      "output/v1317-final-viewport-12.xml",
+      "output/v1317-final-viewport-2.xml",
+      "output/v1317-final-viewport-3.xml",
+      "output/v1317-final-viewport-4.xml",
+      "output/v1317-final-viewport-5.xml",
+      "output/v1317-final-viewport-6.xml",
+      "output/v1317-final-viewport-7.xml",
+      "output/v1317-final-viewport-8.xml",
+      "output/v1317-final-viewport-9.xml",
+      "output/v1317-recovery-1.xml",
+      "output/v1317-recovery-2.xml",
+      "output/v1317-recovery-3.xml",
+      "output/v1317-recovery-4.xml"
+    ],
+    "execution_note": "All collected nodes verified against final JUnit reports; random UUID parameter IDs normalized without collapsing any distinct collected node. Aborted port-mismatch run and native Qt teardown crash run excluded. GUI workspace and viewport cases use fresh processes; remaining affected group rerun in four batches without changing assertions."
+  },
+  "focused_tests": {
+    "passed": 244,
+    "failed": 0,
+    "skipped": 0
+  },
+  "changed_logic_coverage": {
+    "files": {
+      "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py": {
+        "coverage": [
+          7,
+          7,
+          4,
+          4
+        ],
+        "missing_lines": [],
+        "missing_branches": []
+      },
+      "CALCULOS_QT.py": {
+        "coverage": [
+          45,
+          45,
+          14,
+          14
+        ],
+        "missing_lines": [],
+        "missing_branches": []
+      },
+      "admission_registration_confirmation.py": {
+        "coverage": [
+          25,
+          25,
+          14,
+          14
+        ],
+        "missing_lines": [],
+        "missing_branches": []
+      },
+      "startup_connection_recovery.py": {
+        "coverage": [
+          77,
+          77,
+          38,
+          38
+        ],
+        "missing_lines": [],
+        "missing_branches": []
+      }
+    },
+    "total": [
+      154,
+      154,
+      70,
+      70
+    ],
+    "complexity": {
+      "startup_connection_recovery.py:_error_chain": 4,
+      "startup_connection_recovery.py:_sqlstate": 3,
+      "startup_connection_recovery.py:_message_reason": 4,
+      "startup_connection_recovery.py:_terminal_reason": 7,
+      "startup_connection_recovery.py:_builtin_reason": 6,
+      "startup_connection_recovery.py:_transient_reason": 4,
+      "startup_connection_recovery.py:_failure_reason": 5,
+      "startup_connection_recovery.py:bootstrap_failure_details": 4,
+      "startup_connection_recovery.py:connection_retry_delay": 3,
+      "startup_connection_recovery.py:connection_failure_message": 2,
+      "admission_registration_confirmation.py:registration_warnings": 6,
+      "admission_registration_confirmation.py:registration_confirmation": 6,
+      "admission_registration_confirmation.py:needs_registration_confirmation": 4,
+      "CALCULOS_QT.py:request_database_retry": 4,
+      "CALCULOS_QT.py:_bootstrap_recovery_action": 5,
+      "CALCULOS_QT.py:main": 13,
+      "CALCULOS_QT.py:ApplicationBootstrapWorker": 3
+    }
+  },
+  "legacy_complexity": {
+    "CALCULOS_QT.py:request_database_retry:before": 1,
+    "CALCULOS_QT.py:main:before": 16,
+    "CALCULOS_QT.py:ApplicationBootstrapWorker:before": 3,
+    "CALCULOS_QT.py:ApplicationBootstrapWorker.run:before": 6,
+    "CALCULOS_QT.py:request_database_retry:after": 4,
+    "CALCULOS_QT.py:_bootstrap_recovery_action:after": 5,
+    "CALCULOS_QT.py:main:after": 13,
+    "CALCULOS_QT.py:ApplicationBootstrapWorker:after": 3,
+    "CALCULOS_QT.py:ApplicationBootstrapWorker.run:after": 7,
+    "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py:App.generar_pdf:before": 29,
+    "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py:App.run:before": 2,
+    "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py:App.generar_pdf:after": 29,
+    "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py:App.run:after": 2
+  },
+  "quality": {
+    "new_lint_findings": 0,
+    "new_type_findings": 0,
+    "new_bandit_findings": 0,
+    "new_duplicate_blocks": 0,
+    "strict_helper_types": "PASS",
+    "new_code_formatter": "PASS",
+    "whitespace_check": "PASS"
+  },
+  "build": {
+    "status": "PASS",
+    "log": "output/v1317-build-final.log",
+    "frozen_modules_matched": 16
+  },
+  "package": {
+    "status": "PASS",
+    "full_sha256": "c722fdfe2fbc35de85cafa194222c43b8314f20a93acc3d7dae93b079a0ed3a3",
+    "delta_sha256": "631cc746c8d4fc5967d94a5d2613960e7f8c549b34c9a65e7ff2d7769e54d282",
+    "delta_size": 20288758,
+    "files_verified": 1819,
+    "preserved_files_checked": 7,
+    "smoke_checks": 6,
+    "production_access": "read_only",
+    "production_checks": 3
+  },
+  "source_sha256": {
+    "CALCULOS_QT.py": "6b19af73df51d8732571a3e680e4087addd87a4ab640296b55c58cb195ba9667",
+    "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py": "6088ca7ef6d9c3216b8595f74ddcac187c73227736a0bb45781a4261ad70f209",
+    "startup_connection_recovery.py": "a6b219407bbb3e5efe08ce1759d73dda347ab144490c7411a00dbb980f168ba3",
+    "admission_registration_confirmation.py": "6cd2f49b18b238411dae5a10e1ff49f5f93740f9aaa7e9be7c37c2b952475eb7",
+    "sigeh_product.py": "e1d06843ed6bf6c197d3503b1c72db39365fdc259146784425475d6dc3228f73",
+    "version_config.json": "31d72a7b3b014e83097aeba7382579f3e513464e0c2d9865853b5e47392633a4"
+  },
+  "limitations": [
+    "Exact cause of connection loss on the affected hospital computer is not verified.",
+    "Valid database provisioning and existing offline authorization remain required.",
+    "Mass GUI regression uses process isolation to avoid accumulated native Qt state."
+  ]
+}

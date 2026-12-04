@@ -39304,6 +39304,7 @@ class ApplicationBootstrapWorker(QObject):
                     details="central_state_first;mirror_after_login",
                 ),
             )
+            self._check_cancelled()
             self.completed.emit(
                 ApplicationBootstrapResult(
                     central_online=True,
@@ -39314,13 +39315,21 @@ class ApplicationBootstrapWorker(QObject):
                 )
             )
         except Exception as exc:
-            code = (
-                "DB-PROD-CANCELLED"
-                if isinstance(exc, BootstrapCancelled)
-                else "DB-PROD-001"
-                if self._current_stage in {"DB_CONFIG_RESOLVED", "DB_NETWORK_PROBE"}
-                else "DB-PROD-002"
+            from startup_connection_recovery import bootstrap_failure_details
+
+            failure = bootstrap_failure_details(
+                exc, self._current_stage,
+                cancelled=isinstance(exc, BootstrapCancelled) or QThread.currentThread().isInterruptionRequested(),
             )
+            code = str(failure["code"])
+            if failure["retryable"]:
+                try:
+                    reset_database_pool()
+                except Exception as reset_error:
+                    write_main_app_log(
+                        "BOOT_POOL_RESET_FAILED", stage=self._current_stage,
+                        success=False, exception=reset_error,
+                    )
             write_main_app_log(
                 code,
                 stage=self._current_stage,
@@ -39329,7 +39338,7 @@ class ApplicationBootstrapWorker(QObject):
             )
             self.failed.emit(
                 {
-                    "code": code,
+                    **failure,
                     "stage": self._current_stage,
                     "exception_type": type(exc).__name__,
                     "exception_message": _sanitize_boot_log(exc),
@@ -40315,21 +40324,53 @@ def run_config_users_ui_check(output_path: str) -> int:
             os.environ["EMERGENCIAS_DATA_DIR"] = original_data_dir
 
 
-def request_database_retry(parent, error_code="DB-PROD-001") -> bool:
+def request_database_retry(
+    parent, error_code="DB-PROD-001", *, failure=None, retry_after_ms=None
+) -> bool:
+    from startup_connection_recovery import connection_failure_message
+
+    failure = dict(failure or {})
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Critical)
     box.setWindowTitle("Base de datos central")
-    box.setText(
-        "No fue posible conectar con la base de datos central de producción."
+    box.setText(connection_failure_message(failure))
+    information = "Puedes reintentar sin cerrar SIGEH."
+    if retry_after_ms is not None:
+        information += f" Reintentaremos automáticamente en {retry_after_ms / 1000:g} segundos."
+    box.setInformativeText(information)
+    box.setDetailedText(
+        f"Código técnico: {error_code}\nEtapa: {failure.get('stage', 'UNKNOWN')}\n"
+        f"Tipo: {failure.get('exception_type', 'Error')}\nRegistro: {MAIN_APP_LOG_PATH}"
     )
-    box.setInformativeText(
-        "Verifica la conexión a internet o red e inténtalo nuevamente.\n\n"
-        f"Código técnico: {error_code}"
-    )
-    retry_button = box.addButton("Reintentar", QMessageBox.AcceptRole)
+    retry_button = QPushButton("Reintentar", box)
+    box.addButton(retry_button, QMessageBox.AcceptRole)
     box.addButton("Cerrar", QMessageBox.RejectRole)
-    box.exec()
+    timer = QTimer(box)
+    timer.setSingleShot(True)
+    timer.timeout.connect(retry_button.click)
+    if retry_after_ms is not None:
+        timer.start(retry_after_ms)
+    try:
+        box.exec()
+    finally:
+        timer.stop()
     return box.clickedButton() is retry_button
+
+
+def _bootstrap_recovery_action(failure, attempt):
+    from startup_connection_recovery import connection_retry_delay
+
+    error_code = str(failure.get("code") or "DB-PROD-002")
+    if error_code == "DB-PROD-001":
+        device_id, _device_name = _local_device_identity()
+        if _OFFLINE_AUTH_CACHE.list_valid_usernames(device_id):
+            write_runtime_log("OFFLINE_MODE_ENTERED login cache disponible")
+            return "offline"
+    retry = request_database_retry(
+        None, error_code, failure=failure,
+        retry_after_ms=connection_retry_delay(failure, attempt),
+    )
+    return "retry" if retry else "close"
 
 
 def main():
@@ -40353,6 +40394,7 @@ def main():
         )
         return 1
 
+    connection_failures = 0
     while True:
         startup_action["value"] = "bootstrap central"
         result, failure = run_application_bootstrap()
@@ -40367,26 +40409,13 @@ def main():
         error_code = str(failure.get("code") or "DB-PROD-002")
         if error_code == "DB-PROD-CANCELLED":
             return 0
-        if error_code == "DB-PROD-001":
-            device_id, _device_name = _local_device_identity()
-            if _OFFLINE_AUTH_CACHE.list_valid_usernames(device_id):
-                CENTRAL_OFFLINE_BOOT = True
-                write_runtime_log("OFFLINE_MODE_ENTERED login cache disponible")
-                break
-            if not request_database_retry(None, error_code):
-                return 1
+        connection_failures += int(bool(failure.get("retryable")))
+        recovery = _bootstrap_recovery_action(failure, connection_failures)
+        if recovery == "offline":
+            CENTRAL_OFFLINE_BOOT = True
+            break
+        if recovery == "retry":
             continue
-        stage = str(failure.get("stage") or "UNKNOWN")
-        exception_type = str(failure.get("exception_type") or "Error")
-        QMessageBox.critical(
-            None,
-            "Base de datos central",
-            "La conexión fue establecida, pero no fue posible inicializar "
-            "los servicios de datos.\n\n"
-            f"Etapa: {stage}\nTipo: {exception_type}\n"
-            "Código técnico: DB-PROD-002\n\n"
-            f"Detalle completo: {MAIN_APP_LOG_PATH}",
-        )
         return 1
 
     startup_action["value"] = "login"

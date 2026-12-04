@@ -12401,6 +12401,8 @@ class App:
         self.entry_nombre.focus_set()
 
     def _validar_campos_o_alertar(self):
+        from admission_registration_confirmation import registration_warnings
+
         nombre = (self.entry_nombre.get() or "").strip()
         telefono = (self.entry_telefono.get() or "").strip()
         cedula = (self.entry_cedula.get() or "").strip()
@@ -12484,20 +12486,10 @@ class App:
             self._highlight_error(self.entry_edad, "Edad inválida para determinar la hoja.")
             return None
 
-        avisos = []
-        if bool(self.app_settings.get("validation_warn_nss_incomplete", True)):
-            nss_digits = re.sub(r"\D", "", nss)
-            if nss_digits and len(nss_digits) < 8:
-                avisos.append("El NSS parece incompleto o demasiado corto.")
-
-        ars_canon_tmp = normalizar_seguro(ars, nss)
-        if bool(self.app_settings.get("validation_warn_ars_sin_seguro", True)) and ars_canon_tmp == "SIN SEGURO":
-            avisos.append("La ARS fue detectada como SIN SEGURO.")
-
-        if bool(self.app_settings.get("rn_warn", True)) and nombre_tiene_prefijo_rn(nombre):
-            avisos.append("El historial y el PDF mostrarán RN- seguido del nombre de la madre. Autocompletar conservará el nombre de la madre.")
-
-        if avisos:
+        avisos = registration_warnings(
+            self.app_settings, nss, newborn=nombre_tiene_prefijo_rn(nombre)
+        )
+        if avisos and normalizar_seguro(ars, nss) != "SIN SEGURO":
             if not messagebox.askyesno("Revisión de datos", "Revise estos datos antes de continuar:\n\n- " + "\n- ".join(avisos) + "\n\n¿Desea continuar?"):
                 return None
 
@@ -13284,6 +13276,12 @@ class App:
         return config
 
     def generar_pdf(self):
+        from admission_registration_confirmation import (
+            needs_registration_confirmation,
+            registration_confirmation,
+            registration_warnings,
+        )
+
         salida_iniciada = False
         flow_started_at = _time.perf_counter()
         self._notify_embedded_visual_event("before_pdf")
@@ -13346,26 +13344,20 @@ class App:
                     return
                 datos.update(reingreso)
 
-            if datos.get("EsReingreso"):
-                msg = (
-                    "Se registrará un reingreso autorizado y se conservará la referencia "
-                    f"a la atención #{datos.get('AtencionOrigenId')}.\n\n¿Desea continuar?"
-                )
-            elif es_sin_seguro:
-                msg = (
-                    "Este paciente será registrado como SIN SEGURO.\n\n"
-                    "Se guardará en el historial sin seguro, se agregará al Excel "
-                    "y quedará disponible para facturación."
-                )
-            else:
-                msg = "¿Guardar esta atención y actualizar el listado?"
+            avisos = registration_warnings(
+                self.app_settings, datos.get("NSS") or "",
+                newborn=nombre_tiene_prefijo_rn(datos.get("Nombre")),
+            ) if es_sin_seguro else []
+            msg = registration_confirmation(datos, uninsured=es_sin_seguro, warnings=avisos)
 
             modo_gineco = derivaciones_gineco.modo_efectivo(self.app_settings)
             if hoja == "GINECOLOGIA" and derivaciones_gineco.requiere_envio(modo_gineco):
                 msg += "\n\nLa atención se enviará a Ginecología."
                 if not derivaciones_gineco.habilitada():
                     msg += " El envío quedará pendiente hasta vincular esta estación."
-            if bool(self.app_settings.get("validation_confirm_before_generate", True)):
+            if needs_registration_confirmation(
+                self.app_settings, uninsured=es_sin_seguro, warnings=avisos
+            ):
                 if not messagebox.askyesno("Confirmación", msg):
                     return
 
