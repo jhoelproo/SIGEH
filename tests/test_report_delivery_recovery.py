@@ -14,7 +14,12 @@ import billing_closure_recovery as recovery
 def test_bad_closure_does_not_discard_other_recoverable_turns(monkeypatch):
     monkeypatch.setattr(app, "db_connect", MagicMock())
     monkeypatch.setattr(
-        recovery, "pending_central_closures", lambda con: [{"turn": 1}, {"turn": 2}]
+        recovery,
+        "pending_central_closures",
+        lambda con: [
+            {"turn": 1, "needs_snapshot": True},
+            {"turn": 2, "needs_snapshot": True},
+        ],
     )
     monkeypatch.setattr(
         recovery,
@@ -27,10 +32,11 @@ def test_bad_closure_does_not_discard_other_recoverable_turns(monkeypatch):
     def capture(event, rows):
         if event.turn_id == 1:
             raise RuntimeError("synthetic failure")
+        return {"snapshot_created": False}
 
     monkeypatch.setattr(app, "capture_shift_closure_snapshot", capture)
     assert app.EmergencyWorkspacePage._prepare_committed_closures(None) == [
-        ("source", 2)
+        ("source", 2, False)
     ]
 
 

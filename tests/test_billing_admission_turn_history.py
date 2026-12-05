@@ -107,7 +107,7 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
         with patch.object(app, "db_connect", return_value=connection):
             service.get_operational_candidates(turn_filter="TODOS")
         sql, params = connection.calls[-1]
-        self.assertEqual(params[0:3], ("TODOS", "TODOS", "TODOS"))
+        self.assertEqual(params[0:3], ("TODOS", "TODOS", app.READINESS_READY))
         self.assertIn("FROM admission_operational_sessions", sql)
         self.assertIn("JOIN sigeh_product_state product", sql)
         self.assertIn("product.production_epoch_id=session.production_epoch_id", sql)
@@ -206,7 +206,8 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
         self.assertIn("PRIMARY_USER_HANDOFF", sql)
         self.assertIn("inheritance.attention_id IS NOT NULL", sql)
         self.assertNotIn(True, params)
-        self.assertIn("THEN 'HEREDADA'", sql)
+        self.assertIn("ELSE 'HEREDADA' END AS turn_scope", sql)
+        self.assertEqual(sql.count("FROM admission_operational_audit inherited_audit"), 1)
 
     def test_typed_validation_search_reuses_the_short_lived_queue_snapshot(self):
         row = _history_row(17)
@@ -232,6 +233,17 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
         self.assertEqual(len(typed), 1)
         self.assertEqual(len(connection.calls), 2)
         self.assertIn("AS snapshot_fingerprint", connection.calls[0][0])
+
+    def test_empty_validation_queue_is_reused_until_invalidated(self):
+        connection = _Connection()
+        with patch.object(app, "db_connect", return_value=connection):
+            self.assertEqual(app.load_admission_validation_attentions(), [])
+            calls = len(connection.calls)
+            self.assertEqual(app.load_admission_validation_attentions(), [])
+            self.assertEqual(len(connection.calls), calls)
+            app.invalidate_admission_validation_cache()
+            self.assertEqual(app.load_admission_validation_attentions(), [])
+            self.assertGreater(len(connection.calls), calls)
 
     def test_history_is_visible_to_billing_roles_but_access_matrix_decides_use(self):
         for role in (

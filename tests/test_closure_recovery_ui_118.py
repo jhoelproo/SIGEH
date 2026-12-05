@@ -84,10 +84,11 @@ def test_recovery_queues_once_and_emits_all_committed_results():
     app.EmergencyWorkspacePage._recover_committed_closures(workspace)
     assert coordinator.submit_background.call_count == 1
     app.EmergencyWorkspacePage._finish_committed_closures(
-        workspace, [("source", 1), ("source", 2)]
+        workspace, [("source", 1, False), ("source", 2, True)]
     )
     assert not workspace._closure_recovery_busy
     assert workspace.shift_closure_ready.emit.call_count == 2
+    workspace.projection_changed.emit.assert_called_once()
 
 
 def test_recovery_failure_releases_busy_guard(monkeypatch):
@@ -132,7 +133,9 @@ def test_preparation_captures_central_records_before_signaling(monkeypatch):
     connection = MagicMock()
     monkeypatch.setattr(app, "db_connect", lambda: connection)
     monkeypatch.setattr(
-        recovery, "pending_central_closures", lambda con: [{"turn_id": 4}]
+        recovery,
+        "pending_central_closures",
+        lambda con: [{"turn_id": 4, "needs_snapshot": True}],
     )
     event = SimpleNamespace(source_instance_id="central", turn_id=4)
     monkeypatch.setattr(recovery, "closure_from_interval", lambda row: event)
@@ -140,12 +143,42 @@ def test_preparation_captures_central_records_before_signaling(monkeypatch):
     monkeypatch.setattr(
         recovery, "closed_turn_attentions", lambda con, closure: records
     )
-    capture = Mock()
+    capture = Mock(return_value={"snapshot_created": True})
     monkeypatch.setattr(app, "capture_shift_closure_snapshot", capture)
     assert app.EmergencyWorkspacePage._prepare_committed_closures(
         SimpleNamespace()
-    ) == [("central", 4)]
+    ) == [("central", 4, True)]
     capture.assert_called_once_with(event, records)
+
+
+def test_report_recovery_with_existing_snapshot_skips_reads_and_projection_refresh(
+    monkeypatch,
+):
+    import billing_closure_recovery as recovery
+
+    connect = MagicMock()
+    read_records = Mock()
+    capture = Mock()
+    monkeypatch.setattr(app, "db_connect", connect)
+    monkeypatch.setattr(
+        recovery, "pending_central_closures", lambda con: [{"needs_snapshot": False}]
+    )
+    monkeypatch.setattr(
+        recovery,
+        "closure_from_interval",
+        lambda row: SimpleNamespace(source_instance_id="central", turn_id=4),
+    )
+    monkeypatch.setattr(recovery, "closed_turn_attentions", read_records)
+    monkeypatch.setattr(app, "capture_shift_closure_snapshot", capture)
+    workspace = SimpleNamespace(shift_closure_ready=Mock(), projection_changed=Mock())
+    recovered = app.EmergencyWorkspacePage._prepare_committed_closures(workspace)
+    app.EmergencyWorkspacePage._finish_committed_closures(workspace, recovered)
+
+    connect.assert_called_once()
+    read_records.assert_not_called()
+    capture.assert_not_called()
+    workspace.shift_closure_ready.emit.assert_called_once_with("central", 4)
+    workspace.projection_changed.emit.assert_not_called()
 
 
 def test_finished_report_schedules_next_without_losing_queue(monkeypatch):

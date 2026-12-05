@@ -6277,8 +6277,7 @@ class BillingAdmissionQueryService:
                           p.origin_device_id,p.device_local_sequence,
                           p.operational_session_id,p.generation,
                           CASE WHEN p.turn_id=cs.turn_id THEN 'TURNO ACTUAL'
-                               WHEN {inherited_scope} THEN 'HEREDADA'
-                               ELSE 'HISTÓRICO' END AS turn_scope,
+                               ELSE 'HEREDADA' END AS turn_scope,
                           cs.turn_id AS processing_turn_id
                    FROM admission_attention_projection p
                    JOIN current_shift cs
@@ -6289,16 +6288,8 @@ class BillingAdmissionQueryService:
                     AND inheritance.turno_origen_id=p.turn_id
                     AND inheritance.estado='PENDIENTE'
                    WHERE (
-                           (%s='TODOS' AND (
-                               p.turn_id=cs.turn_id
-                               OR {inherited_scope}
-                           ))
-                        OR (%s='ACTUAL' AND p.turn_id=cs.turn_id)
-                        OR (%s='HEREDADO' AND {inherited_scope})
-                     )
-                     AND (
-                          p.turn_id=cs.turn_id
-                          OR {inherited_scope}
+                           (%s IN ('ACTUAL','TODOS') AND p.turn_id=cs.turn_id)
+                        OR (%s IN ('HEREDADO','TODOS') AND {inherited_scope})
                      )
                      AND p.readiness=%s
                      AND {ars_exclusion}
@@ -6345,7 +6336,7 @@ class BillingAdmissionQueryService:
                             COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT) DESC
                    LIMIT %s OFFSET %s""",
                 (
-                    turn_filter, turn_filter, turn_filter,
+                    turn_filter, turn_filter,
                     READINESS_READY,
                     bool(allow_uninsured), COVERAGE_UNINSURED_DECLARED,
                     str(session_id or ""),
@@ -6969,12 +6960,12 @@ def load_admission_validation_attentions(
         offset=offset,
     )
     search_text = str(identifier or "").strip()
-    cached_attentions: tuple[AdmissionAttention, ...] = ()
+    cached_attentions: tuple[AdmissionAttention, ...] | None = None
     with _ADMISSION_VALIDATION_CACHE_LOCK:
         cached = _ADMISSION_VALIDATION_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             cached_attentions = cached[1]
-    if cached_attentions:
+    if cached_attentions is not None:
         return _filter_cached_validation_attentions(cached_attentions, search_text)
 
     # The first search must also establish the short-lived queue snapshot.
@@ -31877,10 +31868,13 @@ class EmergencyWorkspacePage(QWidget):
         for row in pending:
             try:
                 event = closure_from_interval(dict(row))
-                with db_connect() as connection:
-                    attentions = closed_turn_attentions(connection, event)
-                capture_shift_closure_snapshot(event, attentions)
-                results.append((event.source_instance_id, event.turn_id))
+                snapshot_created = False
+                if row["needs_snapshot"]:
+                    with db_connect() as connection:
+                        attentions = closed_turn_attentions(connection, event)
+                    snapshot = capture_shift_closure_snapshot(event, attentions)
+                    snapshot_created = snapshot["snapshot_created"]
+                results.append((event.source_instance_id, event.turn_id, snapshot_created))
             except Exception as exc:
                 write_runtime_log(
                     f"Recuperación de cierre individual pendiente: {type(exc).__name__}"
@@ -31889,9 +31883,9 @@ class EmergencyWorkspacePage(QWidget):
 
     def _finish_committed_closures(self, results):
         self._closure_recovery_busy = False
-        for source, turn in results:
+        for source, turn, _snapshot_created in results:
             self.shift_closure_ready.emit(source, turn)
-        if results:
+        if any(snapshot_created for _, _, snapshot_created in results):
             self.projection_changed.emit({"event_type": "closures_recovered"})
 
     def _failed_committed_closures(self, code):

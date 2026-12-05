@@ -67,7 +67,8 @@ def closure_from_interval(row):
 def pending_central_closures(connection):
     return connection.execute(
         """SELECT i.*,s.operational_source_id,
-                  COALESCE(a.username,i.active_username) AS closed_by
+                  COALESCE(a.username,i.active_username) AS closed_by,
+                  c.snapshot_created_at IS NULL AS needs_snapshot
            FROM admission_operational_turn_intervals i
            JOIN admission_operational_sessions s USING(operational_session_id)
            JOIN sigeh_product_state product

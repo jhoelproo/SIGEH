@@ -126,6 +126,7 @@ def test_recovery_carries_pending_across_multiple_days_and_is_idempotent(
             )
             pending = pending_central_closures(con)
             assert len(pending) == 3
+            assert all(row["needs_snapshot"] for row in pending)
             if transition_type == "ADMIN_TURN_OVERRIDE":
                 for new_turn in ("same", "missing"):
                     con.execute("SAVEPOINT administrative_boundary")

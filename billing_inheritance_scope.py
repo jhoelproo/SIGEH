@@ -64,11 +64,11 @@ def inherited_attention_sql(
                                   AND inherited_audit.details_json->'result'->>
                                       'new_turn_id' IS NOT NULL
                                   AND inherited_audit.details_json->'result'->>
-                                      'new_turn_id'<>{p}.turn_id::TEXT
+                                      'new_turn_id'<>inherited_interval.turn_id::TEXT
                               )
                           )
                           AND inherited_audit.details_json->'result'->>
-                              'old_turn_id'={p}.turn_id::TEXT
+                              'old_turn_id'=inherited_interval.turn_id::TEXT
                    )
             )
         )
