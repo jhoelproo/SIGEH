@@ -5462,7 +5462,8 @@ class App:
         self.entry_nombre.grid(row=3, column=0, columnspan=3, sticky="ew", padx=(4, 24), pady=(0, 10), ipady=6)
 
         self.lbl_sexo = lbl("Sexo", 2, 3, 2)
-        self.var_sexo = tk.StringVar(value="Femenino")
+        # Sin valor por defecto: el personal debe elegir el sexo explícitamente.
+        self.var_sexo = tk.StringVar(value="")
         
         sexo_frame = tb.Frame(self.frame)
         self.sexo_frame = sexo_frame
@@ -8302,7 +8303,7 @@ class App:
             self.entry_nacionalidad.delete(0, tk.END); self.entry_nacionalidad.insert(0, form.get("nacionalidad", ""))
             self.entry_ars.delete(0, tk.END);          self.entry_ars.insert(0, form.get("ars", ""))
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
-            self.var_sexo.set(form.get("sexo") or "Femenino")
+            self.var_sexo.set(form.get("sexo") or "")
             self.var_embarazada.set(form.get("embarazada", False))
             self.var_urgencia.set(form.get("urgencia", False))
 
@@ -8356,7 +8357,7 @@ class App:
         self.entry_nacionalidad.delete(0, tk.END)
         self.entry_ars.delete(0, tk.END)
         self.entry_nss.delete(0, tk.END)
-        self.var_sexo.set("Femenino")
+        self.var_sexo.set("")
         self.var_embarazada.set(False)
         try:
             self.var_urgencia.set(False)
@@ -9952,7 +9953,8 @@ class App:
                 ent = tb.Combobox(form, textvariable=var, state="readonly", values=tipos_atencion)
                 ent.after_idle(lambda ent=ent, v=valor_tipo, tipos=tipos_atencion: ent.current(tipos.index(v)))
             elif kind == "sexo":
-                val_sexo = value if value in ["Masculino", "Femenino"] else "Femenino"
+                # Un registro sin sexo queda vacío hasta que el personal lo elija.
+                val_sexo = value if value in ["Masculino", "Femenino"] else ""
                 var = tk.StringVar(value=val_sexo)
                 ent = tb.Combobox(
                     form,
@@ -9960,11 +9962,12 @@ class App:
                     state="readonly",
                     values=["Femenino", "Masculino"],
                 )
-                ent.after_idle(
-                    lambda ent=ent, v=val_sexo: ent.current(
-                        ["Femenino", "Masculino"].index(v)
+                if val_sexo:
+                    ent.after_idle(
+                        lambda ent=ent, v=val_sexo: ent.current(
+                            ["Femenino", "Masculino"].index(v)
+                        )
                     )
-                )
             else:
                 ent = tb.Entry(form)
                 ent.insert(0, value or "")
@@ -9999,6 +10002,11 @@ class App:
                 campos["Edad"].focus_set()
                 return
 
+            if _get("Sexo") not in ("Masculino", "Femenino"):
+                messagebox.showerror("Validación", "Seleccione el sexo del paciente.")
+                campos["Sexo"].focus_set()
+                return
+
             hoja = _get("Hoja").upper().strip()
             # FASE 11: La hoja no puede quedar vacía
             if not hoja or hoja not in ["GENERAL", "PEDIATRIA", "GINECOLOGIA"]:
@@ -10027,7 +10035,7 @@ class App:
 
             nuevos = {
                 "Nombre": _get("Nombre"),
-                "Sexo": _get("Sexo") or "Femenino",
+                "Sexo": _get("Sexo"),
                 "Fecha": _get("Fecha"),
                 "Hora": _get("Hora"),
                 "Hoja": hoja,

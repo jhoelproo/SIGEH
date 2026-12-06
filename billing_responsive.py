@@ -51,7 +51,9 @@ def fit_receipt_item_column(table):
 
     narrow = table.viewport().width() < NARROW_RECEIPT_WIDTH
     header = table.horizontalHeader()
-    order = (1, 2, 4, 5, 0, 3) if narrow else (1, 0, 2, 3, 4, 5)
+    # Narrow receipts keep the arithmetic readable (Cant. × Precio = Subtotal)
+    # and the delete action visible; only the category badge moves last.
+    order = (1, 2, 3, 4, 5, 0) if narrow else (1, 0, 2, 3, 4, 5)
     for position, column in enumerate(order):
         header.moveSection(header.visualIndex(column), position)
     header.setSectionResizeMode(

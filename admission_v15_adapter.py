@@ -4449,6 +4449,7 @@ class _V15BackgroundRefreshCoordinator(QObject):
     ) -> bool:
         if summary.get("_status") != "INVALID_REFRESH":
             return False
+        self._show_summary_unavailable(summary.get("_error_code"))
         if runtime is not None:
             runtime.logger.warning(
                 "SUMMARY_REFRESH_DISCARDED reason=%s error=%s status=INVALID_REFRESH",
@@ -4460,9 +4461,15 @@ class _V15BackgroundRefreshCoordinator(QObject):
             self.request_summary("pending_after_invalid_result")
         return True
 
+    def _show_summary_unavailable(self, error_code: Any) -> None:
+        show = getattr(self.admission, "mostrar_resumen_turno_no_disponible", None)
+        if callable(show):
+            show(error_code)
+
     @Slot(str)
     def _summary_failed(self, _code: str) -> None:
         self._summary_busy = False
+        self._show_summary_unavailable(_code)
         runtime = getattr(getattr(self.admission, "db", None), "_runtime", None)
         if runtime is not None:
             runtime.logger.error(
