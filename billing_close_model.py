@@ -172,7 +172,7 @@ def _direct_payment_scope(admissions, receipts, start, end):
             direct_attention_ids.update(_linked_ids([row]))
             if _direct_payment_in_period(row, start, end):
                 direct.append(row)
-        elif instant(row["created_at"]) >= start:
+        elif instant(row["created_at"]) >= start or row.get("carried_over"):
             insured.append(row)
     remaining = {
         identity: row

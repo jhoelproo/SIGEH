@@ -82,6 +82,9 @@ def test_login_preserves_identity_permissions_and_never_returns_hashes(
     con.__enter__.return_value = con
     con.execute.return_value.fetchone.return_value = row
     monkeypatch.setattr(app, "db_connect", lambda: con)
+    # Version policy and hash format have their own tests; keep the call count focused.
+    monkeypatch.setattr(app, "enforce_client_version", lambda *_a: None)
+    monkeypatch.setattr(app, "legacy_password_format_required", lambda _con: True)
     user = app.authenticate_user("test", password)
     if not expected:
         assert user is None

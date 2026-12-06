@@ -145,9 +145,14 @@ def test_receipt_sync_failure_rolls_back_patient_and_attention(linked, monkeypat
 
 def test_individual_permissions_persist_and_revocation_is_live(receipts, monkeypatch):
     # Use real users for authorization; never trust a role supplied by the caller.
+    # Seed the admin directly: creating an admin through the app needs an admin actor.
     app.create_user(
-        "ADMIN", "permission_admin", "safe-test-password", "Q", "A", app.ROLE_ADMIN
+        "ADMIN", "permission_admin", "safe-test-password", "Q", "A", app.ROLE_AUX
     )
+    with app.db_connect() as con:
+        con.execute(
+            "UPDATE users SET role=%s WHERE username='permission_admin'", (app.ROLE_ADMIN,)
+        )
     app.create_user(
         "OPERATOR", "permission_operator", "safe-test-password", "Q", "A", app.ROLE_AUX
     )

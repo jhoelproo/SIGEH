@@ -48,6 +48,17 @@ def _transfer(url: str, partial: Path, progress: Progress, get) -> None:
             raise UpdateError(f"Descarga incompleta: {downloaded} de {total} bytes.")
 
 
+def _prune_other_archives(cache: Path, keep: str) -> None:
+    """Each full package weighs hundreds of MB: keep only the one in use (audit U2)."""
+    for candidate in cache.iterdir():
+        match = re.fullmatch(r"([a-f0-9]{64})\.(zip|part)", candidate.name)
+        if match and match.group(1) != keep and candidate.is_file():
+            try:
+                candidate.unlink()
+            except OSError:
+                continue
+
+
 def _cached_archive(cache: Path, checksum: str) -> Path | None:
     for suffix in (".zip", ".part"):
         candidate = cache / f"{checksum}{suffix}"
@@ -70,6 +81,7 @@ def download_archive(
     if not re.fullmatch(r"[a-f0-9]{64}", checksum):
         raise UpdateError("No existe un SHA-256 SIGEH válido para el paquete.")
     cache.mkdir(parents=True, exist_ok=True)
+    _prune_other_archives(cache, checksum)
     cached = _cached_archive(cache, checksum)
     if cached:
         progress(cached.stat().st_size, cached.stat().st_size)

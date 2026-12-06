@@ -19,36 +19,29 @@ def _write_distribution(root: Path) -> Path:
     return root
 
 
-def test_internal_release_requires_explicit_authenticated_bundle(tmp_path: Path):
-    dist = _write_distribution(tmp_path / "dist")
-    updater = tmp_path / "updater.exe"
-    updater.write_bytes(b"updater")
-
-    with pytest.raises(ValueError, match="backend_bundle"):
-        prepare_release(
-            dist,
-            updater,
-            tmp_path / "release",
-            version="1.0.10",
-            internal_deployment=True,
-        )
-
-
-def test_public_release_cannot_receive_backend_bundle(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("internal", "with_bundle"), [(True, False), (True, True), (False, True)]
+)
+def test_release_never_embeds_a_database_bundle(tmp_path: Path, internal, with_bundle):
+    """Audit S4: the bundle key is public, so no channel may ship a bundle."""
     dist = _write_distribution(tmp_path / "dist")
     updater = tmp_path / "updater.exe"
     updater.write_bytes(b"updater")
     bundle = tmp_path / "database_url.bundle"
     write_bundled_database_url(bundle, "postgresql://user:pass@central/hospital")
 
-    with pytest.raises(ValueError, match="internal_deployment"):
+    with pytest.raises(ValueError, match="retirado"):
         prepare_release(
             dist,
             updater,
             tmp_path / "release",
             version="1.0.10",
-            backend_bundle=bundle,
+            internal_deployment=internal,
+            backend_bundle=bundle if with_bundle else None,
         )
+    assert not (tmp_path / "release").exists() or not any(
+        (tmp_path / "release").iterdir()
+    )
 
 
 def test_release_rejects_python_cache_artifacts(tmp_path: Path):
@@ -86,37 +79,24 @@ def test_release_rejects_launcher_logs(tmp_path: Path, relative_path: str):
     assert not release.exists()
 
 
-def test_internal_release_injects_bootstrap_only_into_private_archive(tmp_path: Path):
+def test_public_release_archive_has_no_bootstrap_credentials(tmp_path: Path):
     dist = _write_distribution(tmp_path / "dist")
     updater = tmp_path / "updater.exe"
     updater.write_bytes(b"updater")
-    bundle = tmp_path / "database_url.bundle"
-    write_bundled_database_url(bundle, "postgresql://user:pass@central/hospital")
 
-    result = prepare_release(
-        dist,
-        updater,
-        tmp_path / "release",
-        version="1.0.10",
-        internal_deployment=True,
-        backend_bundle=bundle,
-    )
+    result = prepare_release(dist, updater, tmp_path / "release", version="1.0.10")
 
-    assert result["archive"].name == "SIGEH-1.0.10-internal-windows-x64.zip"
-    assert not (dist / "_internal" / "database_url.bundle").exists()
+    assert result["archive"].name == "SIGEH-1.0.10-windows-x64.zip"
     with ZipFile(result["archive"]) as archive:
         names = set(archive.namelist())
-        assert "SIGEH/_internal/database_url.bundle" in names
-        assert (
-            archive.read("SIGEH/_internal/database_url.bundle") == bundle.read_bytes()
-        )
+        assert not any(name.endswith("database_url.bundle") for name in names)
         assert not any(
             name.endswith((".db", ".sqlite", ".log", ".env")) for name in names
         )
 
     manifest = json.loads(result["manifest"].read_text(encoding="utf-8"))
-    assert manifest["distribution_channel"] == "internal"
-    assert manifest["backend_bootstrap"] == "portable_bundle"
+    assert manifest["distribution_channel"] == "public"
+    assert manifest["backend_bootstrap"] == "external_provisioning"
     assert manifest["published_at"] == manifest["packaged_at"]
     assert manifest["sha256"] == sha256_file(result["archive"])
     component_names = set(manifest["components"])

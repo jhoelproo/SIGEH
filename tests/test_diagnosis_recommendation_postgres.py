@@ -34,6 +34,7 @@ def learning(receipts):
 
 
 def medication_receipt(number, name="MED A", **changes):
+    changes.setdefault("total", 10)  # room 0 + one item of 10 (server-validated, audit F2)
     return save(
         numero=number,
         nombre=f"QA DIAG {number}",
@@ -155,6 +156,7 @@ def test_unknown_multiple_medication_pairs_remain_pending_for_admin(learning):
     save(
         numero=1,
         dx="ALFA; BETA",
+        total=20,
         grouped=[
             (
                 "Medicamentos",

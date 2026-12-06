@@ -14,7 +14,11 @@ from typing import Any
 from user_permissions import overrides_for
 from password_secrets import ITERATIONS, offline_verifier_matches
 
-OFFLINE_LOGIN_VALID_DAYS = 30
+# Offline login stays valid this long after the last online login on the device.
+OFFLINE_LOGIN_VALID_HOURS = 72
+OFFLINE_LOGIN_VALID_DAYS = OFFLINE_LOGIN_VALID_HOURS // 24
+# A clock set further back than this before the last online login is rejected.
+CLOCK_ROLLBACK_TOLERANCE = timedelta(minutes=5)
 PBKDF2_ITERATIONS = ITERATIONS
 
 
@@ -25,6 +29,35 @@ def _utc_now() -> datetime:
 def default_offline_auth_path() -> Path:
     local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     return local / "HospitalProvincial" / "FacturacionMedica" / "offline_auth.sqlite3"
+
+
+def _aware(value: datetime | None) -> datetime:
+    instant = value or _utc_now()
+    return instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+
+
+def _parse_instant(text: Any) -> datetime | None:
+    try:
+        return _aware(datetime.fromisoformat(str(text)))
+    except ValueError:
+        return None
+
+
+def offline_expiry(row: Mapping[str, Any]) -> datetime | None:
+    """Earlier of the stored expiry and 72 h after the last online login."""
+    stored = _parse_instant(row["offline_valid_until"])
+    last_online = _parse_instant(row["last_online_auth_at"])
+    if stored is None or last_online is None:
+        return None
+    return min(stored, last_online + timedelta(hours=OFFLINE_LOGIN_VALID_HOURS))
+
+
+def offline_window_open(row: Mapping[str, Any], instant: datetime) -> bool:
+    expiry = offline_expiry(row)
+    last_online = _parse_instant(row["last_online_auth_at"])
+    if expiry is None or last_online is None:
+        return False
+    return last_online - CLOCK_ROLLBACK_TOLERANCE <= instant <= expiry
 
 
 def _derive(password: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> bytes:
@@ -66,6 +99,19 @@ class OfflineAuthCache:
                 con.execute(
                     "ALTER TABLE offline_auth_cache ADD COLUMN permission_overrides TEXT NOT NULL DEFAULT '{}'"
                 )
+            if "credential_fingerprint" not in columns:
+                con.execute(
+                    "ALTER TABLE offline_auth_cache ADD COLUMN credential_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
+
+    def forget(self, username: str, device_id: str) -> None:
+        """Drop the offline verifier after the central server rejects the login."""
+        self.initialize()
+        with sqlite3.connect(self.path) as con:
+            con.execute(
+                "DELETE FROM offline_auth_cache WHERE username=? AND device_id=?",
+                (str(username or "").strip(), str(device_id or "").strip()),
+            )
 
     def refresh_permissions(self, username, device_id, user):
         self.initialize()
@@ -96,26 +142,26 @@ class OfflineAuthCache:
         device_id: str,
         *,
         now: datetime | None = None,
-        valid_days: int = OFFLINE_LOGIN_VALID_DAYS,
+        valid_hours: int = OFFLINE_LOGIN_VALID_HOURS,
     ) -> None:
         username = str(user.get("username") or "").strip()
         role = str(user.get("role") or "").strip()
         if not username or not role or not password or not str(device_id or "").strip():
             raise ValueError("Usuario, rol, contraseña y dispositivo son obligatorios.")
-        instant = now or _utc_now()
-        if instant.tzinfo is None:
-            instant = instant.replace(tzinfo=timezone.utc)
+        instant = _aware(now)
         salt = secrets.token_bytes(16)
         verifier = _derive(password, salt)
-        valid_until = instant + timedelta(days=max(1, int(valid_days)))
+        hours = min(max(1, int(valid_hours)), OFFLINE_LOGIN_VALID_HOURS)
+        valid_until = instant + timedelta(hours=hours)
         self.initialize()
         with sqlite3.connect(self.path) as con:
             con.execute(
                 """INSERT INTO offline_auth_cache(
                        user_id,username,full_name,role_snapshot,password_verifier,
                        password_salt,verifier_iterations,device_id,
-                       last_online_auth_at,offline_valid_until,permission_overrides
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                       last_online_auth_at,offline_valid_until,permission_overrides,
+                       credential_fingerprint
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(username,device_id) DO UPDATE SET
                        user_id=excluded.user_id,full_name=excluded.full_name,
                        role_snapshot=excluded.role_snapshot,
@@ -124,7 +170,8 @@ class OfflineAuthCache:
                        verifier_iterations=excluded.verifier_iterations,
                        last_online_auth_at=excluded.last_online_auth_at,
                        offline_valid_until=excluded.offline_valid_until,
-                        permission_overrides=excluded.permission_overrides""",
+                       permission_overrides=excluded.permission_overrides,
+                       credential_fingerprint=excluded.credential_fingerprint""",
                 (
                     str(user.get("id", user.get("user_id", "")) or ""),
                     username,
@@ -137,6 +184,7 @@ class OfflineAuthCache:
                     instant.isoformat(),
                     valid_until.isoformat(),
                     json.dumps(overrides_for(user), sort_keys=True),
+                    str(user.get("_credential_fingerprint") or ""),
                 ),
             )
 
@@ -156,18 +204,7 @@ class OfflineAuthCache:
                    WHERE username=? AND device_id=?""",
                 (str(username or "").strip(), str(device_id or "").strip()),
             ).fetchone()
-        if not row:
-            return None
-        instant = now or _utc_now()
-        if instant.tzinfo is None:
-            instant = instant.replace(tzinfo=timezone.utc)
-        try:
-            valid_until = datetime.fromisoformat(str(row["offline_valid_until"]))
-        except ValueError:
-            return None
-        if valid_until.tzinfo is None:
-            valid_until = valid_until.replace(tzinfo=timezone.utc)
-        if instant > valid_until:
+        if not row or not offline_window_open(row, _aware(now)):
             return None
         if not offline_verifier_matches(
             password,
@@ -186,7 +223,8 @@ class OfflineAuthCache:
             "permission_overrides": json.loads(str(row["permission_overrides"])),
             "is_active": 1,
             "_offline_login": True,
-            "_offline_valid_until": str(row["offline_valid_until"]),
+            "_offline_valid_until": offline_expiry(row).isoformat(),
+            "_credential_fingerprint": str(row["credential_fingerprint"] or ""),
         }
 
     def _upgrade_verifier(self, row, password):
@@ -216,17 +254,16 @@ class OfflineAuthCache:
         now: datetime | None = None,
     ) -> list[str]:
         self.initialize()
-        instant = now or _utc_now()
-        if instant.tzinfo is None:
-            instant = instant.replace(tzinfo=timezone.utc)
+        instant = _aware(now)
         with sqlite3.connect(self.path) as con:
+            con.row_factory = sqlite3.Row
             rows = con.execute(
-                """SELECT username FROM offline_auth_cache
-                   WHERE device_id=? AND offline_valid_until>=?
+                """SELECT username,offline_valid_until,last_online_auth_at
+                   FROM offline_auth_cache WHERE device_id=?
                    ORDER BY username COLLATE NOCASE""",
-                (str(device_id or "").strip(), instant.isoformat()),
+                (str(device_id or "").strip(),),
             ).fetchall()
-        return [str(row[0]) for row in rows]
+        return [str(row["username"]) for row in rows if offline_window_open(row, instant)]
 
     def contains_plaintext_password(self, password: str) -> bool:
         """Diagnóstico de seguridad para pruebas; no expone el verificador."""
@@ -237,6 +274,7 @@ class OfflineAuthCache:
 
 __all__ = [
     "OFFLINE_LOGIN_VALID_DAYS",
+    "OFFLINE_LOGIN_VALID_HOURS",
     "OfflineAuthCache",
     "default_offline_auth_path",
 ]

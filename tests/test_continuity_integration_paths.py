@@ -231,7 +231,9 @@ def test_pdf_services_receive_current_identity_and_session(monkeypatch):
     monkeypatch.setattr(app, "PDFStorageSyncWorker", Mock())
     window = Mock(current_user={"username": "demo"}, session_id="session-demo")
     app.MainWindow._start_pdf_services(window)
-    worker_factory.assert_called_once_with("demo", "session-demo")
+    worker_factory.assert_called_once_with(
+        "demo", "session-demo", offline_fingerprint=None
+    )
     worker_factory.return_value.start.assert_called_once()
 
 

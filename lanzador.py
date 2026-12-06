@@ -32,6 +32,7 @@ from sigeh_visual_theme import visual_theme_tokens
 from sigeh_update import get_latest_release, is_newer, resolve_release_payload
 from update_preparation import format_progress, prepare_update
 from update_payload import extract_distribution
+from updater import prune_updater_temp_dirs, recent_failed_update
 from PySide6.QtCore import Qt, QThread, Signal, QSettings
 from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QProgressBar, QMessageBox
 
@@ -422,6 +423,18 @@ class LauncherDialog(QDialog):
         self.launch_main_app()
 
     def start_download(self, version, url, expected_sha256):
+        failure = recent_failed_update(version)
+        if failure is not None:
+            # The updater just restored the previous version; retrying now would
+            # loop while the installation is still locked (audit U4).
+            write_launcher_log(
+                f"La actualización {version} falló hace poco ({failure.get('reason', '')}); "
+                "se abre la versión local y se reintentará más tarde."
+            )
+            self.lbl_status.setText("Actualización pospuesta. Iniciando versión local...")
+            QApplication.processEvents()
+            self.launch_main_app()
+            return
         self.new_version_string = version
         self.lbl_status.setText(f"Descargando actualización {version}...")
         self.progress.show()
@@ -528,9 +541,9 @@ class LauncherDialog(QDialog):
 
     def _handoff_payload(self, payload_dir, current_dir, update_root):
         payload_updater = os.path.join(payload_dir, UPDATER_NAME)
-        updater_temp_dir = os.path.join(
-            tempfile.gettempdir(), "SIGEH-Updater", str(uuid.uuid4())
-        )
+        updater_temp_root = os.path.join(tempfile.gettempdir(), "SIGEH-Updater")
+        prune_updater_temp_dirs(Path(updater_temp_root))
+        updater_temp_dir = os.path.join(updater_temp_root, str(uuid.uuid4()))
         os.makedirs(updater_temp_dir, exist_ok=True)
         temporary_updater = os.path.join(updater_temp_dir, UPDATER_NAME)
         shutil.copy2(payload_updater, temporary_updater)

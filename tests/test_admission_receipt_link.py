@@ -111,7 +111,7 @@ class AdmissionReceiptLinkTests(unittest.TestCase):
                 "DX",
                 "SENASA CONTRIBUTIVO",
                 500,
-                900,
+                500,  # room only: totals are validated on the server (audit F2)
                 "recibo_55.pdf",
                 "facturador",
                 0,

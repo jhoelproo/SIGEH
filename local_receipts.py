@@ -34,6 +34,8 @@ JOB_FIELDS = (
     "exemption_reason",
 )
 USER_FIELDS = ("username", "full_name", "role")
+# Versions up to 1.3.18 parked some transport failures in REVIEW.
+TRANSPORT_ERROR_TYPES = ("OperationalError", "InterfaceError")
 
 
 def receipt_command(job: dict[str, Any]) -> tuple[str, str]:
@@ -164,6 +166,18 @@ class LocalReceiptStore:
                 ("REVIEW" if review else "PENDING", type(error).__name__, request_id),
             )
 
+    def requeue_transport_failures(self, username: str) -> int:
+        """Return receipts parked in REVIEW by a lost connection to the queue."""
+        placeholders = ",".join("?" for _ in TRANSPORT_ERROR_TYPES)
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                f"""UPDATE local_receipts SET state='PENDING'
+                   WHERE username=? AND state='REVIEW'
+                     AND error_type IN ({placeholders})""",
+                (username, *TRANSPORT_ERROR_TYPES),
+            )
+        return int(cursor.rowcount or 0)
+
     def cache(self, key: str, value: Any) -> None:
         serialized = json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
         with closing(self._connect()) as connection, connection:
@@ -200,17 +214,47 @@ class LocalReceiptSynchronizer:
         recoverable: Callable[[BaseException], bool],
         *,
         retry_gate: NetworkRetryGate | None = None,
+        revalidate: Callable[[str], bool] | None = None,
     ):
         self.store = store
         self.publish = publish
         self.recoverable = recoverable
         self.retry_gate = retry_gate or NetworkRetryGate()
+        # An offline session must be confirmed centrally before it publishes.
+        self.revalidate = revalidate
+        self.revoked = False
+
+    def _session_confirmed(self, username: str, result: dict[str, int]) -> bool:
+        if self.revalidate is None:
+            return True
+        if self.revoked:
+            result["revoked"] = 1
+            return False
+        try:
+            confirmed = bool(self.revalidate(username))
+        except Exception as error:
+            if not self.recoverable(error):
+                raise
+            self.retry_gate.failed(error)
+            result["deferred"] = 1
+            return False
+        if confirmed:
+            self.revalidate = None
+            return True
+        self.revoked = True
+        result["revoked"] = 1
+        return False
 
     def run(self, username: str) -> dict[str, int]:
-        result = {"confirmed": 0, "pending": 0, "review": 0, "deferred": 0}
+        result = {
+            "confirmed": 0, "pending": 0, "review": 0, "deferred": 0, "revoked": 0,
+        }
         if not self.retry_gate.ready:
             result["deferred"] = 1
             return result
+        if not self._session_confirmed(username, result):
+            return result
+        self.store.requeue_transport_failures(username)
         for row in self.store.rows(username, pending_only=True):
             try:
                 digest = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()

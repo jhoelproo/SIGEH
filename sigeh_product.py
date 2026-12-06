@@ -16,6 +16,11 @@ PRODUCT_ID = "SIGEH"
 APP_VERSION = "1.3.18"
 GITHUB_OWNER = "jhoelproo"
 GITHUB_REPOSITORY = f"{GITHUB_OWNER}/SIGEH"
+# Ed25519 public keys (base64, raw 32 bytes) that may sign release manifests.
+# Generate the key pair with release_signing.py keygen and paste the printed
+# public key here. Keep the private key outside the repository. While this is
+# empty, the installed application refuses every update.
+UPDATE_SIGNING_PUBLIC_KEYS: tuple[str, ...] = ()
 PRODUCTION_BOOTSTRAP_VERSION = "SIGEH_PRODUCTION_BOOTSTRAP_V1"
 
 _PRODUCTION_SCHEMA_READY_SQL = """

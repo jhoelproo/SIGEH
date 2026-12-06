@@ -34,7 +34,8 @@ def test_launcher_restores_protected_connection_after_install_moves(
     )
     monkeypatch.setattr(portable_launcher, "portable_root", lambda: first)
     assert portable_launcher.main() == 0
-    bundle.unlink()
+    assert not bundle.exists()  # the legacy bundle is sealed with DPAPI and removed
+    assert read_sealed_database_url(first / SEALED_DATABASE_FILE) == url
     monkeypatch.setattr(portable_launcher, "portable_root", lambda: second)
     assert portable_launcher.main() == 0
     assert calls[-1]["env"]["DATABASE_URL"] == url
@@ -48,12 +49,16 @@ def test_existing_bundle_still_launches_when_local_profile_is_unavailable(
     url = "postgresql://synthetic:synthetic@central.example/hospital"
     bundle = tmp_path / BUNDLED_DATABASE_FILE
     write_bundled_database_url(bundle, url)
-    for profile in ("", str(bundle)):
+    blocked_profile = tmp_path / "profile-is-a-file"
+    blocked_profile.write_text("x")
+    expected_sources = ("portable_bundle", "dpapi_protected")
+    for profile, expected in zip(("", str(blocked_profile)), expected_sources):
         environment = {"LOCALAPPDATA": profile}
         ready, source = portable_launcher._prepare_connection(tmp_path, environment)
         assert ready
-        assert source["config_source"] == "portable_bundle"
+        assert source["config_source"] == expected
         assert environment["DATABASE_URL"] == url
+    assert not bundle.exists()
     assert "CONFIG_BACKUP" in (tmp_path / "lanzador_log.txt").read_text(encoding="utf8")
 
 

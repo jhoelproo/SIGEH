@@ -34,7 +34,8 @@ def test_central_writes_remain_readable_by_installed_clients(monkeypatch, operat
         stored, stored_salt = values[3:5]
         assert old_client_accepts("answer", values[6], values[7])
     elif operation == "admin_reset":
-        app.admin_reset_password("test", password)
+        monkeypatch.setattr(app, "_require_active_admin", lambda *_a: {"username": "admin"})
+        app.admin_reset_password("test", password, actor={"username": "admin"})
         stored, stored_salt = con.execute.call_args.args[1][:2]
     else:
         assert app.reset_password_by_security("test", "ANSWER", password)

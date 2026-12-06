@@ -109,6 +109,59 @@ class SyncConflict(AdmissionHybridError):
     code = "SYNC_CONFLICT"
 
 
+BILLED_ATTENTION_REASONS = {
+    "ATTENTION_BILLED": (
+        "La atención tiene un recibo vinculado; anule primero el recibo en Facturación."
+    ),
+    "ATTENTION_CLAIMED_BY_BILLING": (
+        "Facturación tiene la atención reservada; intente después."
+    ),
+}
+
+
+def reject_delete_of_billed_attention(con: Any, global_attention_id: str) -> None:
+    """Admission may not void an attention that Billing has invoiced or reserved.
+
+    Same rule as billing_historical_cancellation. The two tables are locked so
+    that a receipt or a claim cannot appear between this check and the commit.
+    """
+    present = con.execute(
+        """SELECT to_regclass('public.recibos') IS NOT NULL
+                  AND to_regclass('public.admission_billing_claims') IS NOT NULL"""
+    ).fetchone()
+    if not present or not present[0]:
+        return
+    con.execute(
+        "LOCK TABLE admission_billing_claims,recibos IN SHARE ROW EXCLUSIVE MODE"
+    )
+    row = con.execute(
+        """SELECT
+             EXISTS(SELECT 1 FROM recibos r
+                     WHERE r.is_deleted=0
+                       AND (r.admission_global_attention_id=p.global_attention_id
+                            OR (r.admission_atencion_id=p.attention_id
+                                AND COALESCE(r.admission_source_instance_id,'LEGACY')
+                                    =p.source_instance_id))),
+             EXISTS(SELECT 1 FROM admission_billing_claims c
+                     WHERE c.source_instance_id=p.source_instance_id
+                       AND c.attention_id=p.attention_id
+                       AND (c.receipt_id IS NOT NULL
+                            OR (c.processed_at IS NULL AND c.expires_at>NOW())))
+           FROM admission_attention_projection p
+          WHERE p.global_attention_id=%s::UUID""",
+        (str(global_attention_id),),
+    ).fetchone()
+    if not row or not (row[0] or row[1]):
+        return
+    code = "ATTENTION_BILLED" if row[0] else "ATTENTION_CLAIMED_BY_BILLING"
+    raise SyncConflict(
+        json.dumps(
+            {"reason_code": code, "message": BILLED_ATTENTION_REASONS[code]},
+            ensure_ascii=False,
+        )
+    )
+
+
 class StationRole(str, Enum):
     PRIMARY = "PRIMARY"
     SECONDARY = "SECONDARY"
@@ -1013,17 +1066,43 @@ def select_effective_turn_interval(
     return selected
 
 
+_TEMPORARY_CONNECTION_TOKENS = (
+    "connection refused", "could not connect", "timeout", "timed out",
+    "network is unreachable", "server closed the connection",
+    "could not translate host", "name or service not known", "ssl syscall",
+)
+_PERMANENT_CONNECTION_TOKENS = (
+    "password authentication failed", "no pg_hba.conf entry", "does not exist",
+    "invalid dsn", "invalid connection option",
+)
+# SQLSTATE 08xxx: connection exception; 57P01-57P03: server shutdown or
+# restart; 53300: connection slots exhausted.
+_TEMPORARY_SQLSTATE_PREFIXES = ("08", "57P0", "53300")
+
+
+def _is_driver_disconnect(exc: BaseException) -> bool:
+    """Classify psycopg2 transport failures by type, not by message wording."""
+    try:
+        import psycopg2
+    except ImportError:
+        return False
+    if isinstance(exc, psycopg2.InterfaceError):
+        return True
+    if not isinstance(exc, psycopg2.OperationalError):
+        return False
+    sqlstate = str(getattr(exc, "pgcode", "") or "")
+    if sqlstate:
+        return sqlstate.startswith(_TEMPORARY_SQLSTATE_PREFIXES)
+    text = str(exc or "").casefold()
+    return not any(token in text for token in _PERMANENT_CONNECTION_TOKENS)
+
+
 def is_temporary_connection_error(exc: BaseException) -> bool:
     """No confunde una configuraci\u00f3n ausente con una ca\u00edda transitoria."""
-    if is_service_restriction(exc):
+    if is_service_restriction(exc) or _is_driver_disconnect(exc):
         return True
     text = str(exc or "").casefold()
-    temporary_tokens = (
-        "connection refused", "could not connect", "timeout", "timed out",
-        "network is unreachable", "server closed the connection",
-        "could not translate host", "name or service not known", "ssl syscall",
-    )
-    return any(token in text for token in temporary_tokens)
+    return any(token in text for token in _TEMPORARY_CONNECTION_TOKENS)
 
 
 def connection_state_from_error(exc: BaseException, *, configured: bool) -> ConnectivityState:
@@ -1743,6 +1822,9 @@ def install_central_hybrid_schema(connection: Any) -> None:
     else:
         for statement in (part.strip() for part in POSTGRES_HYBRID_SCHEMA.split(";") if part.strip()):
             connection.execute(statement)
+    from event_stream_order import install_commit_ordered_sequences
+
+    install_commit_ordered_sequences(connection)
     ensure_admission_import_progress_schema(connection)
     from admission_urgency_repair import repair_urgency_projection
     from admission_authorship import repair_admission_authorship
@@ -7770,7 +7852,16 @@ class AdmissionCloudRepository:
             created_at_device=now,
             created_at_effective_utc=now,
         )
-        self.push_event(event)
+        try:
+            self.push_event(event)
+        except SyncConflict as exc:
+            try:
+                detail = json.loads(str(exc))
+            except ValueError:
+                detail = {}
+            if isinstance(detail, dict) and detail.get("reason_code") in BILLED_ATTENTION_REASONS:
+                raise ValueError(detail["message"]) from exc
+            raise
         OPERATIONAL_LOG.info(
             "ATTENTION_VOIDED global_attention_id=%s actor=%s event_uuid=%s",
             global_attention_id,
@@ -8447,6 +8538,11 @@ class AdmissionCloudRepository:
                 raise SyncConflict(
                     json.dumps(dict(remote[0] if remote else {}), ensure_ascii=False)
                 )
+            if (
+                operation == "DELETE"
+                and event_to_store.entity_type.casefold() == "attention"
+            ):
+                reject_delete_of_billed_attention(con, event_to_store.entity_uuid)
             row = con.execute(
                 """INSERT INTO admission_sync_events(
                        event_uuid,entity_type,entity_uuid,operation,payload_json,

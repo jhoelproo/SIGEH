@@ -16,10 +16,11 @@ INVALID_DATABASE_KEYS = ("DATABASE_URS", "DATABASE_URI", "SUPABASE_DB_URL")
 SEALED_DATABASE_FILE = "database_url.protected"
 BUNDLED_DATABASE_FILE = "database_url.bundle"
 _DPAPI_ENTROPY = b"HospitalFacturacion:DatabaseUrl:v1"
-# La configuración empaquetada evita una configuración manual en cada
-# estación. No sustituye las credenciales de menor privilegio ni un almacén
-# de secretos administrado: evita exposición accidental en texto plano y su
-# HMAC detecta alteraciones del archivo entregado.
+# Set with DATABASE_URL to seal that URL with DPAPI on this station (provisioning).
+SEAL_REQUEST_KEY = "SIGEH_SEAL_DATABASE_URL"
+# Legacy portable bundle (<= 1.3.18). Its key is in the public source, so the
+# bundle only hid the URL; anyone with the file could read it. It is no longer
+# produced. An existing bundle is read once, sealed with DPAPI and removed.
 _BUNDLE_KEY_MATERIAL = b"HospitalFacturacion:PortableDatabaseConfig:v1"
 _BUNDLE_PREFIX = b"HOSPITAL_DB_BUNDLE_V1:"
 _VERSIONED_INSTALL_DIRECTORY = re.compile(
@@ -155,7 +156,7 @@ def _bundle_key() -> bytes:
 
 
 def write_bundled_database_url(path: Path, database_url: str) -> None:
-    """Crea configuración portable autenticada sin guardar la URL como texto."""
+    """Legacy format writer, kept only to build migration fixtures."""
     value = str(database_url or "").strip()
     if not value:
         raise ValueError("DATABASE_URL está vacía.")
@@ -216,15 +217,15 @@ def _resolve_database_url_with_source(
     if inherited_value:
         return inherited_value, "environment"
 
-    for path in _bundled_config_paths(root):
-        bundled_value = read_bundled_database_url(path)
-        if bundled_value:
-            return bundled_value, "portable_bundle"
-
     for config_root in (root, root / "_internal"):
         sealed_value = read_sealed_database_url(config_root / SEALED_DATABASE_FILE)
         if sealed_value:
             return sealed_value, "dpapi_protected"
+
+    for path in _bundled_config_paths(root):
+        bundled_value = read_bundled_database_url(path)
+        if bundled_value:
+            return bundled_value, "portable_bundle"
     for config_root in (root, root / "_internal"):
         local_value = str(
             read_protected_env(config_root / ".env").get(CANONICAL_DATABASE_KEY) or ""
@@ -306,8 +307,34 @@ def resolve_database_url(
     # ``prefer_local_file`` se conserva para compatibilidad de llamadas viejas,
     # pero no altera la prioridad documentada de la distribución.
     del prefer_local_file
-    value, _source = _resolve_database_url_with_source(root, process_environment)
+    value, source = _resolve_database_url_with_source(root, process_environment)
+    if source == "portable_bundle":
+        migrate_bundled_database_url(root, value)
+    elif source == "environment" and process_environment.get(SEAL_REQUEST_KEY) == "1":
+        seal_station_database_url(root, value)
     return value
+
+
+def seal_station_database_url(root: Path, database_url: str) -> bool:
+    """Store the URL with DPAPI for this Windows user; False if sealing is unavailable."""
+    target = Path(root) / SEALED_DATABASE_FILE
+    try:
+        write_sealed_database_url(target, database_url)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return read_sealed_database_url(target) == str(database_url).strip()
+
+
+def migrate_bundled_database_url(root: Path, database_url: str) -> bool:
+    """Replace a legacy bundle on disk with a DPAPI-sealed copy of the same URL."""
+    if not seal_station_database_url(root, database_url):
+        return False
+    for config_root in (Path(root), Path(root) / "_internal"):
+        try:
+            (config_root / BUNDLED_DATABASE_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
 
 
 def install_database_url_for_child(
