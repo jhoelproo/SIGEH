@@ -129,7 +129,11 @@ def _record_datetime(row: Mapping[str, Any]) -> datetime | None:
         if parsed is not None:
             return parsed
     service_date = _plain_text(row.get("service_date") or row.get("fecha"))
-    service_time = _plain_text(row.get("service_time") or row.get("hora") or "00:00:00")
+    # Without a recorded time, use the start of the operational day the date
+    # names: midnight would put the attention in the previous day.
+    service_time = _plain_text(
+        row.get("service_time") or row.get("hora")
+    ) or OPERATIONAL_DAY_START.strftime("%H:%M:%S")
     return _parse_datetime(f"{service_date} {service_time}")
 
 
@@ -550,6 +554,19 @@ def _immutable_turns(
     )
 
 
+def _patient_identity(row: Mapping[str, Any], position: int) -> str:
+    """The same person across visits; a row without documents counts alone."""
+    for kind, key in (
+        ("global", "global_patient_id"),
+        ("cedula", "cedula"),
+        ("nss", "nss"),
+    ):
+        value = "".join(ch for ch in _plain_text(row.get(key)) if ch.isalnum())
+        if value.strip("0"):
+            return f"{kind}:{value.upper()}"
+    return f"attention:{position}"
+
+
 def _build_summary(
     records: tuple[Mapping[str, Any], ...],
     filters: AdmissionReportFilters,
@@ -567,7 +584,12 @@ def _build_summary(
         ", ".join(filters.selected_ars) if filters.selected_ars else "Ninguna"
     )
     summary = {
+        # Attentions: a patient with two visits counts twice, as the hospital
+        # listing always has. ``distinct_patients`` counts people.
         "total_patients": total,
+        "distinct_patients": len(
+            {_patient_identity(row, index) for index, row in enumerate(records)}
+        ),
         "insured_patients": insured,
         "uninsured_patients": uninsured,
         "insured_percentage": _percentage(insured, total),
@@ -628,7 +650,15 @@ def _build_preview(
             int(summary["total_patients"]),
             mode,
             turn,
-            "Pacientes en el reporte",
+            "Atenciones en el reporte; cada visita cuenta",
+        ),
+        (
+            "TOTAL GENERAL",
+            "Personas distintas",
+            int(summary["distinct_patients"]),
+            mode,
+            turn,
+            "Cada paciente cuenta una vez aunque tenga varias visitas",
         ),
         (
             "COBERTURA",
