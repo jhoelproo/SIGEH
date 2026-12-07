@@ -15472,6 +15472,11 @@ class App:
                 messagebox.showwarning("Eliminar paciente", "Primero busque y cargue el paciente que desea eliminar.", parent=win)
                 return
 
+            bloqueo = getattr(self.db, "purga_fisica_no_disponible", "")
+            if bloqueo:
+                messagebox.showinfo("Eliminar paciente", bloqueo, parent=win)
+                return
+
             try:
                 resumen = self.db.previsualizar_eliminacion_paciente(paciente_id)
             except Exception as e:
@@ -16190,6 +16195,10 @@ class App:
                 def resolver_nss(tipo, descripcion):
                     row = revision_nss_seleccionada()
                     if not row:
+                        return
+                    bloqueo = getattr(self.db, "fusion_fichas_no_disponible", "")
+                    if tipo == "FUSIONAR_CON_EXISTENTE" and bloqueo:
+                        messagebox.showinfo("Revisión NSS", bloqueo, parent=win)
                         return
                     motivo = simpledialog.askstring(
                         "Motivo administrativo",

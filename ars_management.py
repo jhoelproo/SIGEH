@@ -202,3 +202,40 @@ def replace_current_insurer(con, source, destination, actor, *, allowed):
             propagate_recent=False,
         )
     return len(rows)
+
+
+def apply_insurer_rule(con, rule, actor, *, allowed):
+    """Apply an ARS maintenance rule to the shared patient records.
+
+    ``rule(ars, nss)`` returns the insurer the patient should have, or an
+    empty value to leave it unchanged. Like ``replace_current_insurer`` it only
+    changes the patient record: attentions and receipts keep the insurer they
+    were billed with.
+    """
+    from patient_directory import CentralPatientDirectoryRepository
+
+    user = _administrator(con, actor, allowed)
+    rows = con.execute(
+        "SELECT global_patient_id,server_revision,canonical_ars,nss "
+        "FROM admission_patient_directory "
+        "WHERE NOT is_deleted AND COALESCE(canonical_ars,'')<>'' "
+        "ORDER BY global_patient_id FOR UPDATE"
+    ).fetchall()
+    repository = CentralPatientDirectoryRepository(lambda: nullcontext(con))
+    changed = 0
+    for row in rows:
+        current = str(row["canonical_ars"] or "").strip()
+        target = str(rule(current, str(row["nss"] or "")) or "").strip()
+        target = canonicalize_ars(target) or target.upper()
+        if not target or target == current:
+            continue
+        repository.update_patient(
+            str(row["global_patient_id"]),
+            {"canonical_ars": target},
+            expected_revision=row["server_revision"],
+            actor_user=user["username"],
+            actor_role=user["role"],
+            propagate_recent=False,
+        )
+        changed += 1
+    return changed
