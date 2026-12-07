@@ -340,6 +340,7 @@ main_hidden_imports = sorted(
             "admission_specialty",
             "excel_printing",
             "turn_excel_delivery",
+            "gui_blocking_work",
             "admission_refresh_coordinator",
             "recommendation_config_events",
             "patient_directory",

@@ -82,6 +82,7 @@ from emergency_core.session_context import (
 )
 from emergency_core.single_instance import SingleInstanceGuard
 from primary_transfer_ui import request_primary_transfer
+from gui_blocking_work import run_without_freezing
 
 # PDF / Excel
 from reportlab.pdfgen import canvas
@@ -9156,10 +9157,26 @@ class App:
                         path, copies, permitir_reintento=False, mostrar_error=False
                     ),
                 )
-            return snapshot, files
+            # Printing waits on SumatraPDF and the spooler for up to 30 s; on
+            # the GUI thread it froze the screen right after the shift change.
+            pdf_print_failed = False
+            if (
+                files.patient_count > 0
+                and getattr(files, "pdf_path", "")
+                and self.app_settings.get("auto_print", True)
+                and bool(self.app_settings.get("print_auto_reporte_turno", True))
+            ):
+                copies = max(
+                    1, int(self.app_settings.get("print_copies_reporte", 2) or 2)
+                )
+                pdf_print_failed = not imprimir_pdf(
+                    files.pdf_path, copias=copies, mostrar_error=False
+                )
+            return snapshot, files, pdf_print_failed
 
         def finish(payload):
-            snapshot, files = payload
+            snapshot, files, *printed = payload
+            pdf_print_failed = bool(printed and printed[0])
             warnings = []
             from turn_excel_delivery import jobs
 
@@ -9178,29 +9195,8 @@ class App:
                     pdf_opened = abrir_pdf(files.pdf_path, mostrar_error=False)
                     if not pdf_opened:
                         warnings.append("PDF_OPEN_FAILED")
-                    if (
-                        self.app_settings.get("auto_print", True)
-                        and bool(
-                            self.app_settings.get(
-                                "print_auto_reporte_turno", True
-                            )
-                        )
-                    ):
-                        copies = max(
-                            1,
-                            int(
-                                self.app_settings.get(
-                                    "print_copies_reporte", 2
-                                )
-                                or 2
-                            ),
-                        )
-                        if not imprimir_pdf(
-                            files.pdf_path,
-                            copias=copies,
-                            mostrar_error=False,
-                        ):
-                            warnings.append("PDF_PRINT_FAILED")
+                    if pdf_print_failed:
+                        warnings.append("PDF_PRINT_FAILED")
                 if files.excel_path:
                     excel_opened = abrir_excel_generado(
                         files.excel_path, mostrar_error=False
@@ -17638,7 +17634,15 @@ class App:
     def request_change_admission_turn(self, *_):
         """Canonical entry point used by the button, menu and F5."""
         if self._turn_change_in_progress:
-            return "break"
+            dialog = getattr(self, "turno_win", None)
+            if self._turn_change_committing or self._ventana_activa(dialog):
+                if self._ventana_activa(dialog):
+                    self._enfocar_ventana(dialog)
+                return "break"
+            # No dialog and no commit: the flag outlived its dialog.  Before,
+            # every later click returned here silently ("no permite").
+            APP_LOG.warning("TURN_CHANGE_STALE_FLAG_RELEASED")
+            self._turn_change_in_progress = False
         allowed, _reason_code, reason = self.can_change_admission_turn()
         if not allowed:
             messagebox.showwarning("Cambiar turno", reason, parent=self.root)
@@ -17691,7 +17695,19 @@ class App:
         snapshot = self._snapshot_operacional_integrado()
         if str(snapshot.get("role") or "").strip().upper() == "SECONDARY":
             self.apply_operational_snapshot(snapshot)
+            requested = bool(getattr(self, "_turn_change_in_progress", False))
             self._turn_change_in_progress = False
+            if not requested:
+                return
+            # The operator pressed «Cambiar turno»: leaving the button
+            # disabled here made every later attempt look dead.
+            self._set_turn_change_controls_enabled(True)
+            messagebox.showwarning(
+                "Cambiar turno",
+                "Esta estación quedó como SECUNDARIA. Solo la estación "
+                "PRIMARY activa puede cambiar el turno.",
+                parent=self.root,
+            )
             return
 
         win = self._crear_toplevel_estable("Configurar turno", "680x510", "turno_win")
@@ -17702,6 +17718,10 @@ class App:
 
         def release_turn_action(event=None):
             if event is not None and getattr(event, "widget", None) is not win:
+                return
+            if aplicando.active:
+                # The commit is still running; aplicar_una_vez releases the
+                # turn action when it ends so a second change cannot start.
                 return
             self._turn_change_in_progress = False
             self._turn_change_committing = False
@@ -17989,12 +18009,18 @@ class App:
                     )
                     return
 
+            # Disk, PostgreSQL and SQLite work runs off the GUI thread: a slow
+            # backup, network or write lock used to freeze every window.
             try:
-                self.db.backup_manager.create(
-                    "cierre_turno",
-                    label=(
-                        f"representante={representante}; "
-                        f"momento={momento_cambio.isoformat(timespec='seconds')}"
+                run_without_freezing(
+                    win,
+                    "Creando respaldo previo al cambio de turno…",
+                    lambda: self.db.backup_manager.create(
+                        "cierre_turno",
+                        label=(
+                            f"representante={representante}; "
+                            f"momento={momento_cambio.isoformat(timespec='seconds')}"
+                        ),
                     ),
                 )
             except Exception as exc:
@@ -18006,8 +18032,12 @@ class App:
                 )
                 return
 
-            transition = self.db.perform_explicit_turn_handoff(
-                shift_metadata=candidato
+            transition = run_without_freezing(
+                win,
+                "Confirmando el cambio de turno con el servidor central…",
+                lambda: self.db.perform_explicit_turn_handoff(
+                    shift_metadata=candidato
+                ),
             )
             committed = bool(getattr(transition, "committed", False))
             if not committed:
@@ -18045,12 +18075,16 @@ class App:
 
             if turno_saliente and not administrative_override:
                 try:
-                    self.db.cerrar_turno_existente(
-                        turno_saliente,
-                        momento_cambio,
-                        actor=self.session_context.username,
-                        actor_role=self.session_context.role,
-                        session_id=self.session_context.session_id,
+                    run_without_freezing(
+                        win,
+                        "Cerrando el turno saliente…",
+                        lambda: self.db.cerrar_turno_existente(
+                            turno_saliente,
+                            momento_cambio,
+                            actor=self.session_context.username,
+                            actor_role=self.session_context.role,
+                            session_id=self.session_context.session_id,
+                        ),
                     )
                 except Exception:
                     post_commit_warnings.append("BILLING_SHIFT_CLOSURE")
@@ -18088,9 +18122,13 @@ class App:
                 )
                 if not turno_cfg_nuevo:
                     raise TurnoNoVigenteError("El espejo del turno no quedó disponible.")
-                nuevo_turno_local_id = self.db.obtener_o_crear_turno(
-                    turno_cfg_nuevo,
-                    administrative_override=administrative_override,
+                nuevo_turno_local_id = run_without_freezing(
+                    win,
+                    "Registrando el nuevo turno…",
+                    lambda: self.db.obtener_o_crear_turno(
+                        turno_cfg_nuevo,
+                        administrative_override=administrative_override,
+                    ),
                 )
             except Exception:
                 post_commit_warnings.append("LOCAL_MIRROR")
@@ -18224,15 +18262,14 @@ class App:
                 _aplicar_cambio()
             except Exception as exc:
                 APP_LOG.exception("Falló la transición del turno principal")
-                if win.winfo_exists():
-                    messagebox.showerror(
-                        "No se pudo aplicar",
-                        ("El relevo ya se confirmó. Quedó pendiente actualizar la pantalla o el reporte.\n\n"
-                         if aplicando.committed else
-                         "El cambio no se confirmó. Revise el error e intente nuevamente.\n\n")
-                        + str(exc),
-                        parent=win,
-                    )
+                messagebox.showerror(
+                    "No se pudo aplicar",
+                    ("El relevo ya se confirmó. Quedó pendiente actualizar la pantalla o el reporte.\n\n"
+                     if aplicando.committed else
+                     "El cambio no se confirmó. Revise el error e intente nuevamente.\n\n")
+                    + str(exc),
+                    parent=win if win.winfo_exists() else self.root,
+                )
             finally:
                 self._turn_change_committing = False
                 retry_allowed = aplicando.finish()
@@ -18241,6 +18278,11 @@ class App:
                         state="normal" if retry_allowed else "disabled",
                         text="Aplicar" if retry_allowed else "Cambio aplicado",
                     )
+                else:
+                    # The dialog closed while the commit ran: its close
+                    # handler deferred the release to this point.
+                    self._turn_change_in_progress = False
+                    self._set_turn_change_controls_enabled(True)
 
         aplicar_btn = tb.Button(
             form_card, text="Aplicar", bootstyle=SUCCESS, command=aplicar_una_vez
