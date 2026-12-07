@@ -156,7 +156,7 @@ def test_remote_release_manifest_and_checksum_are_cross_validated(monkeypatch, s
     responses[parsed.signature_url] = sign(responses[parsed.manifest_url])
     monkeypatch.setattr(
         "urllib.request.urlopen",
-        lambda request, timeout: _Response(responses[request.full_url]),
+        lambda request, timeout, **_kwargs: _Response(responses[request.full_url]),
     )
     release = get_latest_release()
     payload = resolve_release_payload(release)
@@ -202,7 +202,7 @@ def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch, sign):
         }
         monkeypatch.setattr(
             "urllib.request.urlopen",
-            lambda request, timeout: _Response(responses[request.full_url]),
+            lambda request, timeout, **_kwargs: _Response(responses[request.full_url]),
         )
 
     base = {
@@ -271,8 +271,8 @@ def test_private_configuration_remains_usable_after_two_updates(
         merge_preserved(previous, current)
         assert database_config.resolve_database_url(current, environment={}) == expected
         if writer_name == "write_bundled_database_url":
-            # Audit S4: the first launch replaces the legacy bundle with a DPAPI seal.
-            assert not (current / relative).exists()
+            # The bundle is kept and a DPAPI copy is sealed beside it.
+            assert (current / relative).read_bytes() == original_bytes
             sealed = current / database_config.SEALED_DATABASE_FILE
             assert database_config.read_sealed_database_url(sealed) == expected
         else:

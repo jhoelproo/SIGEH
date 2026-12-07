@@ -70,8 +70,9 @@ def test_portable_bundle_resolves_without_env_or_local_dotenv(tmp_path: Path):
 
     assert resolve_database_url(tmp_path, environment={}) == value
     assert CANONICAL_DATABASE_KEY in configured_database_keys(tmp_path)
-    # Audit S4: the legacy bundle is replaced by a DPAPI copy for this station.
-    assert not (tmp_path / BUNDLED_DATABASE_FILE).exists()
+    # The bundle stays for other Windows users and synced folders; a DPAPI copy
+    # is added beside it and never contains the URL in clear text.
+    assert (tmp_path / BUNDLED_DATABASE_FILE).exists()
     assert value.encode("utf-8") not in (tmp_path / SEALED_DATABASE_FILE).read_bytes()
     assert resolve_database_url(tmp_path, environment={}) == value
 

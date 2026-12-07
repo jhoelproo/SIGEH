@@ -54,7 +54,8 @@ def test_manual_worker_network_failure_is_reported_without_details(monkeypatch):
     failed = Mock()
     worker.failed.connect(failed)
     worker.run()
-    failed.assert_called_once_with()
+    failed.assert_called_once_with("UNKNOWN")
+    assert "synthetic private detail" not in str(failed.call_args)
 
 
 @pytest.mark.parametrize("result", ["new", "current", "offline"])

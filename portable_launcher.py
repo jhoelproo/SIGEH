@@ -15,12 +15,17 @@ from pathlib import Path
 from database_config import (
     CANONICAL_DATABASE_KEY,
     SEALED_DATABASE_FILE,
+    SEAL_REQUEST_KEY,
     describe_database_configuration,
     install_database_url_for_child,
     read_sealed_database_url,
     recover_database_url_from_existing_install,
+    remember_station_database_url,
     write_sealed_database_url,
 )
+
+# Sources that come from this station's files (not a variable set by hand).
+_FILE_SOURCES = {"portable_bundle", "dpapi_protected", "station_protected", "local_env_file"}
 
 LAUNCHER_LOG_NAME = "lanzador_log.txt"
 _DATABASE_URI_CREDENTIALS = re.compile(r"(postgres(?:ql)?://)[^@\s]+@", re.IGNORECASE)
@@ -60,6 +65,16 @@ def _remember_file_configuration(root: Path, backup: Path, database_url: str) ->
         )
 
 
+def _remember_station_configuration(
+    root: Path, environment: dict[str, str], database_url: str
+) -> None:
+    """Station-wide copy that every Windows user of this PC can read."""
+    if not remember_station_database_url(environment, database_url):
+        _write_bootstrap_event(
+            root, "CONFIG_STATION_COPY", status="FAIL", error_code="STATION_COPY_FAILED"
+        )
+
+
 def _prepare_connection(
     root: Path, environment: dict[str, str]
 ) -> tuple[bool, dict[str, object]]:
@@ -68,11 +83,10 @@ def _prepare_connection(
     backup = _connection_backup(environment)
     if not database_url:
         return _recover_connection(root, environment, backup, description)
-    if backup and description["config_source"] in {
-        "portable_bundle",
-        "dpapi_protected",
-        "local_env_file",
-    }:
+    source = description["config_source"]
+    if source in _FILE_SOURCES or environment.get(SEAL_REQUEST_KEY) == "1":
+        _remember_station_configuration(root, environment, database_url)
+    if backup and source in _FILE_SOURCES:
         _remember_file_configuration(root, backup, database_url)
     return True, description
 
@@ -86,8 +100,10 @@ def _recover_connection(root, environment, backup, description):
     if not database_url:
         return False, description
     _persist_recovered_configuration(root, database_url)
+    _remember_station_configuration(root, environment, database_url)
     if backup and not recovered:
         _remember_file_configuration(root, backup, database_url)
+
     environment[CANONICAL_DATABASE_KEY] = database_url
     description = describe_database_configuration(root, environment=environment)
     description["config_source"] = source

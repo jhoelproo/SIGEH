@@ -34957,7 +34957,7 @@ class MainWindow(QMainWindow):
         self.btn_preferences.setToolTip("Preferencias")
         self.btn_preferences.clicked.connect(self.open_preferences_dialog)
         top_right_h.addWidget(self.btn_preferences)
-        self.update_control = UpdateCheckControl(self)
+        self.update_control = UpdateCheckControl(self, log=write_runtime_log)
         top_right_h.addWidget(self.update_control.button)
         self.btn_advanced = None
         if user_can_manage_sessions(self.current_user) or user_has_permission(self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS):
