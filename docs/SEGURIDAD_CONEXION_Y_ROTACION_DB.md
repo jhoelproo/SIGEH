@@ -87,4 +87,5 @@ conexión mientras tanto (ventana de 72 h).
 
 La URL sigue usando un rol con permisos amplios sobre todas las tablas. Las
 mitigaciones de fondo son roles por función, funciones `SECURITY DEFINER` para
-las escrituras sensibles y RLS. Están fuera de este cambio, tal como se decidió.
+las escrituras sensibles y RLS. El primer paso, cerrar la API pública de
+Supabase, está en [SEGURIDAD_PERMISOS_MINIMOS.md](SEGURIDAD_PERMISOS_MINIMOS.md).
