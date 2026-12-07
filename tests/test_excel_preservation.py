@@ -8,36 +8,9 @@ from openpyxl import Workbook
 from admission_v15_adapter import load_v15_application_module
 
 
-@pytest.fixture(params=["integrated", "legacy"])
-def excel_module(request):
-    v15 = load_v15_application_module()
-    if request.param == "integrated":
-        return v15
-    import ast
-    from pathlib import Path
-    from types import ModuleType
-
-    source = (
-        Path(__file__).resolve().parents[1] / "admission_source/facturacion_tabs.py"
-    )
-    names = {
-        "guardar_excel_seguro",
-        "abrir_excel_workbook_seguro",
-        "recrear_excel_basico_por_corrupcion",
-    }
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    functions = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    module = ModuleType("legacy_excel_callbacks")
-    module.__dict__.update(vars(v15))
-    exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"),
-        module.__dict__,
-    )
-    return module
+@pytest.fixture
+def excel_module():
+    return load_v15_application_module()
 
 
 def test_partial_save_does_not_damage_previous_file(tmp_path, excel_module):

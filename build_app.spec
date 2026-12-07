@@ -129,8 +129,6 @@ REQUIRED_FILES = [
     ROOT / "admission_database_import.py",
     ROOT / "sqlite_write_coordinator.py",
     ROOT / "offline_auth.py",
-    ROOT / "admission_pyside6" / "__init__.py",
-    ADMISSION_SOURCE / "facturacion_tabs.py",
     ROOT / "private_insurance_exporter.py",
     ROOT / "lanzador.py",
     ROOT / "updater.py",
@@ -256,8 +254,6 @@ ADMISSION_CORE_HIDDEN_IMPORTS = [
     if path.stem != "__init__"
 ]
 V15_HIDDEN_IMPORTS = collect_submodules(V15_PACKAGE) if V15_AVAILABLE else []
-ADMISSION_PYSIDE6_HIDDEN_IMPORTS = collect_submodules("admission_pyside6")
-TTKBOOTSTRAP_HIDDEN_IMPORTS = collect_submodules("ttkbootstrap")
 
 
 def collect_qt_icu_runtime():
@@ -295,7 +291,6 @@ main_datas = [
     (str(PRIMARY_LEASE_MIGRATION), "migrations"),
     (str(DIAGNOSIS_RECOMMENDATIONS_MIGRATION), "migrations"),
     (str(ADMISSION_CORE), "admission_source/emergency_core"),
-    (str(ADMISSION_SOURCE / "facturacion_tabs.py"), "admission_source"),
     # V15 busca SumatraPDF directamente en sys._MEIPASS. En onedir este
     # destino queda en _internal/SumatraPDF.exe y permite imprimir sin una
     # instalación externa ni una ruta absoluta del equipo de desarrollo.
@@ -355,8 +350,6 @@ main_hidden_imports = sorted(
         + OPENPYXL_HIDDEN_IMPORTS
         + ADMISSION_CORE_HIDDEN_IMPORTS
         + V15_HIDDEN_IMPORTS
-        + ADMISSION_PYSIDE6_HIDDEN_IMPORTS
-        + TTKBOOTSTRAP_HIDDEN_IMPORTS
     )
 )
 

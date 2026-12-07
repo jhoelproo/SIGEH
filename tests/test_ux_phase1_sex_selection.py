@@ -75,16 +75,14 @@ def test_form_without_sex_is_not_accepted(admission, monkeypatch):
     assert errors == ["Seleccione explícitamente el sexo del paciente."]
 
 
-@pytest.mark.parametrize(
-    "relative_path",
-    ["ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py", "admission_source/facturacion_tabs.py"],
-)
-def test_both_admission_versions_default_new_patients_to_femenino(relative_path):
-    # Read from source: the legacy module needs ttkbootstrap to import.
+def test_admission_source_defaults_new_patients_to_femenino():
     import ast
     from pathlib import Path
 
-    source = Path(__file__).resolve().parents[1] / relative_path
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py"
+    )
     tree = ast.parse(source.read_text(encoding="utf-8"))
     values = {
         node.targets[0].id: node.value.value

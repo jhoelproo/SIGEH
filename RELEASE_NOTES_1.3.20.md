@@ -23,6 +23,13 @@
     - Al cambiarlo se corrige la ficha en el servidor y en las atenciones recientes (últimos 7 días o con recibo), igual que el teléfono o la dirección.
     - Dejarlo vacío no borra el sexo guardado.
 
+## Mantenimiento
+- Se retiró la Admisión antigua (Tk). Ya no se empaqueta ni se mantiene:
+  - `admission_source/facturacion_tabs.py`, el paquete `admission_pyside6` e `integrated_admission.py`;
+  - el respaldo que la cargaba solo con `HOSPITAL_ALLOW_LEGACY_ADMISSION_FALLBACK=1`;
+  - la dependencia `ttkbootstrap` en el ejecutable.
+  - Las estaciones siguen usando la Admisión actual (V15), sin cambios para el personal.
+
 ## Base de datos
 - La base local de cada estación pasa del esquema 19 al 20 al abrir SIGEH.
   - Antes de migrar se crea un respaldo verificado, como en las migraciones anteriores.
