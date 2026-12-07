@@ -83,6 +83,7 @@ from emergency_core.session_context import (
 from emergency_core.single_instance import SingleInstanceGuard
 from primary_transfer_ui import request_primary_transfer
 from gui_blocking_work import run_without_freezing
+from admission_demographics import normalize_patient_sex
 from patient_birth_date import (
     BirthDateError,
     age_at,
@@ -2291,6 +2292,8 @@ class DatabaseManager:
         nacionalidad = (datos.get("Nacionalidad", "") or "").strip()
         # Empty keeps the known birth date; a new one corrects it.
         fecha_nacimiento = stored_birth_date(datos.get("FechaNacimiento"))
+        # The latest attention's sex is the patient's; empty keeps the known one.
+        sexo = normalize_patient_sex(datos.get("Sexo"))
         ars_canonico = normalizar_seguro(datos.get("Aseguradora (ARS)", ""), nss)
         cedula_db = cedula_clean if cedula_valida else None
         nss_db = nss_clean if nss_valido else None
@@ -2313,12 +2316,13 @@ class DatabaseManager:
                     nss=?,nss_clean=?,cedula_clean=COALESCE(?,cedula_clean),
                     telefono_clean=COALESCE(?,telefono_clean),provisional=0,
                     fecha_nacimiento=COALESCE(NULLIF(?,''),fecha_nacimiento),
+                    sexo=COALESCE(NULLIF(?,''),sexo),
                     requiere_revision=0,updated_at=datetime('now','localtime')
                 WHERE id=?
                 """,
                 (
                     nombre,cedula_db,telefono_db,direccion,nacionalidad,ars_canonico,
-                    nss_db,nss_db,cedula_db,telefono_db,fecha_nacimiento,patient_id,
+                    nss_db,nss_db,cedula_db,telefono_db,fecha_nacimiento,sexo,patient_id,
                 ),
             )
         else:
@@ -2328,13 +2332,13 @@ class DatabaseManager:
                 INSERT INTO pacientes(
                     nombre,cedula,telefono,direccion,nacionalidad,ars,nss,
                     nss_clean,cedula_clean,telefono_clean,provisional,requiere_revision,
-                    fecha_nacimiento
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    fecha_nacimiento,sexo
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     nombre,cedula_db,telefono_db,direccion,nacionalidad,ars_canonico,
                     nss_db,nss_db,cedula_db,telefono_db,provisional,int(revision_nss),
-                    fecha_nacimiento or None,
+                    fecha_nacimiento or None,sexo or None,
                 ),
             )
             patient_id = int(cursor.lastrowid)
@@ -3209,6 +3213,10 @@ class DatabaseManager:
                     "global_patient_id", "server_revision",
                 ):
                     data[field] = patient_master.get(field)
+            # The record's sex wins; an older record without one shows the last visit's.
+            data["sexo"] = normalize_patient_sex(
+                patient_master.get("sexo")
+            ) or normalize_patient_sex((dict(attention) if attention else {}).get("sexo"))
             return data
 
     def _resolver_paciente_para_eliminacion(self, conn, paciente_id: int):
@@ -3441,6 +3449,8 @@ class DatabaseManager:
             "nacionalidad": (nuevos.get("Nacionalidad") or "").strip(),
             "nss": re.sub(r"\D", "", nss),
             "ars": normalizar_seguro(nuevos.get("Aseguradora (ARS)", ""), nss),
+            # Empty keeps the stored sex.
+            "sexo": normalize_patient_sex(nuevos.get("Sexo")),
         }
 
     @staticmethod
@@ -3509,7 +3519,12 @@ class DatabaseManager:
                 patient_id,
             ),
         )
-        return cur.rowcount
+        updated = cur.rowcount
+        if values.get("sexo"):
+            cur.execute(
+                "UPDATE pacientes SET sexo=? WHERE id=?", (values["sexo"], patient_id)
+            )
+        return updated
 
     @staticmethod
     def _replace_patient_edit_identifiers(cur, patient_id, identifiers):
@@ -4004,6 +4019,14 @@ class DatabaseManager:
                         """,
                         (paciente_id, tipo, valor),
                     )
+
+            if "sexo" in changed_fields:
+                # A corrected sex is a fact about the patient, not only this visit.
+                cur.execute(
+                    "UPDATE pacientes SET sexo=?,updated_at=datetime('now','localtime') "
+                    "WHERE id=?",
+                    (sexo, paciente_id),
+                )
 
             after = dict(cur.execute("SELECT * FROM atenciones WHERE id=?", (int(atencion_id),)).fetchone())
             self._registrar_auditoria_conn(
@@ -12103,6 +12126,7 @@ class App:
             "cedula": self.entry_cedula,
             "nss": self.entry_nss,
             "fecha_nacimiento": self.entry_nacimiento,
+            "sexo": self.var_sexo,
         }
         for field, widget in widgets.items():
             if field not in self._patient_autofill_baseline:
@@ -12150,12 +12174,27 @@ class App:
                 self._replace_entry_value(widget, value)
         finally:
             self._suspend_autocomplete = False
+        sexo = self._apply_patient_sex(data, respect_dirty=respect_dirty)
         self._patient_autofill_baseline = {
             field: str(widget.get() or "") for field, (widget, _value) in fields.items()
         }
+        if sexo:
+            self._patient_autofill_baseline["sexo"] = sexo
         self._actualizar_edad_desde_nacimiento()
         self._actualizar_deteccion_seguro()
         return True
+
+    def _apply_patient_sex(self, data, *, respect_dirty=False):
+        """Mark the stored sex; «Embarazada» belongs to the visit and is never filled."""
+        sexo = normalize_patient_sex(data.get("sexo") or data.get("sex"))
+        if respect_dirty and "sexo" in self._patient_fields_modified_by_user:
+            return ""
+        if sexo:
+            self.var_sexo.set(sexo)
+        elif self.var_sexo.get() == self._patient_autofill_baseline.get("sexo"):
+            # Unknown sex: drop the one that came from the previous patient.
+            self.var_sexo.set(DEFAULT_NEW_PATIENT_SEX)
+        return sexo
 
     def _bloquear_edad_calculada(self, bloquear):
         for widget in (self.entry_edad, self.combo_unidad):
@@ -15093,7 +15132,7 @@ class App:
             ("Nombre", "Cédula"),
             ("Teléfono", "NSS"),
             ("Aseguradora (ARS)", "Nacionalidad"),
-            ("Dirección", None),
+            ("Dirección", "Sexo"),
         ]
 
         row_base = 4
@@ -15124,7 +15163,14 @@ class App:
                     background="#0E1B2B"
                 ).grid(row=r, column=2, sticky="w", padx=(5, 4), pady=5)
 
-                ent_der = tb.Entry(patient_card)
+                if campo_der == "Sexo":
+                    # Empty means "unknown": saving it keeps the stored sex.
+                    ent_der = tb.Combobox(
+                        patient_card, state="readonly", values=["Femenino", "Masculino"]
+                    )
+                    ent_der.current(-1)
+                else:
+                    ent_der = tb.Entry(patient_card)
                 ent_der.grid(row=r, column=3, sticky="ew", padx=(0, 5), pady=5, ipady=4)
                 campos[campo_der] = ent_der
             else:
@@ -15167,8 +15213,15 @@ class App:
                 "Dirección": data.get("direccion", ""),
                 "Nacionalidad": data.get("nacionalidad", ""),
                 "Aseguradora (ARS)": seguro_para_mostrar(normalizar_seguro(data.get("ars", ""), data.get("nss", ""))),
+                "Sexo": normalize_patient_sex(data.get("sexo")),
             }
             for k, ent in campos.items():
+                if k == "Sexo":
+                    if valores["Sexo"]:
+                        ent.set(valores["Sexo"])
+                    else:
+                        ent.current(-1)
+                    continue
                 ent.delete(0, tk.END)
                 ent.insert(0, valores.get(k, ""))
 
@@ -15307,6 +15360,10 @@ class App:
             nueva_ars = _get_ars(nuevos, nuevo_nss)
             vieja_ars = _get_ars(snapshot_paciente, viejo_nss)
 
+            # An empty selector keeps the stored sex, so it is never a change.
+            nuevo_sexo = normalize_patient_sex(nuevos.get("Sexo"))
+            viejo_sexo = normalize_patient_sex(snapshot_paciente.get("sexo"))
+
             hay_cambios = (
                 nuevo_nombre != viejo_nombre or
                 nueva_cedula != vieja_cedula or
@@ -15314,7 +15371,8 @@ class App:
                 nuevo_nss != viejo_nss or
                 nueva_ars != vieja_ars or
                 nueva_direccion != vieja_direccion or
-                nueva_nacionalidad != vieja_nacionalidad
+                nueva_nacionalidad != vieja_nacionalidad or
+                bool(nuevo_sexo and nuevo_sexo != viejo_sexo)
             )
 
             if not hay_cambios:
@@ -15377,6 +15435,7 @@ class App:
                         "Dirección": snapshot_paciente.get("direccion", ""),
                         "Nacionalidad": snapshot_paciente.get("nacionalidad", ""),
                         "Aseguradora (ARS)": snapshot_paciente.get("ars", ""),
+                        "Sexo": snapshot_paciente.get("sexo", ""),
                     }
                     ident_undo = (
                         f"P:{snapshot_paciente.get('paciente_id')}"
@@ -15441,6 +15500,7 @@ class App:
             campos["Dirección"].delete(0, tk.END)
             campos["Nacionalidad"].delete(0, tk.END)
             campos["Aseguradora (ARS)"].delete(0, tk.END)
+            campos["Sexo"].current(-1)
             buscar_var.set("")
             for i in resultados_tree.get_children():
                 resultados_tree.delete(i)

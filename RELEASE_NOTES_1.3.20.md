@@ -11,9 +11,23 @@
   - Una fecha imposible, futura o de más de 130 años se rechaza con un mensaje claro.
 - La fecha viaja al servidor central con cada atención y llega al resto de estaciones.
   - Una estación que aún esté en 1.3.19 no la borra al editar.
+- **El sexo se guarda en la ficha del paciente**, no solo en cada atención:
+  - Al buscar a un paciente conocido por cédula o NSS, el sexo se marca solo.
+  - Si el personal lo cambia después del autocompletado, la verificación con el servidor no lo vuelve a cambiar.
+  - Un paciente sin sexo guardado deja el valor que ya estaba en el formulario (Femenino por defecto).
+  - «Embarazada» no se recuerda: pertenece a cada visita y se marca cada vez.
+  - Cada atención registrada actualiza el sexo de la ficha; la última atención manda.
+  - Al corregir el sexo en «Editar atención», también se corrige en la ficha.
+  - «Editar paciente» tiene ahora un selector de sexo:
+    - Muestra el sexo guardado en la ficha. Si la ficha aún no tiene uno, muestra el de la última atención.
+    - Al cambiarlo se corrige la ficha en el servidor y en las atenciones recientes (últimos 7 días o con recibo), igual que el teléfono o la dirección.
+    - Dejarlo vacío no borra el sexo guardado.
 
 ## Base de datos
 - La base local de cada estación pasa del esquema 19 al 20 al abrir SIGEH.
   - Antes de migrar se crea un respaldo verificado, como en las migraciones anteriores.
   - Después de migrar, esa estación ya no puede volver a abrir una versión 1.3.19 o anterior.
-- El directorio central de pacientes recibe la columna `birth_date` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`). No cambia ningún dato existente.
+- La migración al esquema 20 también rellena el sexo de las fichas existentes con el de su última atención (las activas antes que las anuladas). Nunca reemplaza un sexo ya guardado.
+- El directorio central de pacientes recibe las columnas `birth_date` y `sex` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`).
+  - Una única vez, el servidor rellena el sexo vacío con el de la última atención de cada paciente. Queda anotado en `admission_patient_directory_backfills` para no repetirse.
+  - No cambia ningún otro dato ni la revisión de los pacientes. Las estaciones reciben el sexo por sus propias atenciones o al consultar al paciente.

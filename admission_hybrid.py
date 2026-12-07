@@ -30,10 +30,11 @@ from admission_contract import (
     assess_coverage,
     normalize_service_type,
 )
-from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, patient_autocomplete_name, restore_attention_demographics
+from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, normalize_patient_sex, patient_autocomplete_name, restore_attention_demographics
 from patient_birth_date import stored_birth_date
 from patient_directory import (
     POSTGRES_PATIENT_DIRECTORY_SCHEMA,
+    repair_patient_directory_sex,
     upsert_patient_from_attention_connection,
 )
 from sqlite_write_coordinator import (
@@ -1832,6 +1833,7 @@ def install_central_hybrid_schema(connection: Any) -> None:
 
     repair_urgency_projection(connection)
     repair_admission_authorship(connection)
+    repair_patient_directory_sex(connection)
 
 
 class OfflineAdmissionStore:
@@ -1922,6 +1924,7 @@ class OfflineAdmissionStore:
             # Also added by the v20 migration; repeated here so the outbox
             # triggers never reference a missing column.
             self._add_column(con, "pacientes", "fecha_nacimiento", "TEXT")
+            self._add_column(con, "pacientes", "sexo", "TEXT")
             self._add_column(con, "atenciones", "fecha_nacimiento", "TEXT")
             self._add_column(con, "atenciones", "global_attention_id", "TEXT")
             self._add_column(con, "atenciones", "global_patient_id", "TEXT")
@@ -3493,6 +3496,15 @@ class OfflineAdmissionStore:
                     ).fetchone()
                 if patient:
                     patient_id = int(patient[0])
+                    remote_sex = normalize_patient_sex(payload.get("sex"))
+                    if remote_sex and "sexo" in patient_columns:
+                        # Fill a missing sex only: a replayed older event never
+                        # overrides what this station already knows.
+                        con.execute(
+                            "UPDATE pacientes SET sexo=? WHERE id=? "
+                            "AND TRIM(COALESCE(sexo,''))=''",
+                            (remote_sex, patient_id),
+                        )
                 elif existing:
                     patient_id = int(
                         con.execute(
@@ -3505,7 +3517,7 @@ class OfflineAdmissionStore:
                         "pacientes",
                         {
                             "nombre": patient_autocomplete_name(payload.get("name")) or "SIN NOMBRE",
-                            "sexo": str(payload.get("sex") or ""),
+                            "sexo": normalize_patient_sex(payload.get("sex")) or None,
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
                             "fecha_nacimiento": stored_birth_date(payload.get("birth_date")) or None,
@@ -8219,6 +8231,7 @@ class AdmissionCloudRepository:
                 ars=ars,
                 server_revision=int(version),
                 birth_date=str(payload.get("birth_date") or ""),
+                sex=str(payload.get("sex") or ""),
             )
         snapshot_hash = hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")

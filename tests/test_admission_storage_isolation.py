@@ -98,6 +98,6 @@ def test_v18_migration_adds_rectification_audit_columns_after_verified_backup(
     assert set(correction_columns) <= migrated_columns
     # One step brings any v11-v19 station to the latest schema.
     assert migration == (
-        "patient_birth_date",
-        '{"from_version": 18}',
+        "patient_birth_date_and_sex",
+        '{"from_version": 18, "patients_with_sex": 0}',
     )

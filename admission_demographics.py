@@ -10,6 +10,16 @@ def patient_autocomplete_name(name):
     return re.sub(r"\s+", " ", value).strip()
 
 
+def normalize_patient_sex(value):
+    """Return "Masculino", "Femenino" or "" (legacy rows may hold M/F)."""
+    key = str(value or "").strip().upper()
+    if key in ("M", "MASCULINO"):
+        return "Masculino"
+    if key in ("F", "FEMENINO"):
+        return "Femenino"
+    return ""
+
+
 def attention_display_name(name):
     value = str(name or "").strip()
     if re.match(r"^RN\s*[-–—:]", value, flags=re.IGNORECASE):
@@ -58,6 +68,7 @@ def demographic_patch(patient):
         "direccion": "address",
         "nacionalidad": "nationality",
         "ars": "ars",
+        "sexo": "sex",
     }
     return {
         target: patient[source]
