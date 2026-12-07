@@ -996,6 +996,10 @@ def is_valid_nss_key(nss: str) -> bool:
     return True
 
 
+# Sexo preseleccionado al registrar un paciente nuevo (ver App.var_sexo).
+DEFAULT_NEW_PATIENT_SEX = "Femenino"
+
+
 def is_valid_cedula_key(cedula: str) -> bool:
     if not cedula:
         return False
@@ -7049,8 +7053,9 @@ class App:
         self.entry_nombre.grid(row=3, column=0, columnspan=3, sticky="ew", padx=(4, 24), pady=(0, 10), ipady=6)
 
         self.lbl_sexo = lbl("Sexo", 2, 3, 2)
-        # Sin valor por defecto: el personal debe elegir el sexo explícitamente.
-        self.var_sexo = tk.StringVar(value="")
+        # Un paciente nuevo empieza en Femenino: la gran mayoría de las
+        # pacientes que atiende el hospital son mujeres (decisión del hospital).
+        self.var_sexo = tk.StringVar(value=DEFAULT_NEW_PATIENT_SEX)
         
         sexo_frame = tb.Frame(self.frame)
         self.sexo_frame = sexo_frame
@@ -12347,7 +12352,7 @@ class App:
             self.entry_nacionalidad.delete(0, tk.END); self.entry_nacionalidad.insert(0, form.get("nacionalidad", ""))
             self.entry_ars.delete(0, tk.END);          self.entry_ars.insert(0, form.get("ars", ""))
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
-            self.var_sexo.set(form.get("sexo") or "")
+            self.var_sexo.set(form.get("sexo") or DEFAULT_NEW_PATIENT_SEX)
             self.var_embarazada.set(form.get("embarazada", False))
             self.var_urgencia.set(form.get("urgencia", False))
 
@@ -12407,7 +12412,7 @@ class App:
         self._verified_cloud_identity = None
         self._local_patient_revision = 0
         self._final_revalidation_ready = False
-        self.var_sexo.set("")
+        self.var_sexo.set(DEFAULT_NEW_PATIENT_SEX)
         self.var_embarazada.set(False)
         try:
             self.var_urgencia.set(False)
