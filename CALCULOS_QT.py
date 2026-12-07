@@ -95,6 +95,7 @@ from client_security import (
     require_password_strength,
 )
 from update_controls import UpdateCheckControl
+from diagnostic_export import create_diagnostic_button
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
 from self_pay_billing import (
     COVERAGE_LABELS,
@@ -34963,6 +34964,8 @@ class MainWindow(QMainWindow):
         top_right_h.addWidget(self.btn_preferences)
         self.update_control = UpdateCheckControl(self, log=write_runtime_log)
         top_right_h.addWidget(self.update_control.button)
+        self.btn_diagnostics = create_diagnostic_button(self, app_dir=APP_DIR, version=SIGEH_VERSION)
+        top_right_h.addWidget(self.btn_diagnostics)
         self.btn_advanced = None
         if user_can_manage_sessions(self.current_user) or user_has_permission(self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS):
             self.btn_advanced = QToolButton()

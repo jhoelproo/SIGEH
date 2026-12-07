@@ -339,6 +339,7 @@ main_hidden_imports = sorted(
             "network_trust",
             "patient_birth_date",
             "admission_identity",
+            "diagnostic_export",
             "admission_refresh_coordinator",
             "recommendation_config_events",
             "patient_directory",

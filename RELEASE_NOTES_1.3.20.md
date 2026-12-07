@@ -29,6 +29,17 @@
   - el respaldo que la cargaba solo con `HOSPITAL_ALLOW_LEGACY_ADMISSION_FALLBACK=1`;
   - la dependencia `ttkbootstrap` en el ejecutable.
   - Las estaciones siguen usando la Admisión actual (V15), sin cambios para el personal.
+- Las reglas de identidad del paciente (clave por cédula, NSS o nombre; prefijo «RN») salen del archivo grande de Admisión a `admission_identity.py`. El comportamiento no cambia. Es el primer paso de la partición descrita en `docs/PARTICION_ARCHIVOS_GRANDES.md`.
+
+## Soporte
+- **Exportar diagnóstico**: botón nuevo en la barra superior, junto a «Buscar actualizaciones».
+  - Guarda un único ZIP (`SIGEH_diagnostico_AAAAMMDD_HHMM.zip`) con la versión, el equipo, los últimos códigos de error y la parte reciente de los registros.
+  - Antes de guardar se ocultan la conexión a la base, contraseñas, tokens, correos, cédulas, NSS, teléfonos y los datos de pacientes que aparezcan en los registros.
+  - No incluye la base de datos local ni la configuración sellada.
+  - Si una carpeta no se puede escribir, lo dice con un código y no deja archivos a medias.
+
+## Seguridad (servidor)
+- Scripts en `ops/supabase/` para cerrar la API pública de Supabase a las tablas de SIGEH. Los ejecuta el administrador; SIGEH no los aplica solo. Ver `docs/SEGURIDAD_PERMISOS_MINIMOS.md`.
 
 ## Base de datos
 - La base local de cada estación pasa del esquema 19 al 20 al abrir SIGEH.
