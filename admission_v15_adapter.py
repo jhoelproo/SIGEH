@@ -7,6 +7,10 @@ las dependencias que ya pertenecen a la aplicación principal.
 
 from __future__ import annotations
 
+from admission_specialty import with_resolved_specialty
+from admission_visit_dates import current_turn_mode
+from network_retry import NetworkRetryGate
+
 import importlib
 import importlib.util
 import logging
@@ -34,7 +38,7 @@ from admission_bridge import (
 from app_resources import get_app_logo_path
 
 _V15_PACKAGE = "ADMISION_PYSIDE6_V15"
-_EXPECTED_V15_SOURCE_BUILD_ID = "20260830_V1010_REMOTE_PRIMARY_V1"
+_EXPECTED_V15_SOURCE_BUILD_ID = "20260903_V112_TURN_CLOSURE_REPORTS_V1"
 
 
 def _default_v15_root() -> Path:
@@ -81,12 +85,14 @@ _V15_CAPABILITIES = frozenset(
     {
         "reports.view",
         "excel.open",
+        "patients.edit",
         "records.edit",
         "records.void",
         "configuration.manage",
     }
 )
 _V15_READ_CAPABILITIES = frozenset({"reports.view", "excel.open"})
+_V15_PATIENT_CAPABILITIES = frozenset({"patients.edit"})
 _V15_OPERATIONAL_CAPABILITIES = frozenset({"records.edit", "records.void"})
 
 
@@ -102,8 +108,12 @@ def v15_capabilities_for_role(user: Any) -> frozenset[str]:
     if role == ADMISSION_ROLE_ADMINISTRATOR:
         return _V15_CAPABILITIES
     if role == ADMISSION_ROLE_AUXILIARY:
-        return _V15_READ_CAPABILITIES | _V15_OPERATIONAL_CAPABILITIES
-    return _V15_READ_CAPABILITIES
+        return (
+            _V15_READ_CAPABILITIES
+            | _V15_PATIENT_CAPABILITIES
+            | _V15_OPERATIONAL_CAPABILITIES
+        )
+    return _V15_READ_CAPABILITIES | _V15_PATIENT_CAPABILITIES
 
 
 class AdmissionV15EventBus(QObject):
@@ -116,6 +126,7 @@ class AdmissionV15EventBus(QObject):
     shift_changed = Signal(object)
     shift_closed = Signal(object)
     history_refresh_requested = Signal()
+    billing_requested = Signal(object)
 
 
 class AdmissionV15IntegrationError(RuntimeError):
@@ -287,6 +298,7 @@ class _HybridAdmissionRuntime:
         self._shutdown_started = False
         self._force_logout_emitted = False
         self._pending_transition_id = ""
+        self._pending_transition_context: dict[str, Any] = {}
         self._last_transition_result = None
         self._pending_sync_count = 0
         self._pending_mirror_state = None
@@ -294,6 +306,8 @@ class _HybridAdmissionRuntime:
         self._last_mirrored_operational_revision = 0
         self._last_heartbeat_at = 0.0
         self._last_patient_pull_at = 0.0
+        self._network_retry_gate = NetworkRetryGate()
+        self._backup_schedule = None
         self.connection_supervisor = ConnectionSupervisor(
             self._probe_operational_snapshot,
             reset_pool=self._reset_host_database_pool,
@@ -410,7 +424,10 @@ class _HybridAdmissionRuntime:
     def _attach_remote_if_needed(self) -> None:
         """Initial central attachment is performed only from a pool worker."""
         if not self._central_schema_ready:
-            self.session_service.ensure_schema()
+            prepare_schema = getattr(self.host, "prepare_central_schema", None)
+            if prepare_schema is None:
+                prepare_schema = self.session_service.ensure_schema
+            prepare_schema()
             self._central_schema_ready = True
         if not self.app_user_can_operate_admission:
             session = self.session_service.get_operational_session()
@@ -1025,6 +1042,7 @@ class _HybridAdmissionRuntime:
             self._bound_database = database
             self.store = OfflineAdmissionStore(database.db_name)
             self.store.initialize()
+            self._configure_backup_schedule(database)
             # V15 uses the same local writer/outbox as the sync worker.  The
             # reference is local-only and does not make SQLite authoritative.
             database.hybrid_store = self.store
@@ -1090,6 +1108,7 @@ class _HybridAdmissionRuntime:
                 database.db_name,
                 self.host.connection_factory,
                 is_online=lambda: not self.offline,
+                cache_only=True,
             )
 
     def search_patient_directory(self, *, cedula: str = "", nss: str = "") -> dict[str, Any] | None:
@@ -1111,6 +1130,38 @@ class _HybridAdmissionRuntime:
         return self.patient_directory.verify_with_cloud(
             cedula=cedula, nss=nss, timeout_ms=timeout_ms
         )
+
+    def update_patient_directory(
+        self,
+        global_patient_id: str,
+        changes: Mapping[str, Any],
+        *,
+        expected_revision: int = 0,
+    ) -> dict[str, Any]:
+        """Update patient master data independently from the operational turn."""
+        if not self.username or not self.login_session_id:
+            raise PermissionError(
+                "La edición requiere una sesión autenticada válida de SIGEH."
+            )
+        if self.patient_directory is None:
+            raise RuntimeError("El directorio de pacientes no está disponible.")
+        updated = self.patient_directory.update_patient(
+            global_patient_id,
+            changes,
+            expected_revision=expected_revision,
+            actor_user=self.username,
+            actor_role=str(self.current_user.get("role") or ""),
+            propagate_recent=True,
+        )
+        self.last_patient_edit_receipts = list(updated.get("linked_receipts") or [])
+        signal = getattr(
+            getattr(getattr(self, "host", None), "event_bus", None),
+            "attention_updated",
+            None,
+        )
+        if signal is not None:
+            signal.emit({"global_patient_id": global_patient_id})
+        return updated
 
     def require_write(self, *, primary_only: bool = False):
         attachment = self.attachment
@@ -1245,6 +1296,7 @@ class _HybridAdmissionRuntime:
             ConnectivityState,
             SAME_USER_HANDOFF_MESSAGE,
             TRIGGER_USER_REQUESTED_HANDOFF,
+            canonical_user_id,
             evaluate_admission_access,
             same_user,
         )
@@ -1259,12 +1311,33 @@ class _HybridAdmissionRuntime:
         metadata = dict(shift_metadata or {})
         administrative_override = bool(metadata.get("administrative_override"))
         override_reason = str(metadata.get("override_reason") or "").strip()
-        formal_handover = self.is_primary_shift_handover() and not administrative_override
+        recovering_pending_handoff = bool(
+            getattr(self, "_pending_transition_id", "")
+            and getattr(self, "_pending_transition_context", {})
+        )
+        formal_handover = bool(
+            (
+                self.is_primary_shift_handover()
+                or recovering_pending_handoff
+            )
+            and not administrative_override
+        )
         if not administrative_override and not formal_handover:
             raise AdmissionWriteBlocked(SAME_USER_HANDOFF_MESSAGE)
         if not self._pending_transition_id:
             import uuid
             self._pending_transition_id = str(uuid.uuid4())
+            self._pending_transition_context = {
+                "expected_generation": session.generation,
+                "expected_operational_revision": session.operational_revision,
+                "expected_previous_turn_id": session.turn_id,
+                "expected_operational_source_id": session.operational_source_id,
+                "expected_current_representative_id": session.active_user_id,
+                "actor_user_id": canonical_user_id(self.current_user),
+            }
+        pending_context = dict(
+            getattr(self, "_pending_transition_context", {}) or {}
+        )
 
         if formal_handover:
             self.logger.info(
@@ -1280,7 +1353,33 @@ class _HybridAdmissionRuntime:
                 new_turn_id=turn_id,
                 allocate_central_turn_id=True,
                 new_turn_code=str(metadata.get("turno_codigo") or ""),
-                expected_generation=session.generation,
+                expected_generation=int(
+                    pending_context.get("expected_generation", session.generation)
+                ),
+                expected_operational_revision=int(
+                    pending_context.get(
+                        "expected_operational_revision",
+                        session.operational_revision,
+                    )
+                ),
+                expected_previous_turn_id=pending_context.get(
+                    "expected_previous_turn_id", session.turn_id
+                ),
+                expected_operational_source_id=str(
+                    pending_context.get(
+                        "expected_operational_source_id",
+                        session.operational_source_id,
+                    )
+                ),
+                expected_current_representative_id=str(
+                    pending_context.get(
+                        "expected_current_representative_id",
+                        session.active_user_id,
+                    )
+                ),
+                actor_user_id=pending_context.get(
+                    "actor_user_id", canonical_user_id(self.current_user)
+                ),
                 transition_id=self._pending_transition_id,
                 changed_by=self.username,
                 reason="Relevo formal de turno PRIMARY V15",
@@ -1304,7 +1403,30 @@ class _HybridAdmissionRuntime:
                 new_turn_id=turn_id,
                 allocate_central_turn_id=True,
                 new_turn_code=str(metadata.get("turno_codigo") or ""),
-                expected_generation=session.generation,
+                expected_generation=int(
+                    pending_context.get("expected_generation", session.generation)
+                ),
+                expected_operational_revision=int(
+                    pending_context.get(
+                        "expected_operational_revision",
+                        session.operational_revision,
+                    )
+                ),
+                expected_previous_turn_id=pending_context.get(
+                    "expected_previous_turn_id", session.turn_id
+                ),
+                expected_operational_source_id=str(
+                    pending_context.get(
+                        "expected_operational_source_id",
+                        session.operational_source_id,
+                    )
+                ),
+                expected_current_representative_id=str(
+                    pending_context.get(
+                        "expected_current_representative_id",
+                        session.active_user_id,
+                    )
+                ),
                 transition_id=self._pending_transition_id,
                 reason=(
                     override_reason
@@ -1316,6 +1438,7 @@ class _HybridAdmissionRuntime:
         changed = result.operational_session
         if result.committed:
             self._pending_transition_id = ""
+            self._pending_transition_context = {}
         self._last_transition_result = result
         identity_matches = same_user(changed, self.current_user)
         access = evaluate_admission_access(
@@ -1676,6 +1799,12 @@ class _HybridAdmissionRuntime:
             or login_rebind_required
         )
         if not needs_attachment:
+            self._confirmed_login_binding = self.login_session_id
+            return state
+        if (
+            login_rebind_required
+            and getattr(self, "_confirmed_login_binding", None) == self.login_session_id
+        ):
             return state
 
         self.logger.info(
@@ -1694,6 +1823,7 @@ class _HybridAdmissionRuntime:
             login_session_id=self.login_session_id,
             device_name=str(getattr(self.host, "device_name", "")),
         )
+        self._confirmed_login_binding = self.login_session_id
         self._attachment_from_cache = False
         rebound = self._refresh_authoritative_state(
             reason="automatic_login_reattach",
@@ -1728,12 +1858,13 @@ class _HybridAdmissionRuntime:
 
     def _pull_patient_directory_if_due(self) -> int:
         from admission_hybrid import PATIENT_DIRECTORY_POLL_SECONDS
+        from transfer_budget import get_transfer_meter
 
         patient_poll_now = perf_counter()
         if (
             self.patient_directory is None
             or patient_poll_now - self._last_patient_pull_at
-            < PATIENT_DIRECTORY_POLL_SECONDS
+            < max(PATIENT_DIRECTORY_POLL_SECONDS, get_transfer_meter().background_delay())
         ):
             return 0
         pulled = self.patient_directory.pull_incremental(limit=500)
@@ -1746,23 +1877,14 @@ class _HybridAdmissionRuntime:
         with self._lock:
             if self.store is None or self.sync_service is None:
                 return self.state()
+            self._run_scheduled_backup()
+            if not self._network_retry_gate.ready:
+                return {**self.state(), "network_retry_deferred": True}
             try:
                 if self.offline:
                     self.connection_supervisor.recover()
-                previous_generation = (
-                    self.attachment.operational_session.generation
-                    if self.attachment is not None
-                    else None
-                )
-                previous_turn = (
-                    self.attachment.operational_session.turn_id
-                    if self.attachment is not None
-                    else None
-                )
-                previous_operational_revision = (
-                    self.attachment.operational_session.operational_revision
-                    if self.attachment is not None
-                    else None
+                previous_generation, previous_turn, previous_operational_revision = (
+                    self._attachment_revision()
                 )
                 self._attach_remote_if_needed()
                 if self.app_user_can_operate_admission:
@@ -1898,10 +2020,12 @@ class _HybridAdmissionRuntime:
                         else "Sincronizado."
                     )
                 )
+                self._network_retry_gate.succeeded()
                 return {**self.state(), **result}
             except Exception as exc:
                 if not self._temporary(exc):
                     raise
+                self._network_retry_gate.failed(exc)
                 self.connection_supervisor.mark_offline(exc)
                 cached = self.store.cached_attachment()
                 # A replica may lag or even contain an older turn. Once a
@@ -1933,6 +2057,26 @@ class _HybridAdmissionRuntime:
                     else "Conexión temporalmente no verificada · trabajando localmente"
                 )
                 return self.state()
+
+    def _configure_backup_schedule(self, database):
+        from admission_source.emergency_core.backup import DailyBackupSchedule
+        manager = getattr(database, "backup_manager", None)
+        self._backup_schedule = DailyBackupSchedule(manager) if manager is not None else None
+
+    def _attachment_revision(self):
+        if self.attachment is None:
+            return None, None, None
+        session = self.attachment.operational_session
+        return session.generation, session.turn_id, session.operational_revision
+
+    def _run_scheduled_backup(self) -> None:
+        schedule = self._backup_schedule
+        if schedule is None:
+            return
+        try:
+            schedule.run_due()
+        except Exception:
+            self.logger.exception("No se pudo verificar el respaldo local diario")
 
     def get_attention_by_global_id(
         self,
@@ -2052,6 +2196,13 @@ class _HybridAdmissionRuntime:
             daemon=True,
         ).start()
 
+    def repair_admission_attention_projection(self, global_attention_id: str) -> bool:
+        """Verify one local attention exists in the central read projection."""
+        if self.offline or self.sync_service is None:
+            return False
+        return self.sync_service.ensure_attention_projected(global_attention_id)
+
+
 
 class _HybridDatabaseProxy:
     # V15 uses an integer SQLite turn identifier in its legacy dialogs. It is
@@ -2066,7 +2217,7 @@ class _HybridDatabaseProxy:
     }
     _write_prefixes = (
         "guardar_", "actualizar_", "borrar_", "eliminar_", "reemplazar_",
-        "normalizar_", "resolver_", "restaurar_", "registrar_", "limpiar_",
+        "normalizar_", "resolver_", "restaurar_", "registrar_", "limpiar_", "reenviar_",
     )
     _history_methods: ClassVar[set[str]] = {
         "listar_atenciones",
@@ -2075,7 +2226,10 @@ class _HybridDatabaseProxy:
     }
 
     def __init__(self, database: Any, runtime: _HybridAdmissionRuntime):
+        from admission_turn_row_cache import TurnRowCache
+
         object.__setattr__(self, "_database", database)
+        object.__setattr__(self, "_central_turn_row_cache", TurnRowCache())
         object.__setattr__(self, "_runtime", runtime)
         object.__setattr__(self, "_last_transition_result", None)
         object.__setattr__(self, "_summary_lock", threading.RLock())
@@ -2101,6 +2255,32 @@ class _HybridDatabaseProxy:
     def get_operational_station_snapshot(self) -> dict[str, Any]:
         """Snapshot ya adoptado en memoria; nunca consulta red ni SQLite."""
         return dict(self._runtime.state())
+
+    def listar_ars_conteo(self):
+        from ars_management import current_insurer_counts
+
+        if self._runtime.offline:
+            return self._database.listar_ars_conteo()
+        with self._runtime.host.connection_factory() as con:
+            return current_insurer_counts(con)
+
+    def reemplazar_ars_global(self, source, destination):
+        from ars_management import replace_current_insurer
+        from CALCULOS_QT import user_is_admin
+
+        if self._runtime.offline:
+            raise RuntimeError("Conecta la estación antes de cambiar ARS compartidas.")
+        with self._runtime.host.connection_factory() as con:
+            return replace_current_insurer(
+                con,
+                source,
+                destination,
+                self._runtime.current_user,
+                allowed=user_is_admin,
+            )
+
+    def eliminar_ars_global(self, source):
+        return self.reemplazar_ars_global(source, "SIN SEGURO")
 
     def resumen_turno_actual(self) -> dict[str, Any]:
         """Returns the latest snapshot without blocking the Qt event loop."""
@@ -2234,6 +2414,8 @@ class _HybridDatabaseProxy:
 
     @staticmethod
     def _calculate_turn_counts(rows: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+        from admission_listing import attention_type
+
         counts = {
             "total": 0,
             "sin_seguro": 0,
@@ -2245,20 +2427,15 @@ class _HybridDatabaseProxy:
         }
         for row in rows:
             counts["total"] += 1
-            attention_type = str(
-                row.get("tipo_atencion") or row.get("service_type") or "EMERGENCIA"
-            ).upper()
-            if attention_type == "URGENCIA":
+            kind = attention_type(row)
+            if kind == "URGENCIA":
                 counts["URGENCIAS"] += 1
-            elif attention_type == "CONSULTA":
+            elif kind == "CONSULTA":
                 counts["CONSULTAS"] += 1
             else:
-                specialty = str(
-                    row.get("hoja_normalizada")
-                    or row.get("specialty")
-                    or row.get("hoja")
-                    or "GENERAL"
-                ).upper()
+                from admission_specialty import resolve_specialty
+
+                specialty = resolve_specialty(row)
                 key = (
                     "PEDIATRIA" if "PED" in specialty
                     else "GINECOLOGIA" if "GINE" in specialty
@@ -2371,7 +2548,7 @@ class _HybridDatabaseProxy:
         if method_name not in self._history_methods:
             raise ValueError(f"Método de historial local no permitido: {method_name}")
         mode = str(values.get("modo") or "Todos")
-        session = self._runtime.operational_session
+        session = getattr(self._runtime, "operational_session", None)
         if mode in {"Este turno", "Turno actual", "Por turno"}:
             turn_id = (
                 values.get("turno_id")
@@ -2404,7 +2581,7 @@ class _HybridDatabaseProxy:
                     if str(row.get("hoja") or row.get("specialty") or "").upper()
                     == specialty
                 ]
-            rows = sorted(rows, key=self._history_sort_key, reverse=True)
+            rows = sorted(rows, key=self._history_sort_key, reverse=current_turn_mode(mode))
             offset = max(0, int(values.get("offset") or 0))
             limit = max(1, min(int(values.get("limite") or 200), 500))
             return rows[offset:offset + limit]
@@ -2419,7 +2596,23 @@ class _HybridDatabaseProxy:
             )
         )
         kwargs = {key: values[key] for key in accepted_names if key in values}
-        return [dict(row) for row in (local_method(**kwargs) or [])]
+        rows = [dict(row) for row in (local_method(**kwargs) or [])]
+        self._attach_local_history_identity(rows)
+        return rows
+
+    def _attach_local_history_identity(self, rows: list[dict]) -> None:
+        if not rows:
+            return
+        identities = [int(row["id"]) for row in rows]
+        placeholders = ",".join("?" for _ in identities)
+        with self._database._connect() as con:
+            metadata = con.execute(
+                f"SELECT id,global_attention_id FROM atenciones WHERE id IN ({placeholders})",
+                identities,
+            ).fetchall()
+        by_id = {int(item[0]): str(item[1] or "") for item in metadata}
+        for row in rows:
+            row["global_attention_id"] = by_id.get(int(row["id"]), "")
 
     def _local_pending_history(self, rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         local_rows = [dict(row) for row in rows]
@@ -2430,14 +2623,19 @@ class _HybridDatabaseProxy:
         with self._database._connect() as con:
             pending = con.execute(
                 f"""SELECT a.id,a.global_attention_id,a.origin_device_id,
-                           a.device_local_sequence,a.created_at_effective_utc
+                           a.device_local_sequence,a.created_at_effective_utc,
+                           CASE WHEN EXISTS(
+                               SELECT 1 FROM sync_outbox conflict
+                               WHERE conflict.entity_uuid=a.global_attention_id
+                                 AND conflict.sync_status='CONFLICT'
+                           ) THEN 'CONFLICT' ELSE 'PENDING' END
                     FROM atenciones a
                     WHERE a.id IN ({placeholders})
                       AND EXISTS(
                           SELECT 1 FROM sync_outbox o
                           WHERE o.entity_type='attention'
                             AND o.entity_uuid=a.global_attention_id
-                            AND o.sync_status IN ('PENDING','RETRY')
+                            AND o.sync_status IN ('PENDING','RETRY','CONFLICT')
                       )""",
                 identities,
             ).fetchall()
@@ -2447,6 +2645,7 @@ class _HybridDatabaseProxy:
                 "origin_device_id": str(item[2] or ""),
                 "device_local_sequence": int(item[3] or 0),
                 "created_at_effective_utc": str(item[4] or ""),
+                "sync_state": str(item[5]),
             }
             for item in pending
         }
@@ -2456,7 +2655,6 @@ class _HybridDatabaseProxy:
             if not metadata:
                 continue
             row.update(metadata)
-            row["sync_state"] = "PENDING"
             result.append(row)
         return result
 
@@ -2537,7 +2735,7 @@ class _HybridDatabaseProxy:
             return sorted(
                 local_method(*args, **kwargs) or [],
                 key=self._history_sort_key,
-                reverse=True,
+                reverse=current_turn_mode(kwargs.get("modo")),
             )
 
         values = dict(kwargs or {})
@@ -2574,12 +2772,14 @@ class _HybridDatabaseProxy:
             where.append("p.coverage_status='UNINSURED_DECLARED'")
         if mode == "Hoy":
             where.append("p.service_date=CURRENT_DATE::TEXT")
-        if mode == "Por fecha" and values.get("fecha_txt"):
-            raw_date = str(values["fecha_txt"])
-            parts = re.findall(r"\d+", raw_date)
-            if len(parts) == 3:
-                where.append("p.service_date=%s")
-                params.append(f"{int(parts[2]):04d}-{int(parts[1]):02d}-{int(parts[0]):02d}")
+        if mode in {"Entre fechas", "Por fecha"}:
+            from admission_visit_dates import history_date_predicate
+
+            clause, dates = history_date_predicate(
+                mode, values.get("fecha_txt"), "p.service_date", "%s"
+            )
+            where.append(clause)
+            params.extend(dates)
         specialty = str(values.get("especialidad") or "").strip()
         if mode == "Por especialidad" and specialty and specialty != "(TODAS)":
             where.append("UPPER(COALESCE(p.specialty,''))=UPPER(%s)")
@@ -2590,10 +2790,18 @@ class _HybridDatabaseProxy:
             params.append(f"%{ars}%")
         self._append_central_turn_filters(values, mode, where, params)
 
+        pending_rows = self._pending_history_rows(
+            method_name, names, values, limit, offset, logger
+        )
+        from transfer_budget import history_page_window
+
+        page_limit, page_offset, merge_offset = history_page_window(limit, offset, bool(pending_rows))
+
+        direction = "DESC" if current_turn_mode(mode) else "ASC"
         sql = f"""SELECT p.*,p.attention_id AS origin_attention_id,
                           p.attention_id AS id,p.service_date AS fecha,
                           p.service_time AS hora,p.patient_name AS nombre,
-                          CASE WHEN p.has_detail_sheet THEN COALESCE(NULLIF(p.specialty,''),'GENERAL')
+                          CASE WHEN p.has_detail_sheet THEN COALESCE(p.specialty,'')
                                ELSE '' END AS hoja,
                           p.canonical_ars AS ars,p.nss_snapshot AS nss,
                           p.cedula_snapshot AS cedula,'' AS edad_num,'' AS unidad,
@@ -2603,7 +2811,8 @@ class _HybridDatabaseProxy:
                           latest.event_uuid::TEXT AS latest_event_uuid,
                           latest.sequence AS latest_sequence,
                           latest.operation AS latest_operation,
-                          latest.payload_json AS latest_payload
+                          CASE WHEN p.latest_payload_json IS NULL OR p.latest_payload_json='{{}}'::jsonb
+                               THEN latest.payload_json ELSE NULL END AS latest_payload
                    FROM admission_attention_projection p
                    LEFT JOIN LATERAL (
                        SELECT e.event_uuid,e.sequence,e.operation,e.payload_json
@@ -2612,18 +2821,18 @@ class _HybridDatabaseProxy:
                           AND e.entity_uuid=p.global_attention_id
                         ORDER BY e.sequence DESC LIMIT 1
                    ) latest ON TRUE
-                   WHERE {' AND '.join(where)}
+                   WHERE {" AND ".join(where)}
                    ORDER BY COALESCE(
                                 p.created_at_effective_utc,
                                 NULLIF(p.synced_at,'')::TIMESTAMPTZ
-                            ) DESC,
-                            COALESCE(p.origin_device_id,'') DESC,
-                            COALESCE(p.device_local_sequence,0) DESC,
-                            COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT) DESC
+                            ) {direction},
+                            COALESCE(p.origin_device_id,'') {direction},
+                            COALESCE(p.device_local_sequence,0) {direction},
+                            COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT) {direction}
                    LIMIT %s OFFSET %s"""
-        params.extend((limit + offset, 0))
+        params.extend((page_limit, page_offset))
         with self._runtime.host.connection_factory() as con:
-            cloud_rows = [dict(row) for row in con.execute(sql, tuple(params)).fetchall()]
+            cloud_rows = [with_resolved_specialty(row) for row in con.execute(sql, tuple(params)).fetchall()]
         if logger is not None:
             logger.info(
                 "HISTORY_CENTRAL_READ method=%s rows=%s source=CENTRAL",
@@ -2669,9 +2878,6 @@ class _HybridDatabaseProxy:
                     )
 
         # Native V15 data is supplemental and only keeps unacknowledged rows visible.
-        pending_rows = self._pending_history_rows(
-            method_name, names, values, limit, offset, logger
-        )
         if logger is not None:
             logger.info(
                 "HISTORY_LOCAL_PENDING_COUNT method=%s rows=%s",
@@ -2687,8 +2893,12 @@ class _HybridDatabaseProxy:
             key = str(row.get("global_attention_id") or "").replace("-", "").lower()
             if key and key not in by_uuid:
                 by_uuid[key] = row
-        merged = sorted(by_uuid.values(), key=self._history_sort_key, reverse=True)
-        result = merged[offset:offset + limit]
+        merged = sorted(
+            by_uuid.values(),
+            key=self._history_sort_key,
+            reverse=current_turn_mode(mode),
+        )
+        result = merged[merge_offset:merge_offset + limit]
         if logger is not None:
             estimated_bytes = sum(
                 len(str(row).encode("utf-8", errors="replace")) for row in cloud_rows
@@ -2759,7 +2969,7 @@ class _HybridDatabaseProxy:
         rows = sorted(
             self.list_history_cache_local(method_name, **values),
             key=self._history_sort_key,
-            reverse=True,
+            reverse=current_turn_mode(values.get("modo")),
         )
         if logger is not None:
             logger.info(
@@ -2793,12 +3003,12 @@ class _HybridDatabaseProxy:
             metadata = con.execute(
                 f"""SELECT a.id,a.global_attention_id,a.origin_device_id,
                            a.device_local_sequence,a.created_at_effective_utc,
-                           CASE WHEN EXISTS(
-                               SELECT 1 FROM sync_outbox o
+                           (SELECT o.sync_status FROM sync_outbox o
                                WHERE o.entity_type='attention'
                                  AND o.entity_uuid=a.global_attention_id
-                                 AND o.sync_status IN ('PENDING','RETRY')
-                           ) THEN 1 ELSE 0 END AS pending_sync
+                                 AND o.sync_status IN ('PENDING','RETRY','CONFLICT')
+                               ORDER BY o.rowid DESC LIMIT 1
+                           ) AS supplemental_sync_status
                     FROM atenciones a WHERE a.id IN ({placeholders})""",
                 identities,
             ).fetchall()
@@ -2808,7 +3018,8 @@ class _HybridDatabaseProxy:
                 "origin_device_id": str(item[2] or ""),
                 "device_local_sequence": int(item[3] or 0),
                 "created_at_effective_utc": str(item[4] or ""),
-                "pending_sync": bool(item[5]),
+                "pending_sync": self._is_supplemental_sync_status(item[5]),
+                "supplemental_sync_status": self._supplemental_sync_status(item[5]),
             }
             for item in metadata
         }
@@ -2819,6 +3030,8 @@ class _HybridDatabaseProxy:
             if pending_only and not row.get("pending_sync"):
                 continue
             row["attention_id"] = int(row.get("id") or 0)
+            row["turn_id"] = int(turn_id)
+            row["operational_source_id"] = str(operational_source_id)
             row["specialty"] = str(
                 row.get("hoja_normalizada") or row.get("hoja") or "GENERAL"
             ).strip().upper()
@@ -2832,6 +3045,30 @@ class _HybridDatabaseProxy:
     def _list_identity(row: Mapping[str, Any]) -> str:
         global_id = str(row.get("global_attention_id") or "").replace("-", "").lower()
         return global_id or f"legacy:{row.get('source_instance_id') or ''}:{row.get('attention_id') or row.get('id')}"
+
+    @staticmethod
+    def _is_supplemental_sync_status(value: Any) -> bool:
+        return _HybridDatabaseProxy._supplemental_sync_status(value) in {
+            "PENDING", "RETRY", "CONFLICT",
+        }
+
+    @staticmethod
+    def _supplemental_sync_status(value: Any) -> str:
+        return str(value or "")
+
+    @staticmethod
+    def _supplemental_turn_rows(
+        central_rows: Iterable[Mapping[str, Any]],
+        local_rows: Iterable[Mapping[str, Any]],
+    ) -> list[Mapping[str, Any]]:
+        central_identities = {
+            _HybridDatabaseProxy._list_identity(row) for row in central_rows
+        }
+        return [
+            row for row in local_rows
+            if row.get("supplemental_sync_status") != "CONFLICT"
+            or _HybridDatabaseProxy._list_identity(row) not in central_identities
+        ]
 
     @staticmethod
     def _merge_turn_rows(
@@ -2879,7 +3116,7 @@ class _HybridDatabaseProxy:
                         p.attention_id AS id,p.service_date AS fecha,
                         p.service_time AS hora,p.patient_name AS nombre,
                         CASE WHEN p.has_detail_sheet
-                             THEN COALESCE(NULLIF(p.specialty,''),'GENERAL')
+                             THEN COALESCE(p.specialty,'')
                              ELSE '' END AS hoja,
                         p.specialty AS hoja_normalizada,
                         p.canonical_ars AS ars,p.canonical_ars AS ars_display,
@@ -2901,10 +3138,10 @@ class _HybridDatabaseProxy:
                            COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT)"""
         with self._runtime.host.connection_factory() as connection:
             return [
-                dict(row)
-                for row in connection.execute(
-                    sql, (str(operational_source_id), int(turn_id))
-                ).fetchall()
+                with_resolved_specialty(row)
+                for row in self._central_turn_row_cache.load(
+                    connection, operational_source_id, turn_id, sql
+                )
             ]
 
     def _dataset_error_status(self, exc: Exception) -> str:
@@ -2996,7 +3233,8 @@ class _HybridDatabaseProxy:
             )
             return result
 
-        merged = self._merge_turn_rows(central_rows, pending_rows, deleted)
+        supplemental_rows = self._supplemental_turn_rows(central_rows, pending_rows)
+        merged = self._merge_turn_rows(central_rows, supplemental_rows, deleted)
         status = "VALID_EMPTY" if not merged else "VALID"
         source = "CENTRAL_PLUS_PENDING" if pending_rows else "CENTRAL"
         result = TurnDatasetResult(
@@ -3392,9 +3630,33 @@ class _HybridDatabaseProxy:
                 start_at=start_at,
                 end_at=end_at,
             )
+        records = self._merge_statistical_report_pending(
+            records,
+            operational_source_id=source_id,
+            turn_id=turn_id,
+        )
         return self._statistical_report_source_result(
             turns=turns, selected_turn=selected, records=records
         )
+
+    def _merge_statistical_report_pending(
+        self,
+        records: Iterable[Mapping[str, Any]],
+        *,
+        operational_source_id: str,
+        turn_id: int | None,
+    ) -> list[dict[str, Any]]:
+        """Include durable local outbox evidence in an exact-turn report."""
+        central_rows = [dict(row) for row in records]
+        if turn_id is None:
+            return central_rows
+        _local_rows, pending_rows, deleted, _local_error = (
+            self._load_local_turn_evidence(
+                (str(operational_source_id), int(turn_id), 0, 0)
+            )
+        )
+        supplemental = self._supplemental_turn_rows(central_rows, pending_rows)
+        return self._merge_turn_rows(central_rows, supplemental, deleted)
 
     def _load_offline_statistical_report_source(
         self,
@@ -3501,6 +3763,11 @@ class _HybridDatabaseProxy:
                 start_at=start_at,
                 end_at=end_at,
             )
+        rows = self._merge_statistical_report_pending(
+            rows,
+            operational_source_id=source_id,
+            turn_id=turn_id,
+        )
         if logger is not None:
             logger.info(
                 "ADMISSION_STATISTICAL_REPORT_READ source=postgresql turn_id=%s "
@@ -3510,6 +3777,48 @@ class _HybridDatabaseProxy:
                 (perf_counter() - started) * 1000.0,
             )
         return rows
+
+    def search_admission_turns(self, first, last, username="", cursor=None):
+        from admission_turn_history import search_turns
+
+        if bool(getattr(self._runtime, "offline", False)):
+            raise RuntimeError("Conecte la estación para consultar el historial central de turnos.")
+        with self._runtime.host.connection_factory() as connection:
+            return search_turns(connection, first, last, username, cursor)
+
+    def load_historical_turn_report(self, turn):
+        from admission_turn_history import selected_turn_records
+
+        with self._runtime.host.connection_factory() as connection:
+            records = selected_turn_records(connection, turn)
+        selected = dict(turn)
+        selected["representatives"] = [{
+            "username": turn["username"], "display_name": turn["display_name"],
+        }]
+        return self._statistical_report_source_result(
+            turns=[selected], selected_turn=selected, records=records,
+        )
+
+    def adjacent_report_turn(self, turn, direction):
+        from admission_turn_history import adjacent_turn
+
+        if bool(getattr(self._runtime, "offline", False)):
+            raise RuntimeError("Conecte la estación para consultar otro turno.")
+        with self._runtime.host.connection_factory() as connection:
+            return adjacent_turn(connection, turn, direction)
+
+    def report_billing_followup(self, records):
+        from admission_report_tools import load_billing_followup
+
+        if bool(getattr(self._runtime, "offline", False)):
+            raise RuntimeError(
+                "Conecte la estación para actualizar el estado de facturación."
+            )
+        with self._runtime.host.connection_factory() as connection:
+            return load_billing_followup(connection, records)
+
+    def open_report_receipt(self, receipt_id):
+        self._runtime.host.event_bus.billing_requested.emit({"receipt_id": int(receipt_id)})
 
     def list_statistical_report_turns(
         self,
@@ -3586,6 +3895,34 @@ class _HybridDatabaseProxy:
         object.__setattr__(self, "_last_transition_result", transition)
         return transition
 
+    def recibos_ultima_edicion_paciente(self):
+        return list(getattr(self._runtime, "last_patient_edit_receipts", ()))
+
+    def abrir_recibo_ultima_edicion_paciente(self):
+        from admission_receipt_dialog import choose_linked_receipt
+
+        return choose_linked_receipt(
+            getattr(self._runtime, "last_patient_edit_receipts", ()),
+            lambda identity: self._runtime.host.event_bus.billing_requested.emit(
+                {"receipt_id": identity}
+            ),
+        )
+
+    def obtener_atencion_documental(self, attention_id: int):
+        attention = self.obtener_atencion_por_id(attention_id)
+        if not attention or attention.get("edad_num") is not None:
+            return attention
+        try:
+            restored = self._runtime.get_attention_by_global_id(
+                attention["global_attention_id"], force_central=True
+            )
+        except Exception:
+            self._runtime.logger.warning("No se pudo recuperar el detalle central de la hoja.")
+            return attention
+        if restored and int(restored.get("id") or 0) == attention_id:
+            return restored
+        return attention
+
     def __getattr__(self, name: str):
         if name == "search_patient_directory":
             return self._runtime.search_patient_directory
@@ -3621,6 +3958,62 @@ class _HybridDatabaseProxy:
             return resolve_local_to_global
         if name == "get_attention_by_global_id":
             return self._runtime.get_attention_by_global_id
+        if name == "actualizar_datos_paciente_por_identidad" and callable(value):
+            def update_patient_master(
+                original_identity: str,
+                changes: Mapping[str, Any],
+                actualizar_ficha: bool = True,
+            ) -> tuple[int, int]:
+                del actualizar_ficha  # Recent demographic snapshots follow the central edit.
+                current = self._database.buscar_paciente_para_edicion(
+                    original_identity
+                )
+                if not current:
+                    raise ValueError("No se encontró el paciente seleccionado.")
+                global_patient_id = str(
+                    current.get("global_patient_id") or ""
+                ).strip()
+                verified = None
+                if not global_patient_id:
+                    cedula = str(current.get("cedula") or "").strip()
+                    nss = str(current.get("nss") or "").strip()
+                    if cedula:
+                        verified = self._runtime.verify_patient_with_cloud(
+                            cedula=cedula
+                        )
+                    if not verified and nss:
+                        verified = self._runtime.verify_patient_with_cloud(nss=nss)
+                    if verified:
+                        global_patient_id = str(
+                            verified.get("global_patient_id") or ""
+                        ).strip()
+                if not global_patient_id:
+                    raise ValueError(
+                        "El paciente no posee identidad global; no se guardó ningún cambio."
+                    )
+                normalized_changes = {
+                    "patient_name": str(changes.get("Nombre") or "").strip(),
+                    "cedula": str(changes.get("Cédula") or "").strip(),
+                    "phone": str(changes.get("Teléfono") or "").strip(),
+                    "nss": str(changes.get("NSS") or "").strip(),
+                    "address": str(changes.get("Dirección") or "").strip(),
+                    "nationality": str(
+                        changes.get("Nacionalidad") or ""
+                    ).strip(),
+                    "canonical_ars": str(
+                        changes.get("Aseguradora (ARS)") or ""
+                    ).strip(),
+                }
+                updated = self._runtime.update_patient_directory(
+                    global_patient_id,
+                    normalized_changes,
+                    expected_revision=int(
+                        (verified or current).get("server_revision") or 0
+                    ),
+                )
+                return int(updated.get("corrected_attentions") or 0), 1
+
+            return update_patient_master
         if name == "borrar_atencion" and callable(value):
             def cancel_by_local_identity(
                 attention_id: int, *, motivo: str = "", usuario: str = ""
@@ -3692,6 +4085,14 @@ class _HybridDatabaseProxy:
                     self._runtime.require_primary_transition()
             else:
                 self._runtime.require_write()
+            if name == "guardar_atencion":
+                from admission_sheet_state import (
+                    ConfirmedTurnConfig, validate_sheet_snapshot_identity,
+                )
+
+                config = kwargs.get("turno_cfg", args[2] if len(args) > 2 else None)
+                if isinstance(config, ConfirmedTurnConfig):
+                    validate_sheet_snapshot_identity(config, self._runtime.state())
             result = value(*args, **kwargs)
             return result
 
@@ -3710,12 +4111,15 @@ class _HybridCoordinator(QObject):
     def __init__(self, runtime: _HybridAdmissionRuntime, parent=None):
         super().__init__(parent)
         from admission_hybrid import SYNC_TICK_SECONDS
+        from transfer_budget import AdaptivePoll
 
         self.runtime = runtime
         self._busy = False
         self._pending = False
         self._mirror_busy = False
         self._stopped = False
+        self._started = False
+        self._poll_policy = AdaptivePoll(minimum=SYNC_TICK_SECONDS, maximum=30)
         self._failure_count = 0
         self._retry_not_before = 0.0
         self._last_state_fingerprint = None
@@ -3724,9 +4128,12 @@ class _HybridCoordinator(QObject):
         self._pool.setExpiryTimeout(0)
         self._timer = QTimer(self)
         self._timer.setInterval(int(SYNC_TICK_SECONDS * 1000))
-        self._timer.timeout.connect(self._schedule)
+        self._timer.timeout.connect(self._schedule_poll)
 
     def start(self) -> None:
+        if self._started or self._stopped:
+            return
+        self._started = True
         self.state_changed.emit(self.runtime.state())
         self._timer.start()
         self._busy = True
@@ -3768,6 +4175,11 @@ class _HybridCoordinator(QObject):
         self._pool.start(_BackgroundTask(operation, signals))
 
     @Slot()
+    def _schedule_poll(self) -> None:
+        if not self._busy and not self._mirror_busy:
+            self._schedule()
+
+    @Slot()
     def _schedule(self) -> None:
         if self._stopped:
             return
@@ -3790,6 +4202,7 @@ class _HybridCoordinator(QObject):
                 "turn_ends_at", "primary_device_id", "lease_generation",
                 "pending_sync_count", "force_logout_required", "sync_state",
                 "reason_code",
+                "transfer_alert_percent",
             )
         )
 
@@ -3846,12 +4259,16 @@ class _HybridCoordinator(QObject):
 
     @Slot(object)
     def _sync_succeeded(self, result: Any) -> None:
+        from transfer_budget import get_transfer_meter
+
         data = dict(result or {})
+        data["transfer_alert_percent"] = get_transfer_meter().snapshot()["alert_percent"]
         if bool(data.get("offline")):
             self._record_connection_failure()
         else:
             self._reset_connection_backoff()
         fingerprint = self._state_fingerprint(data)
+        self._update_poll_interval(data, fingerprint)
         if fingerprint != self._last_state_fingerprint:
             self._last_state_fingerprint = fingerprint
             self.state_changed.emit(data)
@@ -3868,6 +4285,15 @@ class _HybridCoordinator(QObject):
                 self._mirror_failed,
             )
         self._finish_cycle()
+
+    def _update_poll_interval(self, data, fingerprint):
+        changed = fingerprint != self._last_state_fingerprint or any(
+            int(data.get(name) or 0) > 0 for name in (
+                "pushed", "pulled", "patient_pulled", "pending_sync_count", "reconciled"
+            )
+        )
+        interval = self._poll_policy.completed(changed=changed)
+        self._timer.setInterval(int(interval * 1000))
 
     @Slot(object)
     def _mirror_succeeded(self, result: Any) -> None:
@@ -4023,6 +4449,7 @@ class _V15BackgroundRefreshCoordinator(QObject):
     ) -> bool:
         if summary.get("_status") != "INVALID_REFRESH":
             return False
+        self._show_summary_unavailable(summary.get("_error_code"))
         if runtime is not None:
             runtime.logger.warning(
                 "SUMMARY_REFRESH_DISCARDED reason=%s error=%s status=INVALID_REFRESH",
@@ -4034,9 +4461,15 @@ class _V15BackgroundRefreshCoordinator(QObject):
             self.request_summary("pending_after_invalid_result")
         return True
 
+    def _show_summary_unavailable(self, error_code: Any) -> None:
+        show = getattr(self.admission, "mostrar_resumen_turno_no_disponible", None)
+        if callable(show):
+            show(error_code)
+
     @Slot(str)
     def _summary_failed(self, _code: str) -> None:
         self._summary_busy = False
+        self._show_summary_unavailable(_code)
         runtime = getattr(getattr(self.admission, "db", None), "_runtime", None)
         if runtime is not None:
             runtime.logger.error(
@@ -5137,12 +5570,7 @@ class AdmissionV15Factory:
                                 "Aviso", "No se pudo anular. Intente nuevamente."
                             )
                             return
-                        attention_type = str(
-                            attention.get("tipo_atencion") or "EMERGENCIA"
-                        ).strip().upper()
-                        if affects_excel and attention_type not in {
-                            "URGENCIA", "CONSULTA"
-                        }:
+                        if affects_excel:
                             excel_refresh.request() if excel_refresh is not None else None
                         if refrescar_callback:
                             try:
@@ -5254,6 +5682,9 @@ class AdmissionV15Factory:
                     text, colors = _online_sync_status(
                         role, int(state.get("pending_sync_count") or 0)
                     )
+                transfer_alert = int(state.get("transfer_alert_percent") or 0)
+                if transfer_alert:
+                    text += f" · Consumo estimado de esta estación: ≥{transfer_alert}% del presupuesto"
                 status_label.setText(text)
                 status_label.setStyleSheet(
                     f"background:{colors[0]};color:{colors[1]};"
@@ -5367,6 +5798,8 @@ class AdmissionV15Factory:
                         refresh_controller.request_summary("history_dataset_changed")
 
                 history_signal.connect(refresh_summary_after_history_event)
+                if excel_refresh is not None:
+                    history_signal.connect(excel_refresh.request)
 
             def refresh_after_sync(result: Mapping[str, Any]) -> None:
                 if refresh_controller is not None:

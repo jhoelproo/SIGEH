@@ -32,10 +32,13 @@ class _CloudConnection:
         return False
 
     def execute(self, _sql, _params=()):
+        if "AS row_fingerprint" in _sql:
+            return _Cursor([{"attention_id": 200, "row_fingerprint": "central"}])
         return _Cursor(
             [
                 {
                     "id": 200,
+                    "attention_id": 200,
                     "fecha": "2026-08-12",
                     "hora": "12:00:00",
                     "nombre": "CENTRAL",
@@ -65,6 +68,18 @@ class _CapturingCloudConnection(_CloudConnection):
         self.query = str(query)
         self.params = tuple(params)
         return super().execute(query, params)
+
+
+def test_history_page_without_pending_rows_fetches_only_requested_page():
+    cloud = _CapturingCloudConnection()
+    database = _LocalDatabase()
+    database.connection.execute("DELETE FROM sync_outbox")
+    runtime = SimpleNamespace(offline=False, host=SimpleNamespace(connection_factory=lambda: cloud))
+    proxy = _HybridDatabaseProxy(database, runtime)
+    rows = proxy.listar_atenciones(limite=50, offset=250)
+    assert cloud.params[-2:] == (50, 250)
+    assert len(rows) == 1
+    assert "THEN latest.payload_json ELSE NULL" in cloud.query
 
 
 class _LocalDatabase:
@@ -165,6 +180,18 @@ def test_online_v15_history_reads_postgresql_and_keeps_only_local_pending_rows()
 
     assert {row["id"] for row in rows} == {100, 200}
     assert {row["nombre"] for row in rows} == {"CENTRAL", "LOCAL PENDING"}
+
+
+def test_online_history_keeps_local_sync_conflict_visible():
+    database = _LocalDatabase()
+    database.connection.execute("UPDATE sync_outbox SET sync_status='CONFLICT'")
+    runtime = SimpleNamespace(
+        offline=False,
+        host=SimpleNamespace(connection_factory=lambda: _CloudConnection()),
+        operational_session=None,
+    )
+    rows = _HybridDatabaseProxy(database, runtime).listar_atenciones(limite=200)
+    assert {row["id"] for row in rows} == {100, 200}
 
 
 def test_excel_dataset_reads_the_same_central_current_turn_view():
@@ -306,7 +333,7 @@ def test_history_queries_postgresql_even_when_the_replica_is_available():
 
     rows = proxy.listar_atenciones(limite=200, offset=0)
 
-    assert [row["nombre"] for row in rows] == ["LOCAL PENDING", "CENTRAL"]
+    assert [row["nombre"] for row in rows] == ["CENTRAL", "LOCAL PENDING"]
 
 
 def test_this_turn_history_uses_central_source_and_turn_from_local_replica():
@@ -334,6 +361,8 @@ def test_this_turn_history_uses_central_source_and_turn_from_local_replica():
     assert "admission_attention_projection" in connection.query
     assert "p.operational_source_id::TEXT=%s" in connection.query
     assert "p.turn_id=%s" in connection.query
+    assert "COALESCE(p.device_local_sequence,0) DESC" in connection.query
+    assert "COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT) DESC" in connection.query
     assert connection.params[:2] == ("central-source", 316)
 
 
@@ -425,7 +454,7 @@ def test_offline_history_never_opens_the_central_connection():
 
     rows = proxy.listar_atenciones(limite=200, offset=0)
 
-    assert [row["id"] for row in rows] == [100, 99]
+    assert [row["id"] for row in rows] == [99, 100]
 
 
 def test_projection_readthrough_has_an_explicit_offline_replica_path():
@@ -436,7 +465,7 @@ def test_projection_readthrough_has_an_explicit_offline_replica_path():
         "listar_atenciones", (), {"limite": 200, "offset": 0}
     )
 
-    assert [row["id"] for row in rows] == [100, 99]
+    assert [row["id"] for row in rows] == [99, 100]
 
 
 def test_background_lookup_executes_cedula_and_nss_queries():

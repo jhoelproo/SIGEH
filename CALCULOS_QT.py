@@ -14,24 +14,40 @@ import threading
 import time
 import traceback
 import uuid
+from _thread import LockType
+from weakref import WeakValueDictionary
 import tempfile
 import logging
-import unicodedata
 from dataclasses import dataclass, field
 from contextlib import contextmanager, nullcontext, suppress
 from types import SimpleNamespace
+from monthly_batch_removal import remove_batch_entries
+from receipt_uuid import (
+    receipt_admission_uuid,
+    receipt_persistence_diagnostics,
+    receipt_save_error_message,
+)
 try:
     import requests  # type: ignore
 except ImportError:
     requests = None
 
-import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlparse
 
 from database_config import resolve_database_url
+from authorization_validation import billing_authorization, numeric_authorization
+from billing_item_rules import honorarium_policy_snapshot
+from admission_billing_consistency import (
+    CURRENT_OPERATIONAL_SHIFT_SQL,
+    ars_enabled_sql,
+    foreign_claim_sql,
+    normalized_name_sql,
+)
+from billing_inheritance_scope import inherited_attention_sql
+from query_snapshot_cache import QuerySnapshotCache
 from database_capacity import (
     DEFAULT_DATABASE_LIMIT_BYTES,
     DatabaseCapacityAnalyzer,
@@ -55,8 +71,40 @@ from display_layout import (
 )
 from app_icons import APP_ICONS
 from app_resources import get_app_logo_path
+from admin_workspace_design import (
+    AdminSplit,
+    RecordInspector,
+    admin_heading,
+    admin_label,
+    admin_styles,
+    admin_table,
+    fit_admin_dialog,
+    selected_table_row,
+)
 from offline_auth import OfflineAuthCache
+from receipt_continuity import normalize_catalog_favorites
+from password_secrets import credential_fingerprint, hash_secret, needs_rehash, public_user, verify_secret
+from client_security import (
+    AccountLocked,
+    ClientVersionRejected,
+    assert_not_locked,
+    clear_failed_attempts,
+    enforce_client_version,
+    legacy_password_format_required,
+    record_failed_attempt,
+    require_password_strength,
+)
+from update_controls import UpdateCheckControl
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
+from self_pay_billing import (
+    COVERAGE_LABELS,
+    CONTRIBUTIVE_TARIFF,
+    coverage_code,
+    coverage_label,
+    form_coverage,
+    is_self_pay,
+    tariff_ars,
+)
 
 def application_base_dir() -> Path:
     """Carpeta externa de la aplicación, estable para código fuente y EXE."""
@@ -84,8 +132,8 @@ except ImportError:
     psycopg2 = None
     pool = None
 
-from PySide6.QtCore import Qt, QSize, QDate, QTimer, QObject, QEvent, Signal, Slot, QThread, QRect, QRectF, QPoint, QPointF, QLocale, QSignalBlocker, QSettings  # type: ignore
-from PySide6.QtGui import QPixmap, QColor, QAction, QCursor, QKeySequence, QShortcut, QPainter, QBrush, QPen, QPolygonF, QTextDocument, QTextCursor, QIcon, QPageLayout, QFontMetrics, QPalette, QFont  # type: ignore
+from PySide6.QtCore import Qt, QSize, QDate, QTimer, QObject, QEvent, QItemSelectionModel, QThreadPool, Signal, Slot, QThread, QRect, QRectF, QPoint, QPointF, QLocale, QSignalBlocker, QSettings  # type: ignore
+from PySide6.QtGui import QPixmap, QColor, QAction, QCursor, QKeySequence, QShortcut, QPainter, QBrush, QPen, QPolygonF, QTextDocument, QTextCursor, QIcon, QPageLayout, QPageSize, QFontMetrics, QPalette, QFont  # type: ignore
 from PySide6.QtPdf import QPdfDocument  # type: ignore
 from PySide6.QtPrintSupport import QPrinter, QPrinterInfo, QPrintDialog, QPrintPreviewDialog  # type: ignore
 from PySide6.QtWidgets import (  # type: ignore
@@ -123,6 +171,7 @@ from report_engine import (
     export_panel_xlsx,
     receipt_scope,
 )
+
 from admission_contract import (
     CONTRACT_VERSION as ADMISSION_CONTRACT_VERSION,
     COVERAGE_UNINSURED_DECLARED,
@@ -252,7 +301,7 @@ DB_URL = resolve_database_url()
 CENTRAL_OFFLINE_BOOT = False
 BOOTSTRAP_OPERATIONAL_SNAPSHOT: dict = {}
 BOOTSTRAP_LOGIN_USERNAMES: list[str] = []
-BOOTSTRAP_SCHEMA_MIGRATION_ID = "20260821-operational-revision-v1"
+BOOTSTRAP_SCHEMA_MIGRATION_ID = "20260923-quantitative-close-decimal-money-v1"
 BOOTSTRAP_APP_VERSION = "2026.08.21"
 
 
@@ -454,6 +503,10 @@ ROLE_AUX = "auxiliar"
 ROLE_ADMIN = "administrador"
 ROLE_AUDIT = "facturador de auditoria"
 ROLE_MEDICAL_AUDIT = "auditoria medica y cuentas"
+BILLING_HISTORY_ROLES = frozenset(
+    {ROLE_AUX, ROLE_ADMIN, ROLE_AUDIT, ROLE_MEDICAL_AUDIT}
+)
+UNLIMITED_HISTORY_BILLING_ROLES = frozenset({ROLE_ADMIN, ROLE_AUDIT})
 
 BILLING_PENDING = "PENDIENTE"
 BILLING_INVOICED = "FACTURADO"
@@ -482,12 +535,15 @@ AUTH_REVIEW_STATES = (
 
 
 def authorization_min_digits() -> int:
-    """Configured minimum; six preserves every numeric production format found."""
+    """Audit settings may require more digits than billing's shared minimum."""
+    from authorization_validation import MIN_BILLING_AUTHORIZATION_LENGTH
+
+    minimum = MIN_BILLING_AUTHORIZATION_LENGTH
     try:
-        configured = int(os.environ.get("SIGEH_AUTHORIZATION_MIN_DIGITS", "6"))
+        configured = int(os.environ.get("SIGEH_AUTHORIZATION_MIN_DIGITS", minimum))
     except (TypeError, ValueError):
-        return 6
-    return min(20, max(1, configured))
+        return minimum
+    return min(20, max(minimum, configured))
 
 
 def classify_privileged_bypass_authorization(
@@ -564,6 +620,14 @@ PERMISSION_MANAGE_TRASH = "receipt.manage_trash"
 PERMISSION_MANAGE_BILLING_LISTS = "billing_lists.manage"
 PERMISSION_VIEW_ADMISSION_QUEUE = "admission.view_queue"
 PERMISSION_VIEW_ADMISSION_RECONCILIATION = "admission.view_reconciliation"
+PERMISSION_MANAGE_USER_PERMISSIONS = "users.manage_permissions"
+PERMISSION_CHANGE_RECEIPT_ARS = "receipt.change_ars"
+PERMISSION_BYPASS_VERIFICATION = "receipt.bypass_verification"
+PERMISSION_VIEW_UNINSURED = "receipt.bill_uninsured"
+PERMISSION_CONFIRM_UNLINKED = "receipt.confirm_unlinked"
+PERMISSION_BILL_OLDER_ATTENTION = "receipt.bill_older_attention"
+PERMISSION_SAVE_PRELIMINARY_WITHOUT_AUTHORIZATION = "receipt.save_without_authorization"
+
 
 BATCH_DRAFT = "BORRADOR"
 BATCH_PENDING = "PENDIENTE"
@@ -676,6 +740,7 @@ def batch_status_label(value) -> str:
 
 
 def normalize_monthly_ars_name(value) -> str:
+    value = canonicalize_ars(value) or value
     return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
 
 
@@ -1551,6 +1616,7 @@ CREATE TABLE IF NOT EXISTS billing_shift_closures(
   CHECK(status IN ('PENDING','GENERATING','GENERATED','PRINT_REQUESTED','COMPLETED','PRINT_ERROR','ERROR'))
 );
 CREATE TABLE IF NOT EXISTS billing_shift_closure_details(
+  global_attention_id UUID,
   closure_source_instance_id TEXT NOT NULL,
   closure_turn_id BIGINT NOT NULL,
   attention_source_instance_id TEXT NOT NULL,
@@ -1887,9 +1953,15 @@ class PostgresWrapper:
                     pass
 
     def execute(self, query, params=None):
+        from transfer_budget import MeasuredCursor, get_transfer_meter, query_stream
+
+        meter = get_transfer_meter()
+        stream = query_stream(query)
         cur = self.con.cursor(cursor_factory=psycopg2.extras.DictCursor)
+        meter.record(stream, requests=1)
         cur.execute(query, params)
-        return cur
+        meter.record(stream, responses=1, request_bytes=len(cur.query or b""))
+        return MeasuredCursor(cur, meter, stream)
 
     def executescript(self, script):
         cur = self.con.cursor()
@@ -1923,19 +1995,6 @@ def filter_table_widget(table: QTableWidget, term: str):
 def safe_pdf_text(text):
     if not text: return ""
     return text.encode('latin1', 'ignore').decode('latin1').strip()
-
-def _pbkdf2(text: str, salt: bytes) -> str:
-    raw = hashlib.pbkdf2_hmac("sha256", text.encode("utf-8"), salt, 120_000)
-    return base64.b64encode(raw).decode("ascii")
-
-def hash_secret(text: str):
-    salt = os.urandom(16)
-    return _pbkdf2(text, salt), base64.b64encode(salt).decode("ascii")
-
-def verify_secret(text: str, hashed: str, salt_b64: str) -> bool:
-    salt = base64.b64decode(salt_b64.encode("ascii"))
-    probe = _pbkdf2(text, salt)
-    return hmac.compare_digest(probe, hashed)
 
 def _sanitize_audit_details(details) -> str:
     text = "" if details is None else str(details).strip()
@@ -2398,13 +2457,13 @@ def _apply_admission_inheritance_migration(con):
                   d.attention_source_instance_id,d.attention_id,
                   d.original_turn_id,
                   CASE WHEN d.classification IN (
-                            'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE'
+                            'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE','HISTÓRICA PENDIENTE'
                        ) THEN 'PENDIENTE' ELSE 'COMPLETADA' END,
                   CASE WHEN d.classification IN (
-                            'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE'
+                            'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE','HISTÓRICA PENDIENTE'
                        ) THEN NULL ELSE d.closure_turn_id END,
                   CASE WHEN d.classification IN (
-                            'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE'
+                            'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE','HISTÓRICA PENDIENTE'
                        ) THEN NULL ELSE NOW() END,
                   NULLIF(BTRIM(COALESCE(d.responsible_username,'')),''),
                   d.receipt_id,NOW()
@@ -2720,8 +2779,12 @@ def _apply_billing_shift_closure_snapshot_migration(con):
           );
         ALTER TABLE billing_shift_closure_details ADD COLUMN IF NOT EXISTS nss_snapshot TEXT;
         ALTER TABLE billing_shift_closure_details ADD COLUMN IF NOT EXISTS cedula_snapshot TEXT;
+        ALTER TABLE billing_shift_closure_details ADD COLUMN IF NOT EXISTS global_attention_id UUID;
         """
     )
+    from billing_closure_categories import install_closure_categories
+
+    install_closure_categories(con)
 
 
 def _apply_admission_validation_history_migration(con):
@@ -2937,15 +3000,39 @@ def db_init():
 
     with db_connect() as con:
         con.executescript(SCHEMA)
+        from billing_item_rule_store import SCHEMA_SQL as billing_item_rules_schema
+
+        con.executescript(billing_item_rules_schema)
+        from receipt_command_sync import RECEIPT_SYNC_SCHEMA
+        con.executescript(RECEIPT_SYNC_SCHEMA)
+        from monthly_receipt_fields import ensure_receipt_insurance_schema
+
+        ensure_receipt_insurance_schema(con)
         apply_receipt_document_migration(con)
         apply_report_document_migration(con)
         _apply_action_history_migration(con)
         _apply_active_sessions_migration(con)
         _apply_billing_shift_closure_snapshot_migration(con)
+        from billing_closure_recovery import install_closure_dispatch_schema
+
+        install_closure_dispatch_schema(con)
         _apply_admission_validation_history_migration(con)
+        # The bridge indexes require columns installed by the hybrid schema.
+        _apply_admission_hybrid_migration(con)
         _apply_billing_admission_bridge_identity_migration(con)
         _apply_billing_bypass_authorization_review_migration(con)
-        _apply_admission_hybrid_migration(con)
+        from user_permissions import SCHEMA_SQL as permission_schema
+
+        con.execute(permission_schema)
+        from self_pay_billing import install_schema as install_self_pay_schema
+
+        install_self_pay_schema(con)
+        from billing_close_store import install_close_snapshot_schema
+
+        install_close_snapshot_schema(con)
+        from billing_money import install_money_storage
+
+        install_money_storage(con)
 
         projection_columns = {
             row[0]
@@ -3457,11 +3544,14 @@ def db_init():
         _apply_sent_batch_reports_migration(con)
 
     with db_connect() as con:
+        from diagnosis_recommendation_schema import SCHEMA_SQL as recommendation_schema
+
+        con.executescript(recommendation_schema)
         cur = con.execute("SELECT COUNT(*) AS c FROM users WHERE role=%s", (ROLE_ADMIN,))
         has_admin = int(cur.fetchone()["c"]) > 0
         if not has_admin:
-            pwd_hash, pwd_salt = hash_secret("admin123")
-            ans_hash, ans_salt = hash_secret("admin")
+            pwd_hash, pwd_salt = hash_secret("admin123", compatible=True)
+            ans_hash, ans_salt = hash_secret("admin", compatible=True)
             con.execute(
                 """
                 INSERT INTO users(
@@ -3475,7 +3565,26 @@ def db_init():
 
 
 _BOOTSTRAP_REQUIRED_SCHEMA = {
-    "users": {"id", "username", "role", "is_active"},
+    "receipt_self_pay": {
+        "receipt_id",
+        "coverage",
+        "payment_status",
+        "exemption_reason",
+        "paid_at",
+    },
+    "billing_shift_closures": {"classification_version"},
+    "billing_closure_dispatch_policy": {"singleton", "enabled_at"},
+    "billing_reporting_policy": {"singleton", "baseline_at", "enabled_at"},
+    "billing_close_snapshots": {"source_id", "turn_id", "transition_id", "dataset"},
+    "billing_shift_closure_details": {
+        "closure_source_instance_id",
+        "closure_turn_id",
+        "attention_source_instance_id",
+        "attention_id",
+        "global_attention_id",
+        "classification",
+    },
+    "users": {"id", "username", "role", "is_active", "permission_overrides"},
     "recibos": {
         "id",
         "numero",
@@ -3488,9 +3597,22 @@ _BOOTSTRAP_REQUIRED_SCHEMA = {
         "admission_global_attention_id",
     },
     "ars": {
-        "id", "nombre", "is_active", "suppress_honorarium_prompt",
+        "id",
+        "nombre",
+        "is_active",
+        "suppress_honorarium_prompt",
         "honorarium_prompt_enabled",
-        "honorarium_prompt_updated_at", "honorarium_prompt_updated_by",
+        "honorarium_prompt_updated_at",
+        "honorarium_prompt_updated_by",
+        "honorarium_specialties",
+    },
+    "universal_items": {"id", "categoria", "nombre", "materials_configured"},
+    "medication_material_links": {
+        "medication_id",
+        "material_id",
+        "units",
+        "updated_at",
+        "updated_by",
     },
     "active_sessions": {"session_id", "username", "is_active"},
     "admission_operational_sessions": {
@@ -3623,6 +3745,17 @@ def _read_database_schema_state(con) -> tuple[bool, bool, list[str]]:
     return bool(marker), compatible, missing
 
 
+def _complete_database_schema_preparation(status):
+    from client_security import ensure_schema as ensure_client_security_schema
+    from diagnosis_recommendation_schema import ensure_schema
+
+    with db_connect() as con:
+        ensure_schema(con)
+    with db_connect() as con:
+        ensure_client_security_schema(con)
+    return status
+
+
 def prepare_database_schema() -> str:
     """Skip historical DDL on compatible clients; migrate once under a global lock."""
     with db_connect() as con:
@@ -3630,7 +3763,7 @@ def prepare_database_schema() -> str:
     with db_connect() as con:
         marker_present, compatible, _missing = _read_database_schema_state(con)
     if marker_present and compatible:
-        return "ALREADY_COMPATIBLE"
+        return _complete_database_schema_preparation("ALREADY_COMPATIBLE")
 
     database_url = validate_database_url(DB_URL)
     lock_connection = psycopg2.connect(
@@ -3662,12 +3795,15 @@ def prepare_database_schema() -> str:
         if compatible:
             if not marker:
                 with db_connect() as con:
+                    from billing_money import install_money_storage
+
+                    install_money_storage(con)
                     con.execute(
                         """INSERT INTO schema_migrations(migration_id,app_version)
                            VALUES(%s,%s) ON CONFLICT(migration_id) DO NOTHING""",
                         (BOOTSTRAP_SCHEMA_MIGRATION_ID, BOOTSTRAP_APP_VERSION),
                     )
-            return "ALREADY_COMPATIBLE"
+            return _complete_database_schema_preparation("ALREADY_COMPATIBLE")
 
         write_main_app_log(
             "DATABASE_MIGRATION_REQUIRED",
@@ -3681,7 +3817,33 @@ def prepare_database_schema() -> str:
             "column:admission_operational_sessions.operational_revision",
             "column:admission_operational_sessions.turn_code",
         }
-        if missing and set(missing).issubset(operational_snapshot_columns):
+        closure_dispatch_columns = {
+            "column:billing_shift_closures.classification_version",
+            "column:billing_shift_closure_details.global_attention_id",
+            "table:billing_closure_dispatch_policy",
+        }
+        quantitative_closure_tables = {"table:billing_reporting_policy", "table:billing_close_snapshots"}
+        if missing and set(missing).issubset({"table:receipt_self_pay", "column:receipt_self_pay.paid_at"}):
+            from self_pay_billing import install_schema as install_self_pay_schema
+            from billing_close_store import install_close_snapshot_schema
+
+            with db_connect() as con:
+                install_self_pay_schema(con)
+                install_close_snapshot_schema(con)
+        elif missing and set(missing).issubset(quantitative_closure_tables):
+            from billing_close_store import install_close_snapshot_schema
+
+            with db_connect() as con:
+                install_close_snapshot_schema(con)
+        elif missing and set(missing).issubset(closure_dispatch_columns):
+            from billing_closure_recovery import install_closure_dispatch_schema
+
+            with db_connect() as con:
+                install_closure_dispatch_schema(con)
+                from billing_closure_categories import install_closure_categories
+
+                install_closure_categories(con)
+        elif missing and set(missing).issubset(operational_snapshot_columns):
             with db_connect() as con:
                 if "column:admission_operational_sessions.operational_revision" in missing:
                     con.execute(
@@ -3698,6 +3860,9 @@ def prepare_database_schema() -> str:
             db_init()
 
         with db_connect() as con:
+            from billing_money import install_money_storage
+
+            install_money_storage(con)
             compatible, missing = inspect_database_schema_compatibility(con)
             if not compatible:
                 raise DatabaseSchemaIncompatible(
@@ -3710,7 +3875,7 @@ def prepare_database_schema() -> str:
                    applied_at=NOW(),app_version=EXCLUDED.app_version""",
                 (BOOTSTRAP_SCHEMA_MIGRATION_ID, BOOTSTRAP_APP_VERSION),
             )
-        return "MIGRATED"
+        return _complete_database_schema_preparation("MIGRATED")
     finally:
         try:
             lock_cursor.execute(
@@ -3776,27 +3941,68 @@ def move_ars_item(ars_nombre: str, nombre: str, old_cat: str, new_cat: str):
     with db_connect() as con:
         con.execute("UPDATE ars_items SET categoria=%s WHERE categoria=%s AND nombre=%s AND ars_id=(SELECT id FROM ars WHERE nombre=%s)", (new_cat, old_cat, nombre, ars_nombre))
 
-def create_user(full_name: str, username: str, password: str, question: str, answer: str, role: str = ROLE_AUX):
+def _require_active_admin(
+    con, actor, message="Solo un administrador activo puede administrar usuarios."
+) -> dict:
+    """Re-read the acting user inside the transaction (audit S2, v1.3.18)."""
+    username = str((actor or {}).get("username") or "").strip()
+    row = con.execute(
+        "SELECT username,role,is_active FROM users WHERE username=%s FOR UPDATE",
+        (username,),
+    ).fetchone() if username else None
+    if not row or not is_administrator(dict(row)):
+        raise PermissionError(message)
+    return dict(row)
+
+
+def create_user(full_name: str, username: str, password: str, question: str, answer: str, role: str = ROLE_AUX, *, actor=None):
     full_name = (full_name or "").strip()
     username = (username or "").strip()
     question = (question or "").strip()
     answer = (answer or "").strip()
     if not full_name or not username or not password or not question or not answer: raise ValueError("Todos los campos son obligatorios.")
-    if len(password) < 4: raise ValueError("La contraseña debe tener al menos 4 caracteres.")
-    pwd_hash, pwd_salt = hash_secret(password)
-    ans_hash, ans_salt = hash_secret(answer.casefold())
+    require_password_strength(password)
     with db_connect() as con:
+        compatible = legacy_password_format_required(con)
+        pwd_hash, pwd_salt = hash_secret(password, compatible=compatible)
+        ans_hash, ans_salt = hash_secret(answer.casefold(), compatible=compatible)
+        if normalize_role(role) != ROLE_AUX:
+            # Self-registration creates auxiliaries only; other roles need an admin.
+            has_users = con.execute("SELECT EXISTS(SELECT 1 FROM users) AS present").fetchone()
+            if has_users and has_users["present"]:
+                _require_active_admin(con, actor)
         con.execute("""INSERT INTO users(full_name, username, role, password_hash, password_salt, security_question, security_answer_hash, security_answer_salt, is_active, created_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", (full_name, username, role, pwd_hash, pwd_salt, question, ans_hash, ans_salt, 1, now_str()))
 
 def authenticate_user(username: str, password: str):
     with db_connect() as con:
-        cur = con.execute("SELECT * FROM users WHERE username=%s", ((username or "").strip(),))
+        enforce_client_version(con, SIGEH_VERSION)
+        cur = con.execute("SELECT * FROM users WHERE username=%s FOR UPDATE", ((username or "").strip(),))
         row = cur.fetchone()
         if not row: return None
         if int(row["is_active"]) != 1: return None
-        if not verify_secret(password or "", row["password_hash"], row["password_salt"]): return None
+        assert_not_locked(row)
+        if not verify_secret(password or "", row["password_hash"], row["password_salt"]):
+            record_failed_attempt(con, row)
+            return None
+        clear_failed_attempts(con, row)
+        row = dict(row)
+        if needs_rehash(row["password_hash"]) and not legacy_password_format_required(con):
+            # Upgrade the verifier once every client can read the current format.
+            row["password_hash"], row["password_salt"] = hash_secret(password)
+            con.execute(
+                "UPDATE users SET password_hash=%s,password_salt=%s WHERE id=%s",
+                (row["password_hash"], row["password_salt"], row["id"]),
+            )
         con.execute("UPDATE users SET last_login=%s WHERE id=%s", (now_str(), row["id"]))
-        return dict(row)
+        return {**public_user(row), "_credential_fingerprint": credential_fingerprint(row)}
+
+
+def offline_credential_still_valid(username: str, fingerprint: str) -> bool:
+    """An offline session may publish only if the central user and password are unchanged."""
+    actor = get_user(username)
+    if not actor or int(actor.get("is_active") or 0) != 1 or not fingerprint:
+        return False
+    return hmac.compare_digest(str(fingerprint), credential_fingerprint(actor))
 
 
 def verify_user_credentials(username: str, password: str):
@@ -3814,7 +4020,7 @@ def verify_user_credentials(username: str, password: str):
         row["password_salt"],
     ):
         return None
-    return dict(row)
+    return public_user(row)
 
 def get_user(username: str):
     with db_connect() as con:
@@ -3917,23 +4123,33 @@ def authenticate_user_for_login(username: str, password: str):
                 stage="LOGIN_AUTHENTICATION",
             )
         except Exception as exc:
-            if not is_temporary_connection_error(exc):
+            if is_database_read_only_error(exc) or not is_temporary_connection_error(exc):
                 raise
         else:
             if user:
                 _OFFLINE_AUTH_CACHE.store_online_auth(
                     user, password, device_id
                 )
+            else:
+                # The server rejected the password or the user: retire the offline copy.
+                _OFFLINE_AUTH_CACHE.forget(username, device_id)
             return user
     return _OFFLINE_AUTH_CACHE.authenticate(
         username, password, device_id
     )
 
-def update_user_role(username: str, role: str):
-    with db_connect() as con: con.execute("UPDATE users SET role=%s WHERE username=%s", (role, username))
+def update_user_role(username: str, role: str, *, actor=None):
+    with db_connect() as con:
+        _require_active_admin(con, actor)
+        con.execute("UPDATE users SET role=%s WHERE username=%s", (role, username))
 
-def set_user_active(username: str, is_active: bool):
-    with db_connect() as con: con.execute("UPDATE users SET is_active=%s WHERE username=%s", (1 if is_active else 0, username))
+def set_user_active(username: str, is_active: bool, *, actor=None):
+    with db_connect() as con:
+        admin = _require_active_admin(con, actor)
+        con.execute("UPDATE users SET is_active=%s WHERE username=%s", (1 if is_active else 0, username))
+    if not is_active:
+        # Deactivation must also end the sessions the user already has open.
+        request_remote_logout(username, admin["username"], "Usuario desactivado", close_all=True)
 
 SESSION_TIMEOUT_SECONDS = IDLE_TIMEOUT_MINUTES * 60
 SESSION_HEARTBEAT_TIMEOUT_SECONDS = 180
@@ -4321,6 +4537,7 @@ def check_session_health(username: str, session_id: str) -> dict:
                                'ars_id',id,
                                'ars_name',nombre,
                                'suppress_honorarium_prompt',suppress_honorarium_prompt,
+                               'honorarium_specialties',COALESCE(to_jsonb(ars)->'honorarium_specialties','{}'::jsonb),
                                'updated_at',COALESCE(
                                    honorarium_prompt_updated_at,TO_TIMESTAMP(0)
                                )
@@ -4335,8 +4552,9 @@ def check_session_health(username: str, session_id: str) -> dict:
                       (SELECT row_to_json(operational) FROM operational) AS operational_context,
                       COALESCE((SELECT numeric_value FROM pricing),35.00) AS markup,
                       COALESCE((SELECT version FROM pricing),0) AS markup_version,
-                      (SELECT settings FROM honorarium_settings) AS honorarium_settings""",
-            (stamp, session_id, session_id, MEDICATION_MARKUP_SETTING_KEY),
+                      (SELECT settings FROM honorarium_settings) AS honorarium_settings,
+                       (SELECT jsonb_build_object('role',role,'is_active',is_active,'permission_overrides',permission_overrides) FROM users WHERE username=%s) AS permission_context""",
+            (stamp, session_id, session_id, MEDICATION_MARKUP_SETTING_KEY, username),
         ).fetchone()
     data = dict(row or {})
     operational_data = dict(data.get("operational_context") or {})
@@ -4348,6 +4566,7 @@ def check_session_health(username: str, session_id: str) -> dict:
             or operational_data.get("active_username") or ""
         ),
         "operational_context": operational_data,
+        "permission_context": data.get("permission_context"),
         "medication_markup_percent": (
             float(data.get("markup") or DEFAULT_MEDICATION_MARKUP_PERCENT)
         ),
@@ -4458,22 +4677,36 @@ def get_active_sessions_for_user(username: str) -> list[dict]:
             ).fetchall()
         ]
 
-def admin_reset_password(username: str, new_password: str):
-    pwd_hash, pwd_salt = hash_secret(new_password)
-    with db_connect() as con: con.execute("UPDATE users SET password_hash=%s, password_salt=%s WHERE username=%s", (pwd_hash, pwd_salt, username))
+def admin_reset_password(username: str, new_password: str, *, actor=None):
+    require_password_strength(new_password)
+    with db_connect() as con:
+        _require_active_admin(con, actor)
+        pwd_hash, pwd_salt = hash_secret(new_password, compatible=legacy_password_format_required(con))
+        target = con.execute("SELECT * FROM users WHERE username=%s FOR UPDATE", (username,)).fetchone()
+        con.execute("UPDATE users SET password_hash=%s, password_salt=%s WHERE username=%s", (pwd_hash, pwd_salt, username))
+        clear_failed_attempts(con, target)
 
 def reset_password_by_security(username: str, answer: str, new_password: str) -> bool:
+    require_password_strength(new_password)
     with db_connect() as con:
-        cur = con.execute("SELECT security_answer_hash, security_answer_salt FROM users WHERE username=%s", (username,))
+        cur = con.execute("SELECT * FROM users WHERE username=%s FOR UPDATE", (username,))
         row = cur.fetchone()
         if not row: return False
-        if not verify_secret((answer or "").strip().casefold(), row["security_answer_hash"], row["security_answer_salt"]): return False
-        pwd_hash, pwd_salt = hash_secret(new_password)
+        # The security question shares the login lockout (audit S3).
+        assert_not_locked(row)
+        if not verify_secret((answer or "").strip().casefold(), row["security_answer_hash"], row["security_answer_salt"]):
+            record_failed_attempt(con, row)
+            return False
+        pwd_hash, pwd_salt = hash_secret(new_password, compatible=legacy_password_format_required(con))
         con.execute("UPDATE users SET password_hash=%s, password_salt=%s WHERE username=%s", (pwd_hash, pwd_salt, username))
+        clear_failed_attempts(con, row)
         return True
 
-def delete_user_db(username: str):
+def delete_user_db(username: str, *, actor=None):
     with db_connect() as con:
+        admin = _require_active_admin(con, actor)
+        if str(username).strip().casefold() == admin["username"].strip().casefold():
+            raise PermissionError("No puedes eliminar tu propio usuario.")
         con.execute("DELETE FROM users WHERE username=%s", (username,))
 
 def get_security_question(username: str):
@@ -4483,29 +4716,16 @@ def get_security_question(username: str):
         return row["security_question"] if row else ""
 
 def ars_list():
+    from ars_management import selectable_insurer_names
+
     with db_connect() as con:
-        cur = con.execute(
-            "SELECT nombre FROM ars "
-            "WHERE is_active=1 AND COALESCE(billing_enabled,TRUE)=TRUE "
-            "ORDER BY nombre"
-        )
-        names = {
-            str(r["nombre"] or "").strip()
-            for r in cur.fetchall()
-            if medication_ars_is_selectable(r["nombre"])
-        }
+        rows = con.execute("SELECT nombre,is_active,billing_enabled FROM ars ORDER BY nombre").fetchall()
     try:
-        names.update(
-            name
-            for name in AdmissionReadOnlyRepository().list_canonical_ars()
-            if medication_ars_is_selectable(name)
-        )
+        admission_names = AdmissionReadOnlyRepository().list_canonical_ars()
     except AdmissionBridgeError as exc:
         write_runtime_log(f"Catálogo ARS de Admisión no disponible: {exc}")
-    return sorted(
-        (name for name in names if medication_ars_is_selectable(name)),
-        key=str.casefold,
-    )
+        admission_names = []
+    return selectable_insurer_names(rows, admission_names, medication_ars_is_selectable)
 
 
 class HonorariumPromptSettingsCache:
@@ -4530,6 +4750,7 @@ class HonorariumPromptSettingsCache:
                 "ars_id": ars_id,
                 "ars_name": name,
                 "suppress_honorarium_prompt": suppressed,
+                "honorarium_specialties": honorarium_policy_snapshot(row),
             }
             if ars_id:
                 by_id[ars_id] = value
@@ -4553,6 +4774,13 @@ class HonorariumPromptSettingsCache:
     def suppressed(self, *, ars_id=0, ars_name="") -> bool:
         return bool(self.value(ars_id=ars_id, ars_name=ars_name))
 
+    def specialty_policy(self, *, ars_id=0, ars_name=""):
+        with self._lock:
+            row = self._by_id.get(int(ars_id or 0)) or self._by_name.get(
+                remove_accents(str(ars_name or ""))
+            )
+            return honorarium_policy_snapshot(row) if row is not None else None
+
     def rows(self) -> list[dict]:
         with self._lock:
             return [dict(row) for row in self._by_id.values()]
@@ -4561,14 +4789,159 @@ class HonorariumPromptSettingsCache:
 HONORARIUM_PROMPT_SETTINGS = HonorariumPromptSettingsCache()
 
 
+def receipt_honorarium_allowed(context):
+    from billing_item_rules import honorarium_allowed
+
+    coverage = getattr(context, "coverage_combo", None)
+    if coverage is not None and coverage_code(coverage.currentText()) != "ASEGURADO":
+        return True
+    policy = HONORARIUM_PROMPT_SETTINGS.specialty_policy(
+        ars_id=getattr(context, "_current_ars_id", 0),
+        ars_name=getattr(context, "current_ars", ""),
+    )
+    if policy is None:
+        policy = getattr(context, "_current_honorarium_specialties", {})
+    attention = dict(getattr(context, "current_admission_attention", None) or {})
+    specialty = (
+        attention.get("specialty")
+        or attention.get("specialty_snapshot")
+        or attention.get("especialidad")
+        or getattr(context, "_editing_specialty_snapshot", "")
+    )
+    try:
+        return honorarium_allowed(policy, specialty)
+    except ValueError:
+        return False
+
+
+def _audit_billing_item_rule(con, user, action, entity_type, identity, details):
+    _insert_action_history(
+        con,
+        user["username"],
+        action,
+        json.dumps(details, ensure_ascii=False, sort_keys=True),
+        module="Facturación",
+        entity_type=entity_type,
+        entity_id=str(identity),
+        role=user.get("role", ""),
+    )
+
+
+def load_billing_material_rules():
+    from billing_item_rule_store import load_material_rules
+
+    with db_connect() as con:
+        return load_material_rules(con)
+
+
+def refresh_billing_material_catalog():
+    from billing_item_rule_store import load_material_rules
+
+    with db_connect() as con:
+        data = load_material_rules(con)
+        rows = con.execute(
+            "SELECT categoria,nombre,precio FROM universal_items WHERE is_active=1 ORDER BY categoria,nombre"
+        ).fetchall()
+    data["universal"] = {
+        category: {
+            row["nombre"]: float(row["precio"])
+            for row in rows
+            if row["categoria"] == category
+        }
+        for category in UNIVERSAL_CATEGORIES
+    }
+    data["ars_names"] = ars_list()
+    return data
+
+
+def load_medication_material_editor(medication_id):
+    from billing_item_rule_store import load_material_editor
+
+    with db_connect() as con:
+        return load_material_editor(con, medication_id)
+
+
+def save_medication_material_links(medication_id, quantities, current_user):
+    from billing_item_rule_store import load_material_editor, save_material_links
+
+    with db_connect() as con:
+        save_material_links(
+            con,
+            medication_id,
+            quantities,
+            current_user,
+            allowed=user_is_admin,
+            audit=_audit_billing_item_rule,
+        )
+        return load_material_editor(con, medication_id)
+
+
+def _specialty_honorarium_catalog(context):
+    if not receipt_honorarium_allowed(context):
+        return {}
+    return dict((getattr(context, "ars_cache", {}) or {}).get("Honorarios") or {})
+
+
+def _save_specialty_changes(con, changes, user):
+    if changes is None:
+        return
+    from billing_item_rule_store import save_honorarium_policies
+
+    save_honorarium_policies(
+        con, changes, user, allowed=user_is_admin, audit=_audit_billing_item_rule
+    )
+
+
+def _specialty_checkboxes(table, index, policy, flags):
+    from billing_specialties import SPECIALTIES
+    from billing_item_rules import honorarium_allowed
+
+    for column, specialty in enumerate(SPECIALTIES, 2):
+        checkbox = QTableWidgetItem()
+        checkbox.setFlags(flags)
+        checkbox.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        checkbox.setCheckState(
+            Qt.CheckState.Checked
+            if honorarium_allowed(policy, specialty)
+            else Qt.CheckState.Unchecked
+        )
+        table.setItem(index, column, checkbox)
+
+
+def _adjust_linked_material_quantity(context, row, quantity):
+    controller = getattr(context, "material_cart", None)
+    if controller is None:
+        return row, quantity
+    name_item = context.cart_table.item(row, 1)
+    quantity = controller.quantity_changed(row, quantity)
+    return context.cart_table.row(name_item), quantity
+
+
+def _material_cart_action(context, method, *args):
+    controller = getattr(context, "material_cart", None)
+    if controller is not None:
+        getattr(controller, method)(*args)
+
+
+def _defer_material_query_close(context, event):
+    worker = getattr(context, "_material_rules_worker", None)
+    if worker is None or not worker.isRunning():
+        return False
+    worker.finished.connect(context.close, Qt.ConnectionType.SingleShotConnection)
+    event.ignore()
+    return True
+
+
+def _closing_user_data(context):
+    return context.current_user if isinstance(context.current_user, dict) else {}
+
+
 def should_show_honorarium_prompt(ars_id, receipt_context) -> bool:
     """Resolve the prompt entirely from the loaded receipt/catalog caches."""
     ars_name = str(getattr(receipt_context, "current_ars", "") or "").strip()
     if not ars_name:
         return False
-    honorariums = dict(
-        (getattr(receipt_context, "ars_cache", {}) or {}).get("Honorarios") or {}
-    )
+    honorariums = _specialty_honorarium_catalog(receipt_context)
     if not honorariums:
         return False
     if receipt_context.cart_has_category("Honorarios"):
@@ -4596,6 +4969,7 @@ def load_ars_honorarium_prompt_settings() -> list[dict]:
         rows = con.execute(
             """SELECT id AS ars_id,nombre AS ars_name,
                       suppress_honorarium_prompt,
+                      COALESCE(to_jsonb(ars)->'honorarium_specialties','{}'::jsonb) AS honorarium_specialties,
                       COALESCE(honorarium_prompt_updated_at,TO_TIMESTAMP(0)) AS updated_at
                  FROM ars
                 WHERE is_active=1
@@ -4606,7 +4980,7 @@ def load_ars_honorarium_prompt_settings() -> list[dict]:
     return result
 
 
-def save_ars_honorarium_prompt_settings(changes: dict, current_user: dict) -> list[dict]:
+def save_ars_honorarium_prompt_settings(changes: dict, current_user: dict, *, specialty_changes=None) -> list[dict]:
     if not user_is_admin(current_user):
         raise PermissionError(
             "Solo el Administrador puede modificar las excepciones de Honorarios por ARS."
@@ -4614,6 +4988,7 @@ def save_ars_honorarium_prompt_settings(changes: dict, current_user: dict) -> li
     normalized = {int(key): bool(value) for key, value in dict(changes or {}).items()}
     username = str(current_user.get("username") or "Sistema")
     with db_connect() as con:
+        _save_specialty_changes(con, specialty_changes, current_user)
         rows = con.execute(
             """SELECT id,nombre,suppress_honorarium_prompt
                  FROM ars
@@ -4662,6 +5037,7 @@ def save_ars_honorarium_prompt_settings(changes: dict, current_user: dict) -> li
         refreshed = con.execute(
             """SELECT id AS ars_id,nombre AS ars_name,
                       suppress_honorarium_prompt,
+                      COALESCE(to_jsonb(ars)->'honorarium_specialties','{}'::jsonb) AS honorarium_specialties,
                       COALESCE(honorarium_prompt_updated_at,TO_TIMESTAMP(0)) AS updated_at
                  FROM ars WHERE is_active=1 ORDER BY nombre"""
         ).fetchall()
@@ -4729,8 +5105,46 @@ def upsert_ars(nombre: str, sala: float = 0.0, consulta: float = 0.0):
             (nombre, float(sala), float(consulta)),
         )
 
-def delete_ars(nombre: str):
-    with db_connect() as con: con.execute("UPDATE ars SET is_active=0 WHERE nombre=%s", (nombre,))
+def delete_ars(nombre: str, current_user):
+    from billing_item_rule_store import _administrator
+
+    with db_connect() as con:
+        user = _administrator(con, current_user, user_is_admin)
+        con.execute("UPDATE ars SET is_active=0 WHERE nombre=%s", (nombre,))
+        con.execute(
+            "UPDATE billing_pricing_settings SET version=version+1,updated_at=NOW() WHERE setting_key='medication_markup_percent'"
+        )
+        _audit_billing_item_rule(
+            con, user, "ARS_DISABLED", "ars", nombre, {"ars": nombre}
+        )
+
+
+def preview_ars_merge(source, destination, current_user):
+    from ars_management import merge_preview
+    from billing_item_rule_store import _administrator
+
+    if not user_is_admin(current_user):
+        raise PermissionError("Solo el administrador puede fusionar ARS.")
+    with db_connect() as con:
+        _administrator(con, current_user, user_is_admin)
+        return merge_preview(con, source, destination)
+
+
+def merge_billing_insurers(source, destination, current_user, token):
+    from ars_management import merge_equivalent_ars
+
+    with db_connect() as con:
+        result = merge_equivalent_ars(
+            con,
+            source,
+            destination,
+            current_user,
+            allowed=user_is_admin,
+            audit=_audit_billing_item_rule,
+            expected_token=token,
+        )
+    ARS_RUNTIME_CACHE.invalidate()
+    return result
 
 def get_universal(categoria: str) -> dict:
     with db_connect() as con:
@@ -4747,7 +5161,7 @@ def delete_universal(categoria: str, nombre: str):
 def load_universal_catalog_admin_data() -> dict:
     with db_connect() as con:
         items = con.execute(
-            """SELECT categoria,nombre,precio,is_active
+            """SELECT categoria,nombre,precio,is_active,id
                FROM universal_items
                WHERE categoria IN ('Medicamentos','Materiales')
                ORDER BY categoria,nombre"""
@@ -4798,7 +5212,13 @@ def mutate_universal_catalog(
                    WHERE categoria=%s AND nombre=%s""",
                 (new_name, float(base_price), category, name),
             )
-        elif action in {"ACTIVATE", "DEACTIVATE", "DELETE"}:
+        elif action == "DELETE":
+            from billing_item_rule_store import _administrator
+            from catalog_removal import delete_catalog_item
+
+            _administrator(con, current_user, user_is_admin)
+            delete_catalog_item(con, category, name)
+        elif action in {"ACTIVATE", "DEACTIVATE"}:
             active = 1 if action == "ACTIVATE" else 0
             con.execute(
                 """UPDATE universal_items SET is_active=%s
@@ -4807,17 +5227,68 @@ def mutate_universal_catalog(
             )
         else:
             raise ValueError("Acción de catálogo inválida.")
-        details = (
-            f"{category}: {name or new_name}"
-            + (f" → {new_name} · precio base RD$ {float(base_price):,.2f}" if action in {"UPSERT", "EDIT"} else "")
-            + f" · Dispositivo {device_name} ({device_id})"
-        )
+        details = _catalog_mutation_details(category, name, new_name, action, base_price, device_id, device_name)
         _insert_action_history(
             con, username, f"CATALOG_{action}", details,
             module="Facturación", entity_type="catálogo_universal",
             entity_id=f"{category}|{new_name or name}",
             role=current_user.get("role", ""), ars_name="CATÁLOGO UNIVERSAL",
         )
+
+
+def delete_universal_catalog_selection(
+    category, item_ids, *, current_user, confirmed_active_ids=(),
+):
+    from billing_item_rule_store import _administrator
+    from catalog_removal import delete_catalog_items
+
+    if not user_is_admin(current_user):
+        raise PermissionError("Solo el administrador puede gestionar el catálogo.")
+    if category not in UNIVERSAL_CATEGORIES:
+        raise ValueError("Categoría universal inválida.")
+    device_id, device_name = _local_device_identity()
+    with db_connect() as con:
+        admin = _administrator(con, current_user, user_is_admin)
+        rows = delete_catalog_items(
+            con, category, item_ids, confirmed_active_ids=confirmed_active_ids,
+        )
+        if rows:
+            _audit_catalog_deletions(con, admin, category, rows, device_id, device_name)
+    return len(rows)
+
+
+def _audit_catalog_deletions(con, admin, category, rows, device_id, device_name):
+    names = [row["nombre"] for row in rows]
+    details = [
+        _sanitize_audit_details(
+            _catalog_mutation_details(category, name, "", "DELETE", 0, device_id, device_name)
+        )
+        for name in names
+    ]
+    con.execute(
+        """INSERT INTO action_history(
+               username,action,details,role_snapshot,module,entity_type,entity_id,ars_name,created_at
+           ) SELECT %s,'CATALOG_DELETE',deleted_item.details,%s,'Facturación','catálogo_universal',
+                    deleted_item.entity_id,'CATÁLOGO UNIVERSAL',%s
+             FROM unnest(%s::text[], %s::text[]) AS deleted_item(entity_id,details)""",
+        (admin["username"], admin["role"], now_str(),
+         [f"{category}|{name}" for name in names], details),
+    )
+
+
+def _catalog_mutation_details(
+    category, name, new_name, action, base_price, device_id, device_name
+):
+    return (
+        f"{category}: {name or new_name}"
+        + (
+            f" → {new_name} · precio base RD$ {float(base_price):,.2f}"
+            if action in {"UPSERT", "EDIT"}
+            else ""
+        )
+        + f" · Dispositivo {device_name} ({device_id})"
+    )
+
 
 def _ensure_ars(nombre_ars: str):
     nombre_ars = require_medication_ars(nombre_ars)
@@ -4871,6 +5342,7 @@ def load_ars_runtime_data(ars_name: str) -> dict:
         rows = con.execute(
             """SELECT a.id AS ars_id,a.sala_emergencia,a.consulta_price,
                       a.suppress_honorarium_prompt,
+                      COALESCE(to_jsonb(a)->'honorarium_specialties','{}'::jsonb) AS honorarium_specialties,
                       ai.categoria,ai.nombre AS item_name,ai.precio AS item_price
                FROM ars a
                LEFT JOIN ars_items ai ON ai.ars_id=a.id AND ai.is_active=1
@@ -4897,6 +5369,7 @@ def load_ars_runtime_data(ars_name: str) -> dict:
         "suppress_honorarium_prompt": bool(
             first.get("suppress_honorarium_prompt")
         ),
+        "honorarium_specialties": honorarium_policy_snapshot(first),
         "catalogs": categories,
         "loaded_at": time.time(),
     }
@@ -4916,14 +5389,19 @@ def get_next_recibo_number() -> int:
 
 
 def _admission_values(attention) -> tuple:
+    from billing_specialties import receipt_specialty_snapshot
+
     if not attention:
+        global_id = receipt_admission_uuid(None, write_runtime_log)
         return (
-            None, None, "", "", "", None, None, "", "", "", "", "", "EMERGENCIA", "", "", "",
+            None, None, "", "", "", None, None, "", None, "", "", "", "EMERGENCIA", "", "", global_id,
         )
     if isinstance(attention, AdmissionAttention):
         data = attention.snapshot()
     else:
         data = dict(attention)
+    global_id = receipt_admission_uuid(data.get("global_attention_id"), write_runtime_log)
+    data["global_attention_id"] = global_id
     snapshot_hash = str(data.get("snapshot_hash") or "").strip()
     if not snapshot_hash:
         snapshot_hash = stable_snapshot_hash(data)
@@ -4936,14 +5414,14 @@ def _admission_values(attention) -> tuple:
         now_str(),
         str(data.get("linked_by") or ""),
         str(data.get("source_updated_at") or ""),
-        str(data.get("source_instance_id") or "LEGACY"),
+        str(data.get("source_instance_id") or "").strip() or None,
         snapshot_hash,
         str(data.get("coverage_status") or ""),
         str(data.get("billing_readiness") or ""),
         str(data.get("attention_type") or data.get("service_type") or "EMERGENCIA"),
-        str(data.get("specialty") or ""),
+        receipt_specialty_snapshot(data.get("specialty")),
         str(data.get("admission_username") or ""),
-        str(data.get("global_attention_id") or ""),
+        global_id,
     )
 
 
@@ -4981,12 +5459,20 @@ def get_receipt_for_admission_attention(
 
 
 def _billing_projection_denial(row: dict, user: dict, access: dict):
-    if access["reason_code"] == "HISTORICAL_ROLE_DENIED":
-        return (
-            "HISTORICAL_ROLE_DENIED",
-            "Tu rol no puede facturar atenciones históricas no heredadas.",
-        )
-    if str(row.get("readiness") or "") != READINESS_READY:
+    from billing_admission_edit import admission_ready_for_receipt_correction
+    historical_denials = {
+        "HISTORICAL_SOURCE_DENIED": "La atención no pertenece a la operación central vigente.",
+        "HISTORICAL_TIME_DENIED": (
+            "Tu rol solo puede enviar a Facturación emergencias de menos de 2 días."
+        ),
+        "HISTORICAL_ROLE_DENIED": (
+            "Tu rol no puede facturar atenciones históricas no heredadas."
+        ),
+    }
+    historical_reason = historical_denials.get(access["reason_code"])
+    if historical_reason:
+        return access["reason_code"], historical_reason
+    if not admission_ready_for_receipt_correction(row):
         return "NOT_READY", "La atención todavía no está lista para facturación."
     if not admission_ars_is_visible(row.get("canonical_ars")):
         ars_key = medication_ars_key(row.get("canonical_ars"))
@@ -5038,6 +5524,18 @@ def _apply_billing_projection_outcome(
         )
 
 
+def _billing_projection_lookup(attention_id, source, global_id):
+    if global_id:
+        try:
+            normalized_uuid = str(uuid.UUID(global_id))
+        except ValueError:
+            return "FALSE", ()
+        return "p.global_attention_id=%s::uuid", (normalized_uuid,)
+    if source:
+        return "p.attention_id=%s AND p.source_instance_id=%s", (attention_id, source)
+    return "p.attention_id=%s", (attention_id,)
+
+
 def evaluate_attention_billing_eligibility(
     attention_id: int,
     user_context=None,
@@ -5045,6 +5543,8 @@ def evaluate_attention_billing_eligibility(
     source_instance_id: str = "",
     global_attention_id: str = "",
     session_id: str = "",
+    receipt_id: int | None = None,
+    connection=None,
 ) -> dict:
     """Reconsulta la proyección central y aplica la regla canónica única.
 
@@ -5057,32 +5557,29 @@ def evaluate_attention_billing_eligibility(
         return _evaluate_hybrid_eligibility(None, dict(user_context or {}))
     source = str(source_instance_id or "").strip()
     global_id = str(global_attention_id or "").strip()
-    allow_claim_override = can_override_admission_billing_claim(
-        dict(user_context or {})
-    )
+    identity_sql, identity_params = _billing_projection_lookup(identity, source, global_id)
     receipt_identity = admission_receipt_identity_sql("receipt", "p")
+    inherited_scope = inherited_attention_sql("p", "active", "inheritance")
     eligibility_sql = "".join((
-            """SELECT p.*,
+            f"""SELECT p.*,
+                      p.created_at_effective_utc >
+                          CURRENT_TIMESTAMP - INTERVAL '2 days'
+                          AS within_history_billing_window,
                       receipt.id AS linked_receipt_id,
                       receipt.estado_facturacion AS linked_billing_status,
                       receipt.estado_documento AS linked_document_status,
+                      receipt.turno_origen_id AS receipt_origin_turn,
+                      receipt.turno_procesamiento_id AS receipt_processing_turn,
+                      receipt.herencia_estado AS receipt_inheritance_state,
                       ars_match.billing_enabled AS ars_billing_enabled,
                       active.operational_source_id AS active_operational_source_id,
                       active.turn_id AS active_turn_id,
-                      EXISTS(
-                          SELECT 1 FROM admission_shift_inheritances inheritance
-                          WHERE inheritance.source_instance_id=p.source_instance_id
-                            AND inheritance.attention_id=p.attention_id
-                            AND inheritance.turno_origen_id=p.turn_id
-                            AND inheritance.estado='PENDIENTE'
-                      ) AS explicitly_inherited,
+                      {inherited_scope} AS explicitly_inherited,
                       EXISTS(
                           SELECT 1 FROM admission_billing_claims claim
                           WHERE claim.source_instance_id=p.source_instance_id
                             AND claim.attention_id=p.attention_id
-                             AND claim.expires_at>NOW()
-                             AND claim.session_id<>%s
-                             AND NOT %s
+                             AND {foreign_claim_sql('claim')}
                        ) AS claimed_elsewhere
                       ,EXISTS(
                           SELECT 1 FROM admission_quick_list_dismissals dismissal
@@ -5092,13 +5589,15 @@ def evaluate_attention_billing_eligibility(
                        ) AS dismissed_from_quick_list
                FROM admission_attention_projection p
                LEFT JOIN LATERAL (
-                   SELECT id,estado_facturacion,estado_documento
+                   SELECT id,estado_facturacion,estado_documento,
+                          turno_origen_id,turno_procesamiento_id,herencia_estado
                    FROM recibos receipt
                    WHERE """,
             receipt_identity,
-            """
+            f"""
                      AND receipt.is_deleted=0
-                   ORDER BY receipt.id DESC LIMIT 1
+                   ORDER BY CASE WHEN receipt.id=%s THEN 1 ELSE 0 END,
+                            receipt.id DESC LIMIT 1
                ) receipt ON TRUE
                LEFT JOIN LATERAL (
                    SELECT billing_enabled FROM ars
@@ -5106,33 +5605,40 @@ def evaluate_attention_billing_eligibility(
                    ORDER BY id LIMIT 1
                ) ars_match ON TRUE
                LEFT JOIN LATERAL (
-                   SELECT operational_source_id,turn_id
-                   FROM admission_operational_sessions
-                   WHERE status='ACTIVE' ORDER BY updated_at DESC LIMIT 1
+                   {CURRENT_OPERATIONAL_SHIFT_SQL}
                ) active ON TRUE
-               WHERE (
-                       (%s<>'' AND p.global_attention_id::TEXT=%s)
-                    OR (%s='' AND p.attention_id=%s
-                        AND (%s='' OR p.source_instance_id=%s))
-               )
-                 AND COALESCE(p.is_deleted,FALSE)=FALSE
+               LEFT JOIN admission_shift_inheritances inheritance
+                 ON inheritance.source_instance_id=p.source_instance_id
+                AND inheritance.attention_id=p.attention_id
+                AND inheritance.turno_origen_id=p.turn_id
+                AND inheritance.estado='PENDIENTE'
+               WHERE {identity_sql}
                ORDER BY p.synced_at DESC LIMIT 1""",
     ))
-    rows, _timings = CentralAdmissionReader().fetch_all(
-            eligibility_sql,
-            (
-                str(session_id or ""), bool(allow_claim_override),
-                global_id, global_id, global_id,
-                identity, source, source,
-            ),
+    params = (
+                str(session_id or ""),
+                str(os.environ.get("COMPUTERNAME") or "ESTACION"),
+                str(dict(user_context or {}).get("username") or ""),
+                receipt_id,
+                *identity_params,
+    )
+    if connection is not None:
+        rows = connection.execute(eligibility_sql, params).fetchall()
+    else:
+        rows, _timings = CentralAdmissionReader().fetch_all(
+            eligibility_sql, params,
             operation="evaluate_attention_billing_eligibility",
             sql_stage="ELIGIBILITY_REVALIDATION_QUERY",
             current_user=user_context,
             statement_timeout_ms=10000,
-    )
+        )
     if not rows:
         return _evaluate_hybrid_eligibility(None, dict(user_context or {}))
-    row = dict(rows[0])
+    from billing_admission_edit import apply_owned_receipt_context
+
+    row = apply_owned_receipt_context(dict(rows[0]), receipt_id)
+    if not row.get("active_operational_source_id") or not row.get("active_turn_id"):
+        raise AdmissionBridgeError("No se pudo resolver la identidad operacional central vigente.")
     access = evaluate_admission_billing_access(
         row,
         dict(user_context or {}),
@@ -5171,6 +5677,21 @@ def evaluate_attention_billing_eligibility(
         row,
         dict(user_context or {}),
         access,
+    )
+    if row.get("is_deleted"):
+        result.update(eligible=False, reason_code="TOMBSTONED",
+                      reason="La atención fue anulada centralmente.")
+    write_runtime_log(
+        "BILLING_CANDIDATE_EVALUATED BILLING_FINAL_ELIGIBILITY "
+        f"editing_receipt_id={receipt_id} own_receipt={row.get('editing_own_receipt', False)} "
+        f"global_attention_id={_billing_admission_log_token(row.get('global_attention_id'))} "
+        f"source={_billing_admission_log_token(row.get('operational_source_id'))} "
+        f"turn={_projection_int(row.get('turn_id'))} "
+        f"active_turn={_projection_int(row.get('active_turn_id'))} "
+        f"eligibility={bool(result.get('eligible'))} "
+        f"receipt_state={_billing_admission_log_token(result.get('billing_status'))} "
+        f"claim_active={bool(row.get('claimed_elsewhere'))} "
+        f"reason={_billing_admission_log_token(result.get('reason_code'))}"
     )
     result["_projection"] = row
     return result
@@ -5568,6 +6089,7 @@ def _attention_from_projection(row) -> AdmissionAttention:
             data.get("processing_turn_id") or data.get("turn_id")
         ),
         has_detail_sheet=bool(data.get("has_detail_sheet")),
+        billing_claim_acquired_at=str(data.get("billing_claim_acquired_at") or ""),
         global_attention_id=str(data.get("global_attention_id") or ""),
         global_patient_id=str(data.get("global_patient_id") or ""),
         operational_source_id=str(data.get("operational_source_id") or ""),
@@ -5738,14 +6260,53 @@ class CentralAdmissionReader:
 class BillingAdmissionQueryService:
     """Canonical read service shared by the selector and Admission history."""
 
-    def __init__(self, repository=None, central_reader=None):
+    def __init__(self, repository=None, central_reader=None, snapshot_cache=None):
         # Retained only for call compatibility. Central Billing reads must not
         # depend on a station's local SQLite replica.
         self.repository = repository
         self.central_reader = central_reader or CentralAdmissionReader()
+        self.snapshot_cache = snapshot_cache
+
+    def _fetch_candidate_rows(self, sql, params, **options):
+        reader = self.central_reader.fetch_all
+        if self.snapshot_cache is not None:
+            return self.snapshot_cache.fetch(reader, sql, params, **options)
+        return reader(sql, params, **options)
 
     def current_shift(self) -> dict:
-        return self.central_reader.current_operational_context()
+        context = self.central_reader.current_operational_context()
+        write_runtime_log(
+            "BILLING_CURRENT_TURN "
+            f"source={_billing_admission_log_token(context.get('operational_source_id'))} "
+            f"turn={_projection_int(context.get('turn_id'))}"
+        )
+        return context
+
+    def diagnose_missing_search(self, identifier, *, session_id, current_user):
+        """Bounded, explicit-search diagnosis; never log patient identifiers."""
+        text = str(identifier).strip()
+        digits = re.sub(r"\D", "", text)
+        rows, _timings = self.central_reader.fetch_all(
+            f"""SELECT p.attention_id,p.source_instance_id,p.global_attention_id
+                FROM admission_attention_projection p
+                WHERE {normalized_name_sql('p.patient_name')} LIKE {normalized_name_sql('%s')}
+                   OR p.global_attention_id::TEXT=%s
+                   OR (%s<>'' AND (p.nss_snapshot=%s OR p.cedula_snapshot=%s
+                                   OR p.attention_id::TEXT=%s))
+                ORDER BY p.created_at_effective_utc DESC NULLS LAST LIMIT 5""",
+            (f"%{text}%", text, digits, digits, digits, digits),
+            operation="diagnose_missing_search", sql_stage="CANDIDATE_REASON_LOOKUP",
+            current_user=current_user, statement_timeout_ms=5000,
+        )
+        for row in rows:
+            evaluate_attention_billing_eligibility(
+                row["attention_id"], current_user,
+                source_instance_id=str(row.get("source_instance_id") or ""),
+                global_attention_id=str(row.get("global_attention_id") or ""),
+                session_id=session_id,
+            )
+        if not rows:
+            write_runtime_log("BILLING_CANDIDATE_EVALUATED reason=NO_CENTRAL_MATCH")
 
     def get_operational_candidates(
         self,
@@ -5763,6 +6324,7 @@ class BillingAdmissionQueryService:
         # Former callers may still pass this flag. Privilege never turns all
         # previous shifts into inherited work.
         del allow_all_unbilled
+        del allow_claim_override
         shift = self.current_shift()
         search_text = str(identifier or "").strip()
         digits = re.sub(r"\D", "", search_text)
@@ -5775,18 +6337,11 @@ class BillingAdmissionQueryService:
             turn_filter = "ACTUAL"
         ars_exclusion = admission_ars_sql_exclusion("p.canonical_ars")
         receipt_identity = admission_receipt_identity_sql("r", "p")
+        inherited_scope = inherited_attention_sql("p", "cs", "inheritance")
         started = perf_counter()
-        rows, timings = self.central_reader.fetch_all(
+        rows, timings = self._fetch_candidate_rows(
                 f"""WITH current_shift AS (
-                       SELECT operational_source_id,
-                              turn_id
-                       FROM admission_operational_sessions session
-                       JOIN sigeh_product_state product
-                         ON product.singleton=1
-                        AND product.production_epoch_id=session.production_epoch_id
-                       WHERE session.status='ACTIVE'
-                       ORDER BY session.updated_at DESC
-                       LIMIT 1
+                       {CURRENT_OPERATIONAL_SHIFT_SQL}
                    )
                    SELECT p.source_instance_id,p.attention_id,p.patient_id,
                           p.turn_id,p.service_date,p.service_time,p.patient_name,
@@ -5811,20 +6366,12 @@ class BillingAdmissionQueryService:
                     AND inheritance.turno_origen_id=p.turn_id
                     AND inheritance.estado='PENDIENTE'
                    WHERE (
-                           (%s='TODOS' AND (
-                               p.turn_id=cs.turn_id
-                               OR inheritance.attention_id IS NOT NULL
-                           ))
-                        OR (%s='ACTUAL' AND p.turn_id=cs.turn_id)
-                        OR (%s='HEREDADO' AND p.turn_id<>cs.turn_id
-                            AND inheritance.attention_id IS NOT NULL)
-                     )
-                     AND (
-                          p.turn_id=cs.turn_id
-                          OR inheritance.attention_id IS NOT NULL
+                           (%s IN ('ACTUAL','TODOS') AND p.turn_id=cs.turn_id)
+                        OR (%s IN ('HEREDADO','TODOS') AND {inherited_scope})
                      )
                      AND p.readiness=%s
                      AND {ars_exclusion}
+                     AND {ars_enabled_sql()}
                      AND (%s OR p.coverage_status<>%s)
                      AND UPPER(TRIM(COALESCE(p.service_type,'')))='EMERGENCIA'
                      AND COALESCE(p.is_deleted,FALSE)=FALSE
@@ -5836,13 +6383,11 @@ class BillingAdmissionQueryService:
                              AND r.is_deleted=0
                      )
                      AND (
-                           %s
-                           OR NOT EXISTS (
+                           NOT EXISTS (
                                SELECT 1 FROM admission_billing_claims c
                                WHERE c.source_instance_id=p.source_instance_id
                                  AND c.attention_id=p.attention_id
-                                 AND c.expires_at>NOW()
-                                 AND c.session_id<>%s
+                                 AND {foreign_claim_sql('c')}
                            )
                      )
                      AND NOT EXISTS (
@@ -5853,7 +6398,9 @@ class BillingAdmissionQueryService:
                      )
                      AND (
                            %s=''
-                        OR (NOT %s AND p.patient_name ILIKE %s)
+                        OR (NOT %s AND {normalized_name_sql('p.patient_name')}
+                            LIKE {normalized_name_sql('%s')})
+                        OR p.global_attention_id::TEXT=%s
                         OR (%s AND (
                                COALESCE(p.nss_snapshot,'')=%s
                             OR COALESCE(p.cedula_snapshot,'')=%s
@@ -5867,13 +6414,15 @@ class BillingAdmissionQueryService:
                             COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT) DESC
                    LIMIT %s OFFSET %s""",
                 (
-                    turn_filter, turn_filter, turn_filter,
+                    turn_filter, turn_filter,
                     READINESS_READY,
                     bool(allow_uninsured), COVERAGE_UNINSURED_DECLARED,
-                    bool(allow_claim_override),
                     str(session_id or ""),
+                    str(os.environ.get("COMPUTERNAME") or "ESTACION"),
+                    str(dict(current_user or {}).get("username") or ""),
                     search_text,
                     bool(numeric_search), search_like,
+                    search_text,
                     bool(numeric_search), digits, digits, digits,
                     max(1, min(int(limit), 5000)),
                     max(0, int(offset)),
@@ -5884,6 +6433,10 @@ class BillingAdmissionQueryService:
                 context=shift,
         )
         query_elapsed_ms = (perf_counter() - started) * 1000.0
+        if not rows and search_text:
+            self.diagnose_missing_search(
+                search_text, session_id=session_id, current_user=current_user,
+            )
         try:
             attentions = [_attention_from_projection(row) for row in rows]
         except Exception as exc:
@@ -5929,7 +6482,7 @@ class BillingAdmissionQueryService:
             raise PermissionError(
                 "Tu rol no puede consultar el Historial de Admisión para Facturación."
             )
-        full_history = _is_privileged_billing_role(user)
+        full_history = can_bill_older_attention(user)
         shift = self.current_shift()
         turn_filter = str(turn_filter or "TODOS").strip().upper()
         if turn_filter not in {"ACTUAL", "HEREDADO", "TODOS"}:
@@ -5955,7 +6508,25 @@ class BillingAdmissionQueryService:
         ars_exclusion = admission_ars_sql_exclusion(
             "p.canonical_ars", history=True
         )
+        queue_ars_exclusion = admission_ars_sql_exclusion("p.canonical_ars")
         receipt_identity = admission_receipt_identity_sql("receipt", "p")
+        inherited_scope = inherited_attention_sql("p", "cs", "inheritance")
+        active_inherited_scope = f"""(
+            {inherited_scope}
+            AND p.readiness='{READINESS_READY}'
+            AND {queue_ars_exclusion}
+            AND {ars_enabled_sql()}
+            AND UPPER(TRIM(COALESCE(p.service_type,'')))='EMERGENCIA'
+            AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA')))
+                IN ('ACTIVA','PENDIENTE')
+            AND r.id IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM admission_quick_list_dismissals history_dismissal
+                 WHERE history_dismissal.source_instance_id=p.source_instance_id
+                   AND history_dismissal.attention_id=p.attention_id
+                   AND history_dismissal.is_active=TRUE
+            )
+        )"""
         batch_size = max(1, min(int(limit), 100))
         cursor_data = dict(cursor or {})
         cursor_attention = _projection_int(cursor_data.get("attention_id"))
@@ -5972,14 +6543,11 @@ class BillingAdmissionQueryService:
                        SELECT %s::TEXT AS source_instance_id,%s::BIGINT AS turn_id
                    ), current_shift AS (
                        SELECT ls.source_instance_id,
-                              COALESCE(os.operational_source_id::TEXT,ls.source_instance_id)
-                                AS operational_source_id,
-                              COALESCE(os.turn_id,ls.turn_id) AS turn_id
+                              os.operational_source_id::TEXT AS operational_source_id,
+                              os.turn_id AS turn_id
                        FROM local_shift ls
                        LEFT JOIN LATERAL (
-                           SELECT operational_source_id,turn_id
-                           FROM admission_operational_sessions
-                           WHERE status='ACTIVE' ORDER BY updated_at DESC LIMIT 1
+                           {CURRENT_OPERATIONAL_SHIFT_SQL}
                        ) os ON TRUE
                    )
                    SELECT p.source_instance_id,p.attention_id,p.patient_id,
@@ -5992,10 +6560,10 @@ class BillingAdmissionQueryService:
                                THEN 'TURNO ACTUAL'
                                WHEN p.operational_source_id::TEXT=
                                          cs.operational_source_id
-                                    AND inheritance.attention_id IS NOT NULL
+                                    AND {active_inherited_scope}
                                THEN 'HEREDADA'
                                ELSE 'HISTÓRICO' END AS turn_scope,
-                          p.service_type,p.canonical_ars,
+                          p.service_type,p.canonical_ars,p.source_status,
                           p.admission_username,p.has_detail_sheet,
                           p.global_attention_id,p.created_at_effective_utc,
                           p.origin_device_id,p.device_local_sequence,
@@ -6018,19 +6586,27 @@ class BillingAdmissionQueryService:
                    ) r ON TRUE
                    WHERE (%s OR {ars_exclusion})
                      AND COALESCE(p.is_deleted,FALSE)=FALSE
-                     AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA')))
-                         IN ('ACTIVA','PENDIENTE')
                      AND (
-                           (%s AND %s='TODOS')
+                           (%s='TODOS' AND (
+                                %s
+                                OR p.created_at_effective_utc >
+                                   CURRENT_TIMESTAMP - INTERVAL '2 days'
+                                OR (
+                                    p.operational_source_id::TEXT=cs.operational_source_id
+                                    AND (
+                                         p.turn_id=cs.turn_id
+                                         OR inheritance.attention_id IS NOT NULL
+                                    )
+                                )
+                           ))
                         OR (
                             p.operational_source_id::TEXT=cs.operational_source_id
                             AND (
                                  (%s='ACTUAL' AND p.turn_id=cs.turn_id)
-                              OR (%s='HEREDADO' AND p.turn_id<>cs.turn_id
-                                  AND inheritance.attention_id IS NOT NULL)
+                              OR (%s='HEREDADO' AND {active_inherited_scope})
                               OR (%s='TODOS' AND (
                                      p.turn_id=cs.turn_id
-                                     OR inheritance.attention_id IS NOT NULL
+                                     OR {active_inherited_scope}
                               ))
                             )
                         )
@@ -6080,9 +6656,9 @@ class BillingAdmissionQueryService:
                 (
                     str(shift["source_instance_id"]),
                     int(shift["turn_id"]),
-                    bool(full_history),
-                    bool(full_history),
-                    turn_filter, turn_filter, turn_filter, turn_filter,
+                    bool(_is_privileged_billing_role(user)),
+                    turn_filter, bool(full_history),
+                    turn_filter, turn_filter, turn_filter,
                     str(date_from or ""), str(date_from or ""),
                     str(date_to or ""), str(date_to or ""),
                     ars_text, ars_key,
@@ -6155,9 +6731,12 @@ def list_projected_current_and_previous_billable_attentions(
     offset: int = 0,
     repository=None,
     current_user=None,
+    snapshot_cache=None,
 ):
     """Compatibility wrapper for the canonical operational queue."""
-    return BillingAdmissionQueryService(repository).get_operational_candidates(
+    return BillingAdmissionQueryService(
+        repository, snapshot_cache=snapshot_cache
+    ).get_operational_candidates(
         identifier,
         session_id=session_id,
         turn_filter=turn_filter,
@@ -6185,9 +6764,10 @@ def diagnose_billing_admission_queue(
     reader = central_reader or CentralAdmissionReader()
     context = reader.current_operational_context()
     allow_uninsured = can_view_uninsured_patients(user)
-    allow_claim_override = can_override_admission_billing_claim(user)
     ars_visible = admission_ars_sql_exclusion("p.canonical_ars")
+    ars_visible = f"({ars_visible}) AND {ars_enabled_sql()}"
     receipt_identity = admission_receipt_identity_sql("receipt", "p")
+    inherited_scope = inherited_attention_sql("p", "shift", "inheritance")
     diagnostic_sql = "".join((
         """WITH current_shift AS (
                SELECT operational_source_id,
@@ -6206,17 +6786,9 @@ def diagnose_billing_admission_queue(
                      IN ('ACTIVA','PENDIENTE') AS active,
                    p.operational_source_id=shift.operational_source_id
                      AS same_source,
-                   (
-                       p.turn_id=shift.turn_id
-                       OR EXISTS (
-                           SELECT 1
-                           FROM admission_shift_inheritances inheritance
-                           WHERE inheritance.source_instance_id=p.source_instance_id
-                             AND inheritance.attention_id=p.attention_id
-                             AND inheritance.turno_origen_id=p.turn_id
-                             AND inheritance.estado='PENDIENTE'
-                       )
-                   ) AS turn_scoped,
+                   (p.turn_id=shift.turn_id OR """,
+        inherited_scope,
+        """) AS turn_scoped,
                    p.readiness=%s AS ready,
                    (""",
         ars_visible,
@@ -6232,12 +6804,13 @@ def diagnose_billing_admission_queue(
                          AND receipt.is_deleted=0
                    ) AS without_receipt,
                    (
-                       %s OR NOT EXISTS (
+                       NOT EXISTS (
                            SELECT 1 FROM admission_billing_claims claim
                            WHERE claim.source_instance_id=p.source_instance_id
                              AND claim.attention_id=p.attention_id
-                             AND claim.expires_at>NOW()
-                             AND claim.session_id<>%s
+                             AND """,
+        foreign_claim_sql("claim"),
+        """
                        )
                    ) AS claim_allowed,
                    NOT EXISTS (
@@ -6248,6 +6821,11 @@ def diagnose_billing_admission_queue(
                    ) AS not_dismissed
                FROM admission_attention_projection p
                CROSS JOIN current_shift shift
+               LEFT JOIN admission_shift_inheritances inheritance
+                 ON inheritance.source_instance_id=p.source_instance_id
+                AND inheritance.attention_id=p.attention_id
+                AND inheritance.turno_origen_id=p.turn_id
+                AND inheritance.estado='PENDIENTE'
            )
            SELECT
                COUNT(*) FILTER (WHERE central_record) AS stage_0_central,
@@ -6299,8 +6877,9 @@ def diagnose_billing_admission_queue(
             READINESS_READY,
             bool(allow_uninsured),
             COVERAGE_UNINSURED_DECLARED,
-            bool(allow_claim_override),
             str(session_id or ""),
+            str(os.environ.get("COMPUTERNAME") or "ESTACION"),
+            str(user.get("username") or ""),
         ),
         operation="diagnose_billing_admission_queue",
         sql_stage="ELIGIBILITY_STAGE_COUNTS",
@@ -6378,12 +6957,14 @@ def diagnose_billing_admission_queue(
 _ADMISSION_VALIDATION_CACHE_LOCK = threading.Lock()
 _ADMISSION_VALIDATION_CACHE: dict[tuple, tuple[float, tuple[AdmissionAttention, ...]]] = {}
 _ADMISSION_VALIDATION_CACHE_TTL_SECONDS = 1.5
+_BILLING_CANDIDATES_SNAPSHOT_CACHE = QuerySnapshotCache()
 
 
 def invalidate_admission_validation_cache() -> None:
     """Drop the short-lived UI search snapshot after an eligibility mutation."""
     with _ADMISSION_VALIDATION_CACHE_LOCK:
         _ADMISSION_VALIDATION_CACHE.clear()
+        _BILLING_CANDIDATES_SNAPSHOT_CACHE.clear()
 
 
 def _validation_cache_key(
@@ -6457,12 +7038,12 @@ def load_admission_validation_attentions(
         offset=offset,
     )
     search_text = str(identifier or "").strip()
-    cached_attentions: tuple[AdmissionAttention, ...] = ()
+    cached_attentions: tuple[AdmissionAttention, ...] | None = None
     with _ADMISSION_VALIDATION_CACHE_LOCK:
         cached = _ADMISSION_VALIDATION_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             cached_attentions = cached[1]
-    if cached_attentions:
+    if cached_attentions is not None:
         return _filter_cached_validation_attentions(cached_attentions, search_text)
 
     # The first search must also establish the short-lived queue snapshot.
@@ -6479,6 +7060,7 @@ def load_admission_validation_attentions(
         offset=offset,
         repository=repository,
         current_user=user,
+        snapshot_cache=_BILLING_CANDIDATES_SNAPSHOT_CACHE,
     )
 
     unique = {}
@@ -6592,55 +7174,30 @@ def get_projected_billable_attention(
     *,
     current_user=None,
     global_attention_id: str = "",
+    session_id: str = "",
+    receipt_id: int | None = None,
+    connection=None,
+    expected_snapshot=None,
+    explain_denial=False,
 ):
-    ars_exclusion = admission_ars_sql_exclusion("p.canonical_ars")
-    allow_uninsured = can_view_uninsured_patients(dict(current_user or {}))
-    with db_connect() as con:
-        row = con.execute(
-            f"""WITH current_shift AS (
-                   SELECT operational_source_id::TEXT AS operational_source_id,
-                          turn_id
-                   FROM admission_operational_sessions
-                   WHERE status='ACTIVE'
-                   ORDER BY updated_at DESC
-                   LIMIT 1
-               )
-               SELECT p.*,
-                      CASE WHEN p.turn_id=cs.turn_id THEN 'TURNO ACTUAL'
-                           WHEN inheritance.attention_id IS NOT NULL THEN 'HEREDADA'
-                           ELSE 'HISTÓRICO' END AS turn_scope,
-                      cs.turn_id AS processing_turn_id
-               FROM admission_attention_projection p
-               JOIN current_shift cs
-                 ON p.operational_source_id::TEXT=cs.operational_source_id
-               LEFT JOIN admission_shift_inheritances inheritance
-                 ON inheritance.source_instance_id=p.source_instance_id
-                AND inheritance.attention_id=p.attention_id
-                AND inheritance.turno_origen_id=p.turn_id
-                AND inheritance.estado='PENDIENTE'
-               WHERE ((%s<>'' AND p.global_attention_id::TEXT=%s)
-                      OR (%s='' AND p.attention_id=%s AND p.source_instance_id=%s))
-                 AND p.readiness=%s
-                 AND {ars_exclusion}
-                 AND (%s OR p.coverage_status<>%s)
-                 AND (p.turn_id=cs.turn_id
-                      OR inheritance.attention_id IS NOT NULL)
-                 AND COALESCE(p.is_deleted,FALSE)=FALSE
-                 AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA'))) IN ('ACTIVA','PENDIENTE')
-               LIMIT 1""",
-            (
-                str(global_attention_id or ""),
-                str(global_attention_id or ""),
-                str(global_attention_id or ""),
-                int(attention_id),
-                str(source_instance_id or "LEGACY"),
-                READINESS_READY,
-                bool(allow_uninsured),
-                COVERAGE_UNINSURED_DECLARED,
-            ),
-        ).fetchone()
-    return _attention_from_projection(row) if row else None
-
+    result = evaluate_attention_billing_eligibility(
+        attention_id, current_user, source_instance_id=source_instance_id,
+        global_attention_id=global_attention_id, session_id=session_id,
+        receipt_id=receipt_id, connection=connection,
+    )
+    if not result.get("eligible"):
+        if explain_denial:
+            raise AdmissionAttentionUnavailableError(result.get("reason_code"), result.get("reason"))
+        return None
+    row = dict(result["_projection"])
+    if expected_snapshot is not None:
+        from billing_admission_edit import validate_admission_snapshot
+        validate_admission_snapshot(expected_snapshot, row)
+    row["turn_scope"] = (
+        "TURNO ACTUAL" if result["turn_scope"] == "CURRENT" else "HEREDADA"
+    )
+    row["processing_turn_id"] = row["active_turn_id"]
+    return _attention_from_projection(row)
 
 class DocumentIdentityMismatch(RuntimeError):
     pass
@@ -6676,7 +7233,8 @@ class AdmissionDocumentResolver:
         with self.connection_factory() as con:
             row = con.execute(
                 f"""SELECT p.*,
-                          event.payload_json AS document_payload
+                          CASE WHEN NULLIF(p.latest_payload_json,'{{}}'::jsonb) IS NULL
+                               THEN event.payload_json ELSE NULL END AS document_payload
                    FROM admission_attention_projection p
                    LEFT JOIN LATERAL (
                        SELECT payload_json
@@ -6692,7 +7250,9 @@ class AdmissionDocumentResolver:
         if not row:
             raise LookupError("La atención no existe en la fuente central.")
         projection = dict(row)
-        payload_value = projection.get("document_payload") or {}
+        payload_value = (
+            projection.get("latest_payload_json") or projection.get("document_payload") or {}
+        )
         if isinstance(payload_value, str):
             try:
                 payload = dict(json.loads(payload_value) or {})
@@ -6726,6 +7286,15 @@ class AdmissionDocumentResolver:
             raise DocumentIdentityMismatch(
                 "La identidad del documento no coincide con la atención seleccionada."
             )
+        from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, restore_attention_demographics
+        if resolved_identity.global_attention_id and any(
+            field not in payload for field in ATTENTION_DEMOGRAPHIC_FIELDS
+        ):
+            with self.connection_factory() as con:
+                payload = restore_attention_demographics(
+                    con, resolved_identity.global_attention_id, payload
+                )
+        age = payload.get("age", payload.get("edad_num"))
         sheet = str(
             payload.get("detail_sheet") or projection.get("specialty") or "GENERAL"
         ).strip().upper()
@@ -6737,7 +7306,8 @@ class AdmissionDocumentResolver:
             "Hora": payload.get("service_time") or projection.get("service_time") or "",
             "Nombre": payload.get("name") or projection.get("patient_name") or "",
             "Sexo": payload.get("sex") or payload.get("sexo") or "",
-            "Edad_num": int(payload.get("age") or payload.get("edad_num") or 0),
+            "Embarazada": bool(payload.get("pregnant") or payload.get("embarazada")),
+            "Edad_num": int(age) if age not in (None, "") else None,
             "Unidad": payload.get("age_unit") or payload.get("unidad") or "Años",
             "Cédula": payload.get("cedula") or projection.get("cedula_snapshot") or "",
             "Teléfono": payload.get("phone") or payload.get("telefono") or "",
@@ -7012,22 +7582,26 @@ class AdmissionDatabaseImportTaskManager(QObject):
             total=total,
         )
 
-    def _start_worker(self, operation, task_id, worker_operation):
+    def _start_worker(self, worker_operation):
         self._remote_poll.stop()
         self._worker = AdmissionDatabaseImportWorker(worker_operation, self)
-        self._worker.progress.connect(
-            lambda phase, current, total: self._progress_received(
-                operation, phase, current, total
-            )
-        )
-        self._worker.completed.connect(
-            lambda result: self._operation_completed(operation, result)
-        )
-        self._worker.failed.connect(
-            lambda error: self._operation_failed(task_id, error)
-        )
+        self._worker.progress.connect(self._worker_progress)
+        self._worker.completed.connect(self._worker_completed)
+        self._worker.failed.connect(self._worker_failed)
         self._worker.finished.connect(self._worker_finished)
         self._worker.start()
+
+    @Slot(str, int, int)
+    def _worker_progress(self, phase, current, total):
+        self._progress_received(self._snapshot.operation, phase, current, total)
+
+    @Slot(object)
+    def _worker_completed(self, result):
+        self._operation_completed(self._snapshot.operation, result)
+
+    @Slot(str)
+    def _worker_failed(self, error):
+        self._operation_failed(self._snapshot.import_batch_id, error)
 
     def start_analysis(self, sqlite_path, mode):
         if self.is_running():
@@ -7064,7 +7638,7 @@ class AdmissionDatabaseImportTaskManager(QObject):
                 import_batch_id=task_id, progress=progress,
             )
 
-        self._start_worker("ANALYZE", task_id, run)
+        self._start_worker(run)
 
     def start_apply(self):
         if self.is_running():
@@ -7105,7 +7679,7 @@ class AdmissionDatabaseImportTaskManager(QObject):
                 progress=progress,
             )
 
-        self._start_worker("APPLY", task_id, run)
+        self._start_worker(run)
 
     def _progress_received(self, operation, phase, current, total):
         self._snapshot.operation = operation
@@ -7174,9 +7748,10 @@ class AdmissionDatabaseImportTaskManager(QObject):
     @Slot()
     def _worker_finished(self):
         worker = self._worker
-        self._worker = None
         if worker is not None:
+            worker.wait()
             worker.deleteLater()
+            self._worker = None
 
 
 class HonorariumSettingsWorker(QThread):
@@ -7458,14 +8033,15 @@ class ARSHonorariumSettingsDialog(QDialog):
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(12)
 
-        title = QLabel("AVISO DE HONORARIOS POR ARS")
+        title = QLabel("HONORARIOS POR ARS Y ESPECIALIDAD")
         title.setObjectName("ModernTitle")
         layout.addWidget(title)
         explanation = QLabel(
-            "Por defecto el sistema mostrará el recordatorio en todas las ARS "
-            "que tengan Honorarios disponibles. "
+            "Marque las especialidades en las que la ARS permite cobrar honorarios. "
+            "Si una especialidad no está marcada, tampoco se podrán añadir manualmente. "
+            "«No mostrar aviso» solo controla el recordatorio. "
             + (
-                "Seleccione únicamente las ARS en las que NO desea mostrar este aviso."
+                "Los cambios se aplican a cobros nuevos; conservan los recibos históricos."
                 if self.can_edit
                 else "Solo el Administrador puede modificarla."
             )
@@ -7479,12 +8055,16 @@ class ARSHonorariumSettingsDialog(QDialog):
         self.filter_edit.textChanged.connect(self._apply_filter)
         layout.addWidget(self.filter_edit)
 
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(("ARS", "No mostrar aviso"))
+        from billing_specialties import SPECIALTIES
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(("ARS", "No mostrar aviso", *SPECIALTIES))
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeToContents
         )
+        for column in range(2, 5):
+            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -7494,11 +8074,11 @@ class ARSHonorariumSettingsDialog(QDialog):
         self.status_label.setObjectName("ModernSubtitle")
         layout.addWidget(self.status_label)
         actions = QHBoxLayout()
-        self.clear_button = QPushButton("Seleccionar ninguna")
+        self.clear_button = QPushButton("Permitir en todas")
         self.restore_button = QPushButton("Restaurar comportamiento predeterminado")
         self.clear_button.setVisible(self.can_edit)
         self.restore_button.setVisible(self.can_edit)
-        self.clear_button.clicked.connect(self._clear_suppressions)
+        self.clear_button.clicked.connect(self._enable_specialties)
         self.restore_button.clicked.connect(self._clear_suppressions)
         set_button_role(self.clear_button, "neutral")
         set_button_role(self.restore_button, "neutral")
@@ -7571,6 +8151,7 @@ class ARSHonorariumSettingsDialog(QDialog):
             )
             self.table.setItem(index, 0, name_item)
             self.table.setItem(index, 1, prompt_item)
+            _specialty_checkboxes(self.table, index, honorarium_policy_snapshot(row), prompt_item.flags())
         self.status_label.setText(
             "Configuración global sincronizada."
             if self.can_edit
@@ -7591,19 +8172,31 @@ class ARSHonorariumSettingsDialog(QDialog):
     def _clear_suppressions(self):
         for row in range(self.table.rowCount()):
             self.table.item(row, 1).setCheckState(Qt.Unchecked)
+        self._enable_specialties()
         self.status_label.setText(
             "Predeterminado preparado: todas las ARS con Honorarios mostrarán aviso."
         )
 
+    def _enable_specialties(self):
+        for row in range(self.table.rowCount()):
+            for column in range(2, 5):
+                self.table.item(row, column).setCheckState(Qt.Checked)
+
     def _save(self):
+        from billing_specialties import SPECIALTIES
         changes = {}
+        specialty_changes = {}
         for row in range(self.table.rowCount()):
             ars_id = int(self.table.item(row, 0).data(Qt.UserRole) or 0)
             changes[ars_id] = self.table.item(row, 1).checkState() == Qt.Checked
+            specialty_changes[ars_id] = {
+                specialty: self.table.item(row, column).checkState() == Qt.Checked
+                for column, specialty in enumerate(SPECIALTIES, 2)
+            }
         self.status_label.setText("Guardando configuración central...")
         self._run(
             lambda: save_ars_honorarium_prompt_settings(
-                changes, self.current_user
+                changes, self.current_user, specialty_changes=specialty_changes
             ),
             self._saved,
         )
@@ -7627,6 +8220,56 @@ class ARSHonorariumSettingsDialog(QDialog):
         self.worker = None
 
 
+def release_admission_billing_claim(attention, *, session_id: str) -> None:
+    """Expire only the caller's unprocessed reservation; preserve its audit row."""
+    data = attention.snapshot() if isinstance(attention, AdmissionAttention) else dict(attention or {})
+    if not data.get("attention_id") or not session_id:
+        return
+    with db_connect() as con:
+        con.execute(
+            """UPDATE admission_billing_claims
+               SET expires_at=NOW()
+               WHERE source_instance_id=%s AND attention_id=%s AND session_id=%s
+                 AND receipt_id IS NULL AND processed_at IS NULL
+                 AND claimed_at=%s::TIMESTAMPTZ""",
+            (str(data.get("source_instance_id") or "LEGACY"),
+             int(data["attention_id"]), str(session_id),
+             data.get("billing_claim_acquired_at") or None),
+        )
+    invalidate_admission_validation_cache()
+
+
+def schedule_admission_claim_release(attention, *, session_id: str) -> None:
+    """Network work never runs on Qt's thread; TTL remains the crash fallback."""
+    try:
+        data = attention.snapshot() if isinstance(attention, AdmissionAttention) else dict(attention or {})
+    except (TypeError, ValueError) as exc:
+        # A damaged form must not prevent logout; no claim ownership is assumed.
+        log_billing_admission_query_failure(
+            exc, operation="release_claim", sql_stage="CLAIM_RELEASE_SNAPSHOT",
+        )
+        return
+    if not data.get("billing_claim_acquired_at") or not session_id:
+        return
+
+    def release():
+        try:
+            release_admission_billing_claim(data, session_id=session_id)
+        except Exception as exc:
+            log_billing_admission_query_failure(
+                exc, operation="release_claim", sql_stage="CLAIM_RELEASE",
+            )
+
+    threading.Thread(target=release, name="BillingClaimRelease", daemon=True).start()
+
+
+def schedule_replaced_admission_claim_release(current, replacement, *, session_id):
+    previous = dict(current or {})
+    next_data = replacement.snapshot() if isinstance(replacement, AdmissionAttention) else dict(replacement or {})
+    if any(previous.get(key) != next_data.get(key) for key in ("source_instance_id", "attention_id")):
+        schedule_admission_claim_release(previous, session_id=session_id)
+
+
 def claim_projected_billable_attention(
     attention_id: int,
     source_instance_id: str,
@@ -7638,14 +8281,12 @@ def claim_projected_billable_attention(
     operational_context=None,
 ):
     """Reserva central transitoria para impedir selección simultánea."""
-    allow_claim_override = can_override_admission_billing_claim(
-        dict(current_user or {})
-    )
     station_id = str(os.environ.get("COMPUTERNAME", "") or "ESTACION")
     ars_exclusion = admission_ars_sql_exclusion("p.canonical_ars")
     receipt_identity = admission_receipt_identity_sql("r", "p")
     allow_uninsured = can_view_uninsured_patients(dict(current_user or {}))
     global_id = str(global_attention_id or "").strip()
+    inherited_scope = inherited_attention_sql("p", "cs", "inheritance")
     if global_id:
         identity_sql = "p.global_attention_id=%s::UUID"
         identity_params = (global_id,)
@@ -7655,21 +8296,16 @@ def claim_projected_billable_attention(
     with db_connect() as con:
         row = con.execute(
             f"""WITH current_shift AS (
-                   SELECT operational_source_id::TEXT AS operational_source_id,
-                          turn_id
-                   FROM admission_operational_sessions
-                   WHERE status='ACTIVE'
-                   ORDER BY updated_at DESC
-                   LIMIT 1
+                   {CURRENT_OPERATIONAL_SHIFT_SQL}
                ), eligible AS (
                    SELECT p.*,
                           CASE WHEN p.turn_id=cs.turn_id THEN 'TURNO ACTUAL'
-                               WHEN inheritance.attention_id IS NOT NULL THEN 'HEREDADA'
+                               WHEN {inherited_scope} THEN 'HEREDADA'
                                ELSE 'HISTÓRICO' END AS turn_scope,
                           cs.turn_id AS turno_procesamiento_id
                    FROM admission_attention_projection p
                    JOIN current_shift cs
-                     ON p.operational_source_id::TEXT=cs.operational_source_id
+                     ON p.operational_source_id=cs.operational_source_id
                    LEFT JOIN admission_shift_inheritances inheritance
                      ON inheritance.source_instance_id=p.source_instance_id
                     AND inheritance.attention_id=p.attention_id
@@ -7678,9 +8314,9 @@ def claim_projected_billable_attention(
                    WHERE {identity_sql}
                       AND p.readiness=%s
                       AND {ars_exclusion}
+                      AND {ars_enabled_sql()}
                       AND (%s OR p.coverage_status<>%s)
-                     AND (p.turn_id=cs.turn_id
-                          OR inheritance.attention_id IS NOT NULL)
+                     AND (p.turn_id=cs.turn_id OR {inherited_scope})
                      AND UPPER(TRIM(COALESCE(p.service_type,'')))='EMERGENCIA'
                      AND COALESCE(p.is_deleted,FALSE)=FALSE
                      AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA'))) IN ('ACTIVA','PENDIENTE')
@@ -7719,22 +8355,19 @@ def claim_projected_billable_attention(
                        receipt_id=NULL,
                        claimed_at=EXCLUDED.claimed_at,
                        expires_at=EXCLUDED.expires_at
-                    WHERE admission_billing_claims.expires_at<=NOW()
+                    WHERE admission_billing_claims.receipt_id IS NULL
+                      AND admission_billing_claims.processed_at IS NULL
+                      AND (admission_billing_claims.expires_at<=NOW()
                        OR admission_billing_claims.session_id=EXCLUDED.session_id
                        OR (
                             admission_billing_claims.station_id=EXCLUDED.station_id
                         AND admission_billing_claims.claimed_by=EXCLUDED.claimed_by
                         AND admission_billing_claims.receipt_id IS NULL
                         AND admission_billing_claims.processed_at IS NULL
-                       )
-                       OR (
-                            %s
-                        AND admission_billing_claims.receipt_id IS NULL
-                        AND admission_billing_claims.processed_at IS NULL
-                       )
-                   RETURNING source_instance_id,attention_id
+                       ))
+                   RETURNING source_instance_id,attention_id,claimed_at
                )
-               SELECT e.* FROM eligible e
+               SELECT e.*,a.claimed_at AS billing_claim_acquired_at FROM eligible e
                JOIN acquired a USING(source_instance_id,attention_id)
                LIMIT 1""",
             (
@@ -7745,7 +8378,6 @@ def claim_projected_billable_attention(
                 str(username or ""),
                 str(session_id or ""),
                 station_id,
-                bool(allow_claim_override),
             ),
         ).fetchone()
         if (
@@ -7762,6 +8394,12 @@ def claim_projected_billable_attention(
             )
     if row:
         invalidate_admission_validation_cache()
+    else:
+        # A failed reservation is not evidence that another station owns it.
+        evaluate_attention_billing_eligibility(
+            attention_id, current_user, source_instance_id=source_instance_id,
+            global_attention_id=global_id, session_id=session_id,
+        )
     return _attention_from_projection(row) if row else None
 
 
@@ -7782,7 +8420,15 @@ def load_current_shift_billing_summary(repository=None) -> dict:
 
     with db_connect() as con:
         projected_cursor = con.execute(
-            """SELECT p.* FROM admission_attention_projection p
+            """SELECT p.source_instance_id,p.attention_id,p.patient_id,p.turn_id,
+                      p.service_date,p.service_time,p.patient_name,p.coverage_status,
+                      p.canonical_ars,p.nss_snapshot,p.cedula_snapshot,p.service_type,
+                      p.specialty,p.admission_username,p.authorization_snapshot,
+                      p.source_status,p.has_detail_sheet,p.readiness,p.readiness_reasons,
+                      p.source_updated_at,p.snapshot_hash,p.contract_version,
+                      p.global_attention_id,p.global_patient_id,p.operational_source_id,
+                      p.operational_session_id,p.generation,p.origin_device_id,p.version
+                 FROM admission_attention_projection p
                WHERE p.operational_source_id=%s AND p.turn_id=%s
                  AND COALESCE(p.is_deleted,FALSE)=FALSE
                  AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA')))
@@ -7843,9 +8489,15 @@ def load_current_shift_billing_summary(repository=None) -> dict:
                       AND SUBSTRING(COALESCE(r.estado_facturacion_at,''),1,10)=%s""",
                 (operational_source_id, source_instance_id, turn_id, shift_date),
             ).fetchone()
+        from billing_historical_cancellation import inherited_attention_is_active_sql
+
+        active_inheritance = inherited_attention_is_active_sql(
+            "admission_shift_inheritances.source_instance_id",
+            "admission_shift_inheritances.attention_id",
+        )
         inheritance = con.execute(
-            """SELECT
-                    COUNT(*) FILTER (WHERE estado='PENDIENTE') AS inherited_pending,
+            f"""SELECT
+                    COUNT(*) FILTER (WHERE estado='PENDIENTE' AND {active_inheritance}) AS inherited_pending,
                     COUNT(*) FILTER (
                         WHERE estado='COMPLETADA'
                           AND turno_procesamiento_id=%s
@@ -8135,7 +8787,10 @@ _SHIFT_INVALID_AUTHORIZATIONS = {
 
 
 def _valid_shift_authorization(value) -> bool:
-    return normalize_key(value) not in _SHIFT_INVALID_AUTHORIZATIONS
+    return (
+        normalize_key(value) not in _SHIFT_INVALID_AUTHORIZATIONS
+        and len(re.findall(r"[0-9]", str(value or ""))) >= 4
+    )
 
 
 def _insert_shift_closure_header(con, event: AdmissionShiftClosure) -> None:
@@ -8185,20 +8840,21 @@ def _receipt_candidates_for_shift(
             "source_id": str(row["source_instance_id"]),
             "attention_id": int(row["attention_id"]),
             "service_date": str(row.get("service_date") or ""),
+            "global_id": str(row.get("global_attention_id") or ""),
         }
         for row in records
     ]
     rows = con.execute(
         """WITH targets AS (
                SELECT * FROM jsonb_to_recordset(%s::jsonb)
-                 AS t(source_id TEXT,attention_id BIGINT,service_date TEXT)
+                 AS t(source_id TEXT,attention_id BIGINT,service_date TEXT,global_id TEXT)
            )
            SELECT DISTINCT r.id,r.numero,
                   CASE WHEN COALESCE(NULLIF(r.autorizacion_at,''),r.created_at)<=%s
                        THEN r.numero_autorizacion ELSE NULL END AS numero_autorizacion,
                   r.autorizacion_at,
                   r.autorizacion_por,r.username,r.created_at,r.fecha,r.ars,
-                  r.admission_atencion_id,
+                  r.admission_atencion_id,r.admission_global_attention_id,
                   COALESCE(r.admission_source_instance_id,'LEGACY') AS source_id,
                   r.admission_nss_snapshot,r.admission_cedula_snapshot
            FROM recibos r
@@ -8206,8 +8862,13 @@ def _receipt_candidates_for_shift(
              AND COALESCE(NULLIF(r.created_at,''),r.fecha||' 23:59:59')<=%s
              AND (
              EXISTS(SELECT 1 FROM targets t
-                    WHERE r.admission_atencion_id=t.attention_id
-                      AND COALESCE(r.admission_source_instance_id,'LEGACY')=t.source_id)
+                    WHERE (NULLIF(t.global_id,'') IS NOT NULL
+                           AND r.admission_global_attention_id::TEXT=t.global_id)
+                       OR (r.admission_atencion_id=t.attention_id
+                           AND COALESCE(r.admission_source_instance_id,'LEGACY')=t.source_id
+                           AND (r.admission_global_attention_id IS NULL
+                                OR NULLIF(t.global_id,'') IS NULL
+                                OR r.admission_global_attention_id::TEXT=t.global_id)))
              OR (r.admission_atencion_id IS NULL
                  AND r.fecha IN (SELECT service_date FROM targets WHERE service_date<>''))
            )
@@ -8217,62 +8878,138 @@ def _receipt_candidates_for_shift(
     return [dict(row) for row in rows]
 
 
-def _link_shift_receipts(records: list[dict], receipts: list[dict]) -> dict:
+def _shift_receipt_indexes(receipts):
     direct = {}
-    for receipt in receipts:
+    central = {}
+    for receipt in sorted(
+        receipts,
+        key=lambda row: _valid_shift_authorization(row.get("numero_autorizacion")),
+        reverse=True,
+    ):
+        global_id = str(receipt.get("admission_global_attention_id") or "")
+        if global_id:
+            central.setdefault(global_id, receipt)
         attention_id = receipt.get("admission_atencion_id")
         if attention_id is not None:
             direct.setdefault(
                 (str(receipt.get("source_id") or "LEGACY"), int(attention_id)),
                 receipt,
             )
+    return direct, central
+
+
+def _direct_shift_receipt(row, direct, central):
+    global_id = str(row.get("global_attention_id") or "")
+    if global_id in central:
+        return central[global_id]
+    key = (str(row["source_instance_id"]), int(row["attention_id"]))
+    candidate = direct.get(key)
+    candidate_id = str((candidate or {}).get("admission_global_attention_id") or "")
+    if global_id and candidate_id and global_id != candidate_id:
+        return None
+    return candidate
+
+
+def _shift_receipt_digits(row, field):
+    return re.sub(r"\D", "", str(row.get(field) or ""))
+
+
+def _legacy_shift_receipt_matches(row, candidate):
+    if candidate.get("admission_atencion_id") is not None or candidate.get("admission_global_attention_id"):
+        return False
+    if str(candidate.get("fecha") or "") != str(row.get("service_date") or ""):
+        return False
+    if normalize_key(candidate.get("ars")) != normalize_key(row.get("ars")):
+        return False
+    for identity_field in ("nss_snapshot", "cedula_snapshot"):
+        identity = _shift_receipt_digits(row, identity_field)
+        candidate_identity = _shift_receipt_digits(candidate, "admission_" + identity_field)
+        if identity and identity == candidate_identity:
+            return True
+    return False
+
+
+def _link_shift_receipts(records: list[dict], receipts: list[dict]) -> dict:
+    direct, central = _shift_receipt_indexes(receipts)
     linked = {}
     for row in records:
         key = (str(row["source_instance_id"]), int(row["attention_id"]))
-        receipt = direct.get(key)
+        receipt = _direct_shift_receipt(row, direct, central)
         if receipt is None:
-            nss = re.sub(r"\D", "", str(row.get("nss_snapshot") or ""))
-            cedula = re.sub(r"\D", "", str(row.get("cedula_snapshot") or ""))
-            if nss or cedula:
-                matches = []
-                for candidate in receipts:
-                    if candidate.get("admission_atencion_id") is not None:
-                        continue
-                    if str(candidate.get("fecha") or "") != str(row.get("service_date") or ""):
-                        continue
-                    if normalize_key(candidate.get("ars")) != normalize_key(row.get("ars")):
-                        continue
-                    candidate_nss = re.sub(r"\D", "", str(candidate.get("admission_nss_snapshot") or ""))
-                    candidate_cedula = re.sub(r"\D", "", str(candidate.get("admission_cedula_snapshot") or ""))
-                    if (nss and candidate_nss == nss) or (cedula and candidate_cedula == cedula):
-                        matches.append(candidate)
-                if len(matches) == 1:
-                    receipt = matches[0]
+            matches = [candidate for candidate in receipts if _legacy_shift_receipt_matches(row, candidate)]
+            if len(matches) == 1:
+                receipt = matches[0]
         linked[key] = receipt
     return linked
 
 
-def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> dict:
-    """Captura una vez el estado del turno y de sus pendientes heredadas."""
+def _closure_text_fields(data):
+    fields = {
+        "global_attention_id": "global_attention_id",
+        "service_date": "service_date",
+        "service_time": "service_time",
+        "patient_name": "name",
+        "nss_snapshot": "nss_clean",
+        "cedula_snapshot": "cedula_clean",
+        "admission_username": "admission_username",
+        "source_updated_at": "source_updated_at",
+    }
+    return {target: str(data.get(source) or "") for target, source in fields.items()}
+
+
+def _closure_attention_records(event, attentions, *, inherited=False):
     current = []
     for attention in attentions:
-        data = attention.snapshot() if isinstance(attention, AdmissionAttention) else dict(attention)
+        data = (
+            attention.snapshot()
+            if isinstance(attention, AdmissionAttention)
+            else dict(attention)
+        )
         if not _eligible_shift_attention(data):
             continue
-        current.append({
-            "source_instance_id": str(data.get("source_instance_id") or event.source_instance_id),
-            "attention_id": int(data["attention_id"]),
-            "original_turn_id": int(data.get("turn_id") or event.turn_id),
-            "service_date": str(data.get("service_date") or ""),
-            "service_time": str(data.get("service_time") or ""),
-            "patient_name": str(data.get("name") or ""),
-            "ars": str(data.get("canonical_ars") or data.get("ars") or ""),
-            "nss_snapshot": str(data.get("nss_clean") or ""),
-            "cedula_snapshot": str(data.get("cedula_clean") or ""),
-            "admission_username": str(data.get("admission_username") or ""),
-            "source_updated_at": str(data.get("source_updated_at") or ""),
-            "inherited": False,
-        })
+        current.append(
+            {
+                **_closure_text_fields(data),
+                "source_instance_id": str(
+                    data.get("source_instance_id") or event.source_instance_id
+                ),
+                "attention_id": int(data["attention_id"]),
+                "original_turn_id": int(data.get("turn_id") or event.turn_id),
+                "ars": str(data.get("canonical_ars") or data.get("ars") or ""),
+                "inherited": inherited,
+            }
+        )
+    return current
+
+
+def _uncaptured_inherited_records(con, event):
+    from billing_closure_recovery import closed_turn_attentions
+
+    return _closure_attention_records(
+        event, closed_turn_attentions(con, event, previous=True), inherited=True
+    )
+
+
+def _pending_records_at_start(con, records, started_at):
+    receipts = _receipt_candidates_for_shift(con, records, started_at)
+    linked = _link_shift_receipts(records, receipts)
+    return [
+        record
+        for record in records
+        if not _valid_shift_authorization(
+            str(
+                (
+                    linked.get((record["source_instance_id"], record["attention_id"]))
+                    or {}
+                ).get("numero_autorizacion")
+                or ""
+            ).strip()
+        )
+    ]
+
+
+def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> dict:
+    """Captura una vez el estado del turno y de sus pendientes heredadas."""
     with db_connect() as con:
         _insert_shift_closure_header(con, event)
         header = con.execute(
@@ -8285,6 +9022,20 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
             result["snapshot_created"] = False
             return result
 
+        from billing_close_store import load_close_snapshot
+
+        canonical_snapshot = load_close_snapshot(
+            con, event.source_instance_id, event.turn_id, closed_at=event.closed_at
+        )
+        if canonical_snapshot is not None:
+            from billing_close_report import persist_header
+
+            result = dict(persist_header(con, event, canonical_snapshot))
+            result["snapshot_created"] = True
+            return result
+
+        current = _closure_attention_records(event, attentions)
+
         previous = con.execute(
             """SELECT source_instance_id,turn_id
                FROM billing_shift_closures
@@ -8293,23 +9044,40 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
                ORDER BY closed_at DESC,turn_id DESC LIMIT 1""",
             (event.source_instance_id, int(event.turn_id), event.closed_at),
         ).fetchone()
+        from billing_closure_categories import (
+            classify_closure_attention, closure_category_counts, previous_operational_turn,
+        )
+
+        previous_turn_id = previous_operational_turn(con, event)
         inherited = []
         if previous:
+            from billing_historical_cancellation import inherited_attention_is_active_sql
+
+            active_inheritance = inherited_attention_is_active_sql(
+                "billing_shift_closure_details.attention_source_instance_id",
+                "billing_shift_closure_details.attention_id",
+            )
             inherited_rows = con.execute(
-                """SELECT attention_source_instance_id,attention_id,original_turn_id,
+                f"""SELECT attention_source_instance_id,attention_id,original_turn_id,
                           service_date,service_time,patient_name,ars,nss_snapshot,
-                          cedula_snapshot,responsible_username,source_updated_at
+                          cedula_snapshot,responsible_username,source_updated_at,
+                          COALESCE(global_attention_id::TEXT, (SELECT p.global_attention_id::TEXT
+                             FROM admission_attention_projection p
+                            WHERE p.source_instance_id=attention_source_instance_id
+                              AND p.attention_id=billing_shift_closure_details.attention_id
+                            LIMIT 1)) AS global_attention_id
                    FROM billing_shift_closure_details
                    WHERE closure_source_instance_id=%s AND closure_turn_id=%s
                      AND classification IN (
-                       'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE'
-                     )""",
+                       'PENDIENTE DE AUTORIZACIÓN','HEREDADA PENDIENTE','HISTÓRICA PENDIENTE'
+                     ) AND {active_inheritance}""",
                 (previous["source_instance_id"], int(previous["turn_id"])),
             ).fetchall()
             inherited = [
                 {
                     "source_instance_id": str(row["attention_source_instance_id"]),
                     "attention_id": int(row["attention_id"]),
+                    "global_attention_id": str(row["global_attention_id"] or ""),
                     "original_turn_id": int(row["original_turn_id"]),
                     "service_date": str(row["service_date"] or ""),
                     "service_time": str(row["service_time"] or ""),
@@ -8326,6 +9094,9 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
             ]
 
         merged = {}
+        inherited = _pending_records_at_start(
+            con, _uncaptured_inherited_records(con, event) + inherited, event.started_at
+        )
         for record in inherited + current:
             key = (record["source_instance_id"], record["attention_id"])
             if key in merged and merged[key]["inherited"]:
@@ -8343,10 +9114,9 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
             authorization = str(receipt.get("numero_autorizacion") or "").strip() if receipt else ""
             authorized = _valid_shift_authorization(authorization)
             inherited_flag = bool(record["inherited"])
-            classification = (
-                "HEREDADA AUTORIZADA" if authorized else "HEREDADA PENDIENTE"
-            ) if inherited_flag else (
-                "AUTORIZADA" if authorized else "PENDIENTE DE AUTORIZACIÓN"
+            classification = classify_closure_attention(
+                authorized=authorized, inherited=inherited_flag,
+                origin_turn=record["original_turn_id"], previous_turn=previous_turn_id,
             )
             responsible = ""
             updated_at = record["source_updated_at"]
@@ -8363,24 +9133,10 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
                 int(receipt["numero"]) if receipt else None,
                 authorization or None, classification,
                 responsible or record["admission_username"], updated_at,
-                int(inherited_flag), now_str(),
+                int(inherited_flag), now_str(), record.get("global_attention_id") or None,
             ))
 
-        counts = {
-            "eligible_current": sum(not bool(row[17]) for row in details),
-            "authorized_current": sum(row[14] == "AUTORIZADA" for row in details),
-            "new_pending": sum(row[14] == "PENDIENTE DE AUTORIZACIÓN" for row in details),
-            "inherited_received": sum(bool(row[17]) for row in details),
-            "inherited_authorized": sum(row[14] == "HEREDADA AUTORIZADA" for row in details),
-            "inherited_pending": sum(row[14] == "HEREDADA PENDIENTE" for row in details),
-        }
-        counts["pending_next"] = counts["new_pending"] + counts["inherited_pending"]
-        counts["worked_applicable"] = counts["eligible_current"] + counts["inherited_received"]
-        counts["authorized_applicable"] = counts["authorized_current"] + counts["inherited_authorized"]
-        counts["authorization_rate"] = (
-            counts["authorized_applicable"] / counts["worked_applicable"] * 100
-            if counts["worked_applicable"] else 0.0
-        )
+        counts = closure_category_counts(row[14] for row in details)
         if details:
             psycopg2.extras.execute_values(
                 con.con.cursor(),
@@ -8390,7 +9146,7 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
                        service_date,service_time,patient_name,ars,nss_snapshot,
                        cedula_snapshot,receipt_id,receipt_number,authorization_number,
                        classification,responsible_username,source_updated_at,
-                       inherited,created_at
+                       inherited,created_at,global_attention_id
                    ) VALUES %s ON CONFLICT DO NOTHING""",
                 details,
                 page_size=500,
@@ -8400,6 +9156,7 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
                 pending = detail[14] in (
                     "PENDIENTE DE AUTORIZACIÓN",
                     "HEREDADA PENDIENTE",
+                    "HISTÓRICA PENDIENTE",
                 )
                 inheritance_rows.append(
                     (
@@ -8474,7 +9231,7 @@ def capture_shift_closure_snapshot(event: AdmissionShiftClosure, attentions) -> 
         stamp = now_str()
         row = con.execute(
             """UPDATE billing_shift_closures SET
-                     snapshot_created_at=%s,closed_by=%s,
+                     snapshot_created_at=%s,closed_by=%s,classification_version=2,
                      eligible_current=%s,authorized_current=%s,new_pending=%s,
                      inherited_received=%s,inherited_authorized=%s,
                      inherited_pending=%s,pending_next=%s,worked_applicable=%s,
@@ -8528,7 +9285,8 @@ def claim_shift_closure(generated_by: str, source_instance_id="", turn_id=None):
                    SELECT source_instance_id,turn_id
                    FROM billing_shift_closures
                    WHERE snapshot_created_at IS NOT NULL
-                     AND status IN ('PENDING','ERROR')
+                     AND (status IN ('PENDING','ERROR')
+                          OR (pdf_status='OMITIDO_VACIO' AND status<>'GENERATING'))
                      AND (generation_attempts<3 OR %s=TRUE)
                      AND (%s=FALSE OR (source_instance_id=%s AND turn_id=%s))
                    ORDER BY closed_at,turn_id
@@ -8544,8 +9302,12 @@ def claim_shift_closure(generated_by: str, source_instance_id="", turn_id=None):
                  AND b.turn_id=c.turn_id
                RETURNING b.*""",
             (
-                specific, specific, str(source_instance_id or ""), int(turn_id or 0),
-                now_str(), str(generated_by or "Sistema"),
+                specific,
+                specific,
+                str(source_instance_id or ""),
+                int(turn_id or 0),
+                now_str(),
+                str(generated_by or "Sistema"),
             ),
         ).fetchone()
     return dict(row) if row else None
@@ -8563,6 +9325,15 @@ def build_shift_closure_report_data(closure: dict) -> dict:
                WHERE source_instance_id=%s AND turn_id=%s""",
             (closure["source_instance_id"], int(closure["turn_id"])),
         ).fetchone()
+        if header_row and int(dict(header_row).get("classification_version") or 1) >= 3:
+            from billing_close_report import log_snapshot, report_data
+            from billing_close_store import load_close_snapshot
+
+            snapshot = load_close_snapshot(con, closure["source_instance_id"], closure["turn_id"])
+            if snapshot is None:
+                raise RuntimeError("Falta la captura central del cierre; no se generará un reporte vacío.")
+            log_snapshot(snapshot, now_str())
+            return report_data(snapshot, header_row)
         detail_rows = con.execute(
             """SELECT attention_id,patient_name,ars,original_turn_id,
                       receipt_number,authorization_number,classification,
@@ -8576,6 +9347,9 @@ def build_shift_closure_report_data(closure: dict) -> dict:
         raise RuntimeError("El turno no tiene una instantánea completa para generar el reporte.")
     header = dict(header_row)
     details = [dict(row) for row in detail_rows]
+    from billing_closure_categories import closure_category_counts
+
+    category_counts = closure_category_counts(row["classification"] for row in details)
     by_ars_map = {}
     productivity_map = {}
     for row in details:
@@ -8591,6 +9365,10 @@ def build_shift_closure_report_data(closure: dict) -> dict:
         else:
             bucket["pending"] += 1
     return {
+        "historical_received": category_counts["historical_received"],
+        "classification_version": int(header.get("classification_version") or 1),
+        "historical_authorized": category_counts["historical_authorized"],
+        "historical_pending": category_counts["historical_pending"],
         "closure": header,
         "eligible_current": int(header["eligible_current"] or 0),
         "authorized_current": int(header["authorized_current"] or 0),
@@ -8826,6 +9604,7 @@ def create_uninsured_admission_receipt(
             con,
             attention,
             session_id=str(session_id or ""),
+            user_context=user,
         )
         row = con.execute(
                 """INSERT INTO recibos(
@@ -9015,8 +9794,7 @@ def get_ars_billing_profile(ars: str) -> dict:
 
 
 def save_ars_billing_profile(ars: str, values: dict, user: dict) -> None:
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede editar perfiles de ARS.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede editar perfiles de ARS.")
     ars = require_medication_ars(ars)
     username = str((user or {}).get("username") or "Sistema")
     stamp = now_str()
@@ -9080,8 +9858,7 @@ def create_monthly_billing_batch(
 ):
     """Crea una fotografía editable de lo facturado hasta este instante."""
     username = str((user or {}).get("username") or "Sistema")
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede generar listados mensuales.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede generar listados mensuales.")
     ars = str(ars or "").strip()
     if not ars:
         raise ValueError("Selecciona la ARS o el renglón SIN SEGURO.")
@@ -9197,10 +9974,11 @@ def list_sent_billing_batches_report(
         params.append(int(month))
     normalized_ars = normalize_monthly_ars_name(ars)
     if normalized_ars:
+        from admission_contract import equivalent_ars_values
         clauses.append(
-            "REGEXP_REPLACE(LOWER(TRIM(sent_ars)), '\\s+', ' ', 'g')=%s"
+            "REGEXP_REPLACE(LOWER(TRIM(sent_ars)), '\\s+', ' ', 'g')=ANY(%s)"
         )
-        params.append(normalized_ars)
+        params.append(equivalent_ars_values(ars))
     if batch_ids is not None:
         ids = sorted({int(value) for value in batch_ids})
         if not ids:
@@ -9232,22 +10010,52 @@ def get_monthly_billing_batch(batch_id: int):
 
 
 def _query_monthly_batch_receipts(con, batch_id: int, included: bool = True):
+    from receipt_list_consistency import effective_list_entry
+
     rows = con.execute(
         """SELECT br.*, COALESCE(r.numero::text,'') AS numero,
-                   COALESCE(r.nombre,br.patient_snapshot) AS nombre,
+                   CASE WHEN b.status IN ('PENDIENTE','BORRADOR')
+                        THEN COALESCE(r.nombre,br.patient_snapshot)
+                        ELSE br.patient_snapshot END AS nombre,
                    COALESCE(r.fecha,br.service_date_snapshot) AS fecha,
-                   r.tipo_cobertura,
+                   r.tipo_cobertura, b.status AS batch_status,
+                   r.nombre AS receipt_name,
+                   r.numero_autorizacion AS receipt_authorization,
+                   r.autorizacion_at AS receipt_authorization_at,
+                   r.admission_nss_snapshot AS receipt_nss,
+                   r.admission_cedula_snapshot AS receipt_cedula,
+                   r.fecha AS receipt_service_date,
+                   r.insurance_document_type AS receipt_document_type,
+                   r.insurance_document_number AS receipt_document_number,
+                   r.specialty_snapshot AS receipt_specialty,
+                   CASE WHEN NULLIF(TRIM(COALESCE(r.specialty_snapshot,'')),'') IS NULL
+                   THEN (SELECT jsonb_build_object('specialty',p.specialty,
+                         'latest_payload_json',jsonb_build_object(
+                             'specialty',p.latest_payload_json->>'specialty',
+                             'detail_sheet',p.latest_payload_json->>'detail_sheet',
+                             'hoja',p.latest_payload_json->>'hoja',
+                             'hoja_normalizada',p.latest_payload_json->>'hoja_normalizada'))
+                    FROM admission_attention_projection p
+                    WHERE p.global_attention_id=r.admission_global_attention_id
+                       OR (r.admission_global_attention_id IS NULL
+                           AND p.attention_id=r.admission_atencion_id
+                           AND p.source_instance_id=COALESCE(r.admission_source_instance_id,'LEGACY'))
+                    LIMIT 1) END AS linked_admission_specialty,
+                   (SELECT v.created_at FROM recibo_document_versions v
+                    WHERE v.recibo_id=r.id AND v.is_current=TRUE LIMIT 1)
+                       AS receipt_edited_at,
                    r.estado_facturacion, r.estado_facturacion_at,
                    COALESCE(r.admission_atencion_id,br.admission_attention_id)
                        AS admission_atencion_id
            FROM billing_batch_receipts br
+           JOIN billing_batches b ON b.id=br.batch_id
            LEFT JOIN recibos r ON r.id=br.recibo_id
            WHERE br.batch_id=%s AND br.included=%s
            ORDER BY br.billing_date_snapshot, r.numero NULLS LAST,
                     br.admission_attention_id""",
         (int(batch_id), 1 if included else 0),
     ).fetchall()
-    return [dict(row) for row in rows]
+    return [effective_list_entry(row) for row in rows]
 
 
 def list_monthly_batch_receipts(batch_id: int, included: bool = True):
@@ -9297,6 +10105,31 @@ def _file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+def _monthly_batch_confirmation_export(batch: dict, receipts: list[dict]) -> dict:
+    export_path = str(batch.get("last_export_path") or "").strip()
+    if not export_path or not os.path.isfile(export_path):
+        raise ValueError(
+            "Genera correctamente el Excel final antes de confirmar el envío."
+        )
+    signature = re.fullmatch(
+        r"([0-9a-f]{64}):([0-9a-f]{64})",
+        str(batch.get("last_export_signature") or ""),
+    )
+    if signature is None or not hmac.compare_digest(
+        signature[1], _monthly_batch_export_signature(batch, receipts)
+    ):
+        raise ValueError(
+            "El expediente cambió después de exportarse. Genera nuevamente el Excel final."
+        )
+    sent_file_sha256 = _file_sha256(export_path)
+    return {
+        "path": export_path,
+        "exported_file_sha256": signature[2],
+        "sent_file_sha256": sent_file_sha256,
+        "excel_modified": not hmac.compare_digest(signature[2], sent_file_sha256),
+    }
+
+
 def _query_available_receipts_for_batch(
     con,
     batch_id: int,
@@ -9311,11 +10144,14 @@ def _query_available_receipts_for_batch(
         return []
     ars_expr = _batch_ars_expression("r")
     normalized_ars = normalize_monthly_ars_name(batch.get("ars"))
+    from admission_contract import equivalent_ars_values
     rows = con.execute(
-            f"""SELECT r.id AS recibo_id, r.numero, r.nombre,
+        f"""SELECT r.id AS recibo_id, r.numero, r.nombre, r.estado_facturacion,
                        r.admission_nss_snapshot AS nss_snapshot,
                        r.admission_cedula_snapshot AS cedula_snapshot,
                        CASE
+                           WHEN NULLIF(TRIM(COALESCE(r.insurance_document_type,'')),'')
+                               IS NOT NULL THEN r.insurance_document_type
                            WHEN NULLIF(TRIM(COALESCE(r.admission_nss_snapshot,'')),'')
                                IS NOT NULL THEN 'NSS'
                            WHEN NULLIF(TRIM(COALESCE(r.admission_cedula_snapshot,'')),'')
@@ -9323,6 +10159,7 @@ def _query_available_receipts_for_batch(
                            ELSE NULL
                        END AS document_type_snapshot,
                        COALESCE(
+                           NULLIF(TRIM(COALESCE(r.insurance_document_number,'')),''),
                            NULLIF(TRIM(COALESCE(r.admission_nss_snapshot,'')),''),
                            NULLIF(TRIM(COALESCE(r.admission_cedula_snapshot,'')),'')
                        ) AS document_number_snapshot,
@@ -9338,9 +10175,11 @@ def _query_available_receipts_for_batch(
                         COALESCE(r.total,0) AS total_snapshot
                  FROM recibos r
                  WHERE r.is_deleted=0
-                   AND r.estado_facturacion IN ('PENDIENTE','SIN_CLASIFICAR')
+                   AND r.estado_facturacion IN ('PENDIENTE','SIN_CLASIFICAR','FACTURADO')
+                   AND COALESCE(r.tipo_cobertura,'ASEGURADO')='ASEGURADO'
+                   AND COALESCE(r.receipt_origin,'')<>'SELF_PAY'
                    AND NULLIF(TRIM(COALESCE(r.ars,'')),'') IS NOT NULL
-                   AND REGEXP_REPLACE(LOWER(TRIM({ars_expr})), '\\s+', ' ', 'g')=%s
+                   AND REGEXP_REPLACE(LOWER(TRIM({ars_expr})), '\\s+', ' ', 'g')=ANY(%s)
                    AND (
                        %s IS NULL OR (
                            LEFT(COALESCE(r.fecha,''),10) ~ '^\\d{{4}}-\\d{{2}}-\\d{{2}}$'
@@ -9371,11 +10210,14 @@ def _query_available_receipts_for_batch(
                          THEN LEFT(r.fecha,10)::date END DESC NULLS LAST,
                     r.id DESC
                 LIMIT %s""",
-            (
-                normalized_ars,
-                date_from, date_from, date_to, date_to,
-                int(limit),
-            ),
+        (
+            equivalent_ars_values(batch.get("ars")),
+            date_from,
+            date_from,
+            date_to,
+            date_to,
+            int(limit),
+        ),
     ).fetchall()
     result = []
     for raw in rows:
@@ -9487,8 +10329,7 @@ def add_receipts_to_monthly_batch(
     return_summary: bool = False,
 ):
     username = str((user or {}).get("username") or "Sistema")
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede editar listados mensuales.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede editar listados mensuales.")
     requested_ids = sorted({int(value) for value in receipt_ids})
     if not requested_ids:
         return 0
@@ -9709,8 +10550,7 @@ def add_admission_candidates_to_monthly_batch(
     requested = {str(value) for value in candidate_keys if str(value).startswith("A:")}
     if not requested:
         return 0
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede editar listados mensuales.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede editar listados mensuales.")
     batch = get_monthly_billing_batch(batch_id)
     if not batch or not batch_is_editable(batch):
         raise ValueError("El expediente ya no está disponible para edición.")
@@ -9811,44 +10651,34 @@ def add_admission_candidates_to_monthly_batch(
     return len(requested)
 
 
+def remove_selected_entries_from_monthly_batch(
+    batch_id: int,
+    entries: list[dict],
+    user: dict,
+    reason: str,
+) -> int:
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede editar listados mensuales.")
+    with db_connect() as con:
+        return remove_batch_entries(
+            con,
+            batch_id,
+            entries,
+            username=str((user or {}).get("username") or "Sistema"),
+            stamp=now_str(),
+            reason=reason,
+            is_editable=batch_is_editable,
+        )
+
+
 def remove_receipt_from_monthly_batch(
     batch_id: int,
     receipt_id: int,
     user: dict,
     reason: str,
 ):
-    username = str((user or {}).get("username") or "Sistema")
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede editar listados mensuales.")
-    reason = str(reason or "").strip()
-    if not reason:
-        raise ValueError("Indica por qué se retira el recibo del listado.")
-    stamp = now_str()
-    with db_connect() as con:
-        locked_batch = con.execute(
-            "SELECT status FROM billing_batches WHERE id=%s FOR UPDATE",
-            (int(batch_id),),
-        ).fetchone()
-        if not locked_batch or not batch_is_editable(locked_batch["status"]):
-            raise ValueError("El listado no está disponible para edición.")
-        updated = con.execute(
-            """UPDATE billing_batch_receipts
-               SET included=0, removed_at=%s, removed_by=%s, removal_reason=%s
-               WHERE batch_id=%s AND recibo_id=%s AND included=1""",
-            (stamp, username, reason, int(batch_id), int(receipt_id)),
-        )
-        if updated.rowcount != 1:
-            raise ValueError("El recibo ya no está incluido en este listado.")
-        con.execute(
-            """UPDATE billing_batches SET updated_at=%s, updated_by=%s WHERE id=%s""",
-            (stamp, username, int(batch_id)),
-        )
-        con.execute(
-            """INSERT INTO billing_batch_events(
-                   batch_id, recibo_id, event_type, performed_at, performed_by, details
-               ) VALUES(%s,%s,'RECIBO_RETIRADO',%s,%s,%s)""",
-            (int(batch_id), int(receipt_id), stamp, username, reason),
-        )
+    remove_selected_entries_from_monthly_batch(
+        batch_id, [{"recibo_id": receipt_id}], user, reason
+    )
 
 
 def remove_admission_candidate_from_monthly_batch(
@@ -9858,54 +10688,22 @@ def remove_admission_candidate_from_monthly_batch(
     user: dict,
     reason: str,
 ):
-    username = str((user or {}).get("username") or "Sistema")
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede editar listados mensuales.")
-    reason = str(reason or "").strip()
-    if not reason:
-        raise ValueError("Indica por qué se retira la atención del listado.")
-    stamp = now_str()
-    with db_connect() as con:
-        locked = con.execute(
-            "SELECT status FROM billing_batches WHERE id=%s FOR UPDATE",
-            (int(batch_id),),
-        ).fetchone()
-        if not locked or not batch_is_editable(locked["status"]):
-            raise ValueError("El listado no está disponible para edición.")
-        updated = con.execute(
-            """UPDATE billing_batch_receipts
-               SET included=0,removed_at=%s,removed_by=%s,removal_reason=%s
-               WHERE batch_id=%s AND admission_source_instance_id=%s
-                 AND admission_attention_id=%s AND included=1""",
-            (
-                stamp, username, reason, int(batch_id),
-                str(source_instance_id or "LEGACY"), int(attention_id),
-            ),
-        )
-        if updated.rowcount != 1:
-            raise ValueError("La atención ya no está incluida en este listado.")
-        con.execute(
-            "UPDATE billing_batches SET updated_at=%s,updated_by=%s WHERE id=%s",
-            (stamp, username, int(batch_id)),
-        )
-        con.execute(
-            """INSERT INTO billing_batch_events(
-                   batch_id,recibo_id,event_type,performed_at,performed_by,details
-               ) VALUES(%s,NULL,'ADMISION_RETIRADA',%s,%s,%s)""",
-            (
-                int(batch_id), stamp, username,
-                json.dumps({
-                    "source_instance_id": str(source_instance_id or "LEGACY"),
-                    "attention_id": int(attention_id), "reason": reason,
-                }, ensure_ascii=False),
-            ),
-        )
+    remove_selected_entries_from_monthly_batch(
+        batch_id,
+        [
+            {
+                "admission_source_instance_id": source_instance_id,
+                "admission_attention_id": attention_id,
+            }
+        ],
+        user,
+        reason,
+    )
 
 
 def delete_monthly_billing_batch(batch_id: int, user: dict) -> dict:
     """Elimina solo un expediente pendiente y sus relaciones, en transacción."""
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede eliminar expedientes mensuales.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede eliminar expedientes mensuales.")
     with db_connect() as con:
         batch_row = con.execute(
             "SELECT * FROM billing_batches WHERE id=%s FOR UPDATE",
@@ -9952,8 +10750,7 @@ def update_monthly_batch_configuration(
     *,
     save_as_profile: bool = False,
 ) -> None:
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede editar listados mensuales.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede editar listados mensuales.")
     username = str((user or {}).get("username") or "Sistema")
     batch = get_monthly_billing_batch(batch_id)
     if not batch or not batch_is_editable(batch):
@@ -10080,79 +10877,156 @@ def update_monthly_batch_receipt_export_data(
     authorization: str,
     specialty: str,
     user: dict,
+    patient_name: str | None = None,
+    expected_patient_name: str | None = None,
+    service_date: str | None = None,
+    expected_service_date: str | None = None,
 ) -> None:
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede corregir listados mensuales.")
-    document_type = str(document_type or "").strip().upper()
-    if document_type not in {"NSS", "CÉDULA", "CEDULA"}:
-        raise ValueError("Selecciona NSS o CÉDULA.")
-    document_type = "CÉDULA" if document_type in {"CÉDULA", "CEDULA"} else "NSS"
-    document_number = str(document_number or "").strip()
-    authorization = str(authorization or "").strip()
-    specialty = str(specialty or "").strip() or "EMERGENCIOLOGÍA"
-    if not document_number:
-        raise ValueError("Escribe el NSS o la cédula.")
-    if len(document_number) > 24:
-        raise ValueError("El NSS o la cédula no puede exceder 24 caracteres.")
-    if not authorization:
-        raise ValueError("Escribe el número de autorización.")
-    if len(authorization) > 40:
-        raise ValueError("La autorización no puede exceder 40 caracteres.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede corregir listados mensuales.")
+    from receipt_list_consistency import normalize_list_metadata
+
+    document_type, document_number, authorization, specialty = normalize_list_metadata(
+        document_type,
+        document_number,
+        authorization,
+        specialty,
+        allow_incomplete=patient_name is not None,
+    )
+    from receipt_patient_correction import (
+        correct_linked_name,
+        correct_linked_metadata,
+        lock_metadata_attention,
+        optional_patient_name,
+        require_expected_name,
+        update_header_key,
+    )
+    from monthly_receipt_fields import (
+        monthly_metadata_changes,
+        optional_service_date,
+        require_expected_date,
+    )
+
+    patient_name = optional_patient_name(patient_name)
+    service_date = optional_service_date(service_date)
+
+    from receipt_list_consistency import (
+        lock_pending_batches,
+        lock_receipt,
+        sync_pending_lists,
+        write_receipt_metadata,
+    )
 
     username = str((user or {}).get("username") or "Sistema")
     stamp = now_str()
     with db_connect() as con:
+        attention = lock_metadata_attention(con, receipt_id)
+        receipt = lock_receipt(con, receipt_id)
+        lock_pending_batches(con, receipt_id)
         row = con.execute(
             """SELECT b.status, br.included
                FROM billing_batches b
                JOIN billing_batch_receipts br ON br.batch_id=b.id
                WHERE b.id=%s AND br.recibo_id=%s
-               FOR UPDATE""",
+               FOR UPDATE OF b,br""",
             (int(batch_id), int(receipt_id)),
         ).fetchone()
         if not row or not int(row["included"] or 0):
             raise ValueError("El recibo no está incluido en el expediente.")
         if not batch_is_editable(row["status"]):
             raise ValueError("Solo se pueden corregir expedientes pendientes.")
-        con.execute(
-            """UPDATE billing_batch_receipts SET
-                   document_type_snapshot=%s,
-                   document_number_snapshot=%s,
-                   authorization_snapshot=%s,
-                   specialty_snapshot=%s,
-                   nss_snapshot=CASE WHEN %s='NSS' THEN %s ELSE nss_snapshot END,
-                   cedula_snapshot=CASE WHEN %s='CÉDULA' THEN %s ELSE cedula_snapshot END,
-                   last_edited_at=%s, last_edited_by=%s
-               WHERE batch_id=%s AND recibo_id=%s""",
-            (
-                document_type, document_number, authorization, specialty,
-                document_type, document_number,
-                document_type, document_number,
-                stamp, username, int(batch_id), int(receipt_id),
-            ),
+        require_expected_name(receipt, expected_patient_name)
+        require_expected_date(receipt, expected_service_date)
+        changes = monthly_metadata_changes(
+            receipt,
+            document_type=document_type,
+            document_number=document_number,
+            authorization=authorization,
+            specialty=specialty,
+            patient_name=patient_name,
+            service_date=service_date,
         )
-        con.execute(
-            """UPDATE billing_batches SET updated_at=%s, updated_by=%s WHERE id=%s""",
-            (stamp, username, int(batch_id)),
+        update_header_key(con, receipt, changes, username, _guard_active_receipt_duplicate)
+        if patient_name is not None:
+            correct_linked_name(con, receipt, attention, patient_name, user)
+        correct_linked_metadata(con, receipt, attention, changes, user, stamp)
+        write_receipt_metadata(
+            con, receipt, changes, username, stamp, _receipt_metadata_policy
         )
-        con.execute(
-            """INSERT INTO billing_batch_events(
-                   batch_id, recibo_id, event_type, performed_at,
-                   performed_by, details
-               ) VALUES(%s,%s,'IDENTIFICACION_ENVIO_CORREGIDA',%s,%s,%s)""",
-            (
-                int(batch_id), int(receipt_id), stamp, username,
-                json.dumps(
-                    {
-                        "document_type": document_type,
-                        "document_number": document_number,
-                        "authorization": authorization,
-                        "specialty": specialty,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        sync_pending_lists(con, receipt_id, username, stamp, document_type)
+        _snapshot_corrected_receipt(con, receipt_id, username)
+
+
+def _receipt_metadata_policy(receipt, authorization):
+    if receipt.get("estado_facturacion") == BILLING_INVOICED:
+        return (
+            DOCUMENT_FINAL,
+            receipt.get("review_status") or AUTH_REVIEW_NOT_APPLICABLE,
+            receipt.get("review_reason") or "",
         )
+    if receipt.get("verification_bypassed"):
+        return classify_privileged_bypass_authorization(authorization)
+    state = (
+        DOCUMENT_READY
+        if billing_is_ready_for_audit(
+            patient_validated=bool(receipt.get("admission_atencion_id")),
+            authorization=authorization,
+        )
+        else DOCUMENT_PRELIMINARY
+    )
+    return state, AUTH_REVIEW_NOT_APPLICABLE, ""
+
+
+def _snapshot_corrected_receipt(con, receipt_id, username):
+    from receipt_documents import refresh_administrative_snapshot
+
+    return refresh_administrative_snapshot(con, receipt_id, username)
+
+def update_receipt_authorization(
+    receipt_id, authorization, user, *, expected_authorization
+):
+    from receipt_list_consistency import (
+        lock_receipt,
+        restore_legacy_list_identity,
+        sync_pending_lists,
+        validate_authorization,
+        write_receipt_metadata,
+    )
+
+    user, username = _require_receipt_permission(
+        user, PERMISSION_EDIT_PENDING, "Tu rol no puede editar la autorización."
+    )
+    authorization = validate_authorization(authorization)
+    with db_connect() as con:
+        receipt = lock_receipt(con, receipt_id)
+        if receipt["estado_facturacion"] not in (BILLING_PENDING, BILLING_UNCLASSIFIED):
+            raise ValueError(
+                "Reabre el recibo pendiente antes de cambiar la autorización."
+            )
+        if is_self_pay(receipt["tipo_cobertura"]):
+            raise ValueError(
+                "Los recibos de pago directo no requieren autorización de ARS."
+            )
+        if str(receipt["numero_autorizacion"] or "") != str(
+            expected_authorization or ""
+        ):
+            raise ValueError(
+                "La autorización cambió en otra pantalla. Actualiza el historial."
+            )
+        if str(receipt["numero_autorizacion"] or "") == authorization:
+            return int(receipt_id)
+        stamp = now_str()
+        receipt = restore_legacy_list_identity(con, receipt_id, receipt)
+        write_receipt_metadata(
+            con,
+            receipt,
+            {"numero_autorizacion": authorization},
+            username,
+            stamp,
+            _receipt_metadata_policy,
+        )
+        sync_pending_lists(con, receipt_id, username, stamp)
+        _snapshot_corrected_receipt(con, receipt_id, username)
+    return int(receipt_id)
 
 
 def monthly_batch_export_problems(batch_id: int) -> list[str]:
@@ -10207,8 +11081,7 @@ def record_monthly_batch_export(batch_id: int, output_path: str, user: dict) -> 
 
 def confirm_monthly_batch_sent(batch_id: int, user: dict) -> dict:
     """Confirma el envío una sola vez, después de una exportación válida."""
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede confirmar listados enviados.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede confirmar listados enviados.")
     username = str((user or {}).get("username") or "Sistema")
     stamp = now_str()
     with db_connect() as con:
@@ -10227,19 +11100,7 @@ def confirm_monthly_batch_sent(batch_id: int, user: dict) -> dict:
         problems = validate_export_payload(batch, receipts)
         if problems:
             raise ValueError("Corrige los datos obligatorios antes de confirmar el envío.")
-        export_path = str(batch.get("last_export_path") or "").strip()
-        if not export_path or not os.path.isfile(export_path):
-            raise ValueError("Genera correctamente el Excel final antes de confirmar el envío.")
-        expected_signature = (
-            _monthly_batch_export_signature(batch, receipts)
-            + ":" + _file_sha256(export_path)
-        )
-        if not hmac.compare_digest(
-            str(batch.get("last_export_signature") or ""), expected_signature
-        ):
-            raise ValueError(
-                "El expediente cambió después de exportarse. Genera nuevamente el Excel final."
-            )
+        export_details = _monthly_batch_confirmation_export(batch, receipts)
         duplicate = con.execute(
             """SELECT br.recibo_id,br.admission_attention_id,other.batch_id
                FROM billing_batch_receipts br
@@ -10295,7 +11156,7 @@ def confirm_monthly_batch_sent(batch_id: int, user: dict) -> dict:
                 int(batch_id), stamp, username,
                 json.dumps(
                     {
-                        "path": export_path, "receipts": sent_count,
+                        **export_details, "receipts": sent_count,
                         "total": sent_total,
                         "invoice_number": str(batch.get("invoice_number") or ""),
                         "ncf": str(batch.get("ncf") or ""),
@@ -10328,8 +11189,7 @@ def update_monthly_batch_receipt_comprobante(
 ):
     """Actualiza el comprobante de un facturado sin reabrir sus montos."""
     username = str((user or {}).get("username") or "Sistema")
-    if not user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
-        raise PermissionError("Tu rol no puede editar comprobantes del listado.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede editar comprobantes del listado.")
     value = str(comprobante or "").strip()
     if not value:
         raise ValueError("Escribe el número de comprobante o NCF.")
@@ -10402,20 +11262,18 @@ class DuplicateReceiptError(ValueError):
 
 
 class AdmissionAttentionUnavailableError(ValueError):
-    def __init__(self):
+    def __init__(self, reason_code="ATTENTION_UNAVAILABLE", reason=None):
+        self.reason_code = reason_code
         super().__init__(
-            "Esta atención ya fue facturada o está siendo procesada por otra estación."
+            reason or "La atención o su reserva ya no están disponibles. "
+            "Actualiza su estado central antes de continuar."
         )
 
 
 def _lock_and_validate_admission_processing(
-    con,
-    admission_attention,
-    *,
-    session_id: str,
-    receipt_id=None,
+    con, admission_attention, *, session_id: str, receipt_id=None, user_context=None,
 ):
-    """Revalida y bloquea brevemente la atención antes de guardar el recibo."""
+    """Lock the canonical projection, then revalidate within the receipt transaction."""
     if not admission_attention:
         return None
     data = (
@@ -10423,102 +11281,106 @@ def _lock_and_validate_admission_processing(
         if isinstance(admission_attention, AdmissionAttention)
         else dict(admission_attention)
     )
-    attention_id = int(
-        data.get("attention_id") or data.get("admission_atencion_id") or 0
-    )
-    source_instance_id = str(
-        data.get("source_instance_id")
-        or data.get("admission_source_instance_id")
-        or "LEGACY"
-    )
-    if not attention_id:
-        raise AdmissionAttentionUnavailableError()
-
-    shift = BillingAdmissionQueryService().current_shift()
-
+    attention_id = int(data.get("attention_id") or data.get("admission_atencion_id") or 0)
+    source = str(data.get("source_instance_id") or data.get("admission_source_instance_id") or "LEGACY")
+    global_id = str(data.get("global_attention_id") or "")
+    if global_id:
+        con.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admission-sync:attention:{global_id}",))
     con.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
-        (f"admission-billing:{source_instance_id}:{attention_id}",),
+        (f"admission-billing:{source}:{attention_id}",),
     )
-    existing = con.execute(
-        """SELECT id,turno_origen_id,turno_procesamiento_id,herencia_estado
-           FROM recibos
-           WHERE admission_atencion_id=%s
-             AND COALESCE(admission_source_instance_id,'LEGACY')=%s
-             AND is_deleted=0
-           ORDER BY id LIMIT 1""",
-        (attention_id, source_instance_id),
-    ).fetchone()
-    if existing:
-        if receipt_id is not None and int(existing["id"]) == int(receipt_id):
-            return {
-                "turno_origen_id": existing["turno_origen_id"],
-                "turno_procesamiento_id": existing["turno_procesamiento_id"],
-                "herencia_estado": existing["herencia_estado"],
-                "already_linked": True,
-            }
-        raise AdmissionAttentionUnavailableError()
-
-    eligible = con.execute(
-        """WITH current_shift AS (
-               SELECT %s::TEXT AS operational_source_id,
-                       %s::BIGINT AS turn_id
-           )
-           SELECT p.turn_id AS turno_origen_id,
-                  cs.turn_id AS turno_procesamiento_id,
-                  (p.turn_id<>cs.turn_id) AS is_inherited
+    identity_sql, identity_params = _billing_projection_lookup(attention_id, source, global_id)
+    locked = con.execute(
+        f"""SELECT p.attention_id,p.source_instance_id
             FROM admission_attention_projection p
-            JOIN current_shift cs
-              ON p.operational_source_id::TEXT=cs.operational_source_id
-           LEFT JOIN admission_shift_inheritances inheritance
-             ON inheritance.source_instance_id=p.source_instance_id
-            AND inheritance.attention_id=p.attention_id
-            AND inheritance.turno_origen_id=p.turn_id
-            AND inheritance.estado='PENDIENTE'
-           WHERE p.attention_id=%s AND p.source_instance_id=%s
-             AND p.readiness=%s
-             AND (
-                   p.turn_id=cs.turn_id
-                   OR inheritance.attention_id IS NOT NULL
-             )
-             AND UPPER(TRIM(COALESCE(p.service_type,'')))='EMERGENCIA'
-             AND COALESCE(p.is_deleted,FALSE)=FALSE
-             AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA')))
-                 IN ('ACTIVA','PENDIENTE')
-           LIMIT 1""",
-        (
-            str(
-                shift.get("operational_source_id")
-                or shift["source_instance_id"]
-            ),
-            int(shift["turn_id"]),
-            attention_id, source_instance_id, READINESS_READY,
-        ),
+            WHERE {identity_sql}
+            FOR UPDATE OF p""",
+        identity_params,
     ).fetchone()
-    if not eligible:
-        raise AdmissionAttentionUnavailableError()
-
+    if not locked:
+        raise AdmissionAttentionUnavailableError("ATTENTION_NOT_FOUND")
+    attention_id, source = int(locked["attention_id"]), str(locked["source_instance_id"])
+    # A fresh statement after acquiring the lock sees a preceding writer's commit.
+    result = evaluate_attention_billing_eligibility(
+        attention_id, user_context, source_instance_id=source,
+        global_attention_id=global_id, session_id=session_id,
+        receipt_id=receipt_id, connection=con,
+    )
+    if not result.get("eligible"):
+        raise AdmissionAttentionUnavailableError(
+            result.get("reason_code"), result.get("reason"),
+        )
+    row = result["_projection"]
+    processing = _owned_receipt_processing(con, row, receipt_id, data)
+    if processing is not None:
+        return processing
+    from billing_admission_edit import validate_admission_snapshot
+    validate_admission_snapshot(data, row)
     claim = con.execute(
         """SELECT session_id,expires_at
            FROM admission_billing_claims
            WHERE source_instance_id=%s AND attention_id=%s
-             AND session_id=%s AND expires_at>NOW()
+             AND session_id=%s AND receipt_id IS NULL AND processed_at IS NULL
            FOR UPDATE""",
-        (source_instance_id, attention_id, str(session_id or "")),
+        (source, attention_id, str(session_id or "")),
     ).fetchone()
     if not claim:
-        raise AdmissionAttentionUnavailableError()
-
+        raise AdmissionAttentionUnavailableError("CLAIM_NOT_OWNED", "Debe validar nuevamente la reserva de la atención.")
+    con.execute(
+        """UPDATE admission_billing_claims SET expires_at=NOW()+INTERVAL '20 minutes'
+           WHERE source_instance_id=%s AND attention_id=%s AND session_id=%s""",
+        (source, attention_id, str(session_id or "")),
+    )
     return {
-        "turno_origen_id": int(eligible["turno_origen_id"]),
-        "turno_procesamiento_id": int(eligible["turno_procesamiento_id"]),
+        "turno_origen_id": int(row["turn_id"]),
+        "turno_procesamiento_id": int(row["active_turn_id"]),
         "herencia_estado": (
-            "HEREDADA_PROCESADA"
-            if bool(eligible["is_inherited"])
+            "HEREDADA_PROCESADA" if result["turn_scope"] == "INHERITED"
             else "TURNO_ACTUAL_PROCESADA"
         ),
         "already_linked": False,
     }
+
+
+def _owned_receipt_processing(con, projection, receipt_id, snapshot):
+    if not projection.get("editing_own_receipt"):
+        return None
+    from billing_admission_edit import (
+        reconcile_owned_identifiers,
+        validate_admission_snapshot,
+    )
+
+    current = con.execute(
+        "SELECT admission_nss_snapshot,admission_cedula_snapshot,nombre,fecha FROM recibos WHERE id=%s FOR UPDATE",
+        (receipt_id,),
+    ).fetchone()
+    current = dict(current or {})
+    snapshot = reconcile_owned_identifiers(snapshot, projection, current)
+    snapshot.pop("canonical_ars", None)
+    snapshot.pop("ars", None)
+    validate_admission_snapshot(snapshot, projection)
+    return {
+        "turno_origen_id": projection["receipt_origin_turn"],
+        "turno_procesamiento_id": projection["receipt_processing_turn"],
+        "herencia_estado": projection["receipt_inheritance_state"],
+        "already_linked": True,
+        "shared_identifiers": [
+            current.get("admission_nss_snapshot"),
+            current.get("admission_cedula_snapshot"),
+        ],
+    }
+
+
+def _apply_shared_admission_identifiers(values, processing):
+    if processing and processing.get("shared_identifiers") is not None:
+        values[2:4] = processing["shared_identifiers"]
+
+
+def _apply_corrected_admission_metadata(values, corrected):
+    if corrected:
+        values[7] = corrected["source_updated_at"]
+        values[9] = corrected["snapshot_hash"]
 
 
 def normalize_receipt_identity(value) -> str:
@@ -10633,6 +11495,76 @@ def update_recibo_db(recibo_id: int, nombre: str, fecha: str, dx: str, ars: str,
         con.execute("DELETE FROM recibo_items WHERE recibo_id=%s", (recibo_id,))
 
 
+def _require_initial_attention_readiness(attention_data, recibo_id):
+    readiness = str(attention_data.get("billing_readiness") or "")
+    if (
+        readiness
+        and readiness != READINESS_READY
+        and recibo_id is None
+        and not attention_data.get("global_attention_id")
+    ):
+        reasons = list(attention_data.get("readiness_reasons") or ())
+        raise ValueError(
+            "La atención todavía no está completa para Facturación."
+            + ("\n- " + "\n- ".join(reasons) if reasons else "")
+        )
+
+
+def _room_price_after_insurer_change(con, receipt_id, ars, actor, previous_price):
+    old = con.execute(
+        "SELECT ars FROM recibos WHERE id=%s", (int(receipt_id),)
+    ).fetchone()
+    if (
+        old
+        and str(old["ars"] or "") != str(ars or "")
+        and user_has_permission(actor, PERMISSION_CHANGE_RECEIPT_ARS)
+    ):
+        return None
+    return previous_price
+
+
+def _require_receipt_editor(actor, receipt_id):
+    if receipt_id is not None and not user_has_permission(
+        actor, PERMISSION_EDIT_PENDING
+    ):
+        raise PermissionError("No tienes permiso para editar recibos pendientes.")
+
+
+def _receipt_service_type(admission_attention):
+    service_type = str(
+        (admission_attention or {}).get("attention_type", "")
+        if isinstance(admission_attention, dict)
+        else getattr(admission_attention, "attention_type", "")
+    ).upper() or "EMERGENCIA"
+    if service_type not in ("EMERGENCIA", "CONSULTA"):
+        service_type = "EMERGENCIA"
+    return service_type
+
+
+class StaleMedicationMarkup(ValueError):
+    """The medications were priced with a markup an administrator already changed."""
+
+
+def _require_current_medication_markup(con, item_rows, priced_version) -> None:
+    if priced_version is None:
+        return
+    if not any(row[0] == "Medicamentos" for row in item_rows):
+        return
+    row = con.execute(
+        """SELECT numeric_value,version FROM billing_pricing_settings
+           WHERE setting_key=%s FOR SHARE""",
+        (MEDICATION_MARKUP_SETTING_KEY,),
+    ).fetchone()
+    if row is None or int(row["version"] or 0) == int(priced_version or 0):
+        return
+    update_medication_markup_cache(row["numeric_value"], row["version"])
+    raise StaleMedicationMarkup(
+        f"El recargo de medicamentos cambió a {float(row['numeric_value']):.2f}% "
+        "mientras se preparaba el recibo. Vuelva a agregar los medicamentos para "
+        "recalcular sus precios antes de guardarlo."
+    )
+
+
 def save_receipt_with_items(
     recibo_id,
     numero,
@@ -10653,17 +11585,49 @@ def save_receipt_with_items(
     admission_session_id="",
     document_context=None,
     verification_bypass=None,
+    payment_status="",
+    exemption_reason="",
+    local_request_id="",
+    local_request_hash="",
+    committed_document=None,
+    medication_markup_version=None,
 ):
-    """Guarda cabecera, ítems, historial y snapshot con un solo commit."""
+    """Guarda cabecera, ítems, historial y snapshot con un solo commit.
+
+    ``medication_markup_version`` is the markup version the station priced the
+    medications with; a save after an administrator changed it is rejected.
+    Replays of queued offline receipts pass None and keep their printed prices.
+    """
+    from receipt_edit_integrity import receipt_service_date, require_same_insurance
+    fecha = receipt_service_date(fecha)
+    # Already queued offline receipts keep their original authorization on replay.
+    validate_authorization = numeric_authorization if local_request_id else billing_authorization
+    authorization_number = validate_authorization(authorization_number)
+    self_pay = is_self_pay(coverage)
+    tariff_name = tariff_ars(coverage, ars)
+    if self_pay:
+        from self_pay_billing import validate_payment
+        exemption_reason = validate_payment(coverage, payment_status, exemption_reason)
+        ars = ""
+        authorization_number = ""
+        verification_bypass = None
     if str(ars or "").strip() and not medication_ars_is_selectable(ars):
         raise ValueError("SENASA SUBSIDIADO no se factura en este módulo.")
+    from billing_field_policy import room_price
+    room_price(sala)
+    admission_values = list(_admission_values(admission_attention))
     bypass_data = dict(verification_bypass or {})
     actor_user = {
         "username": str(username or ""),
         "role": str(bypass_data.get("role") or ""),
     }
+    actor_user = get_user(str(username or "")) or {"username": str(username or ""), "role": ""}
+    _require_receipt_editor(actor_user, recibo_id)
+    require_preliminary_authorization_for_user(actor_user, authorization_number, coverage)
+    is_backdated = max(int(is_backdated), validate_receipt_date_for_user(fecha, actor_user))
+    if self_pay and normalize_role(actor_user.get("role")) not in ROLE_PERMISSIONS:
+        raise PermissionError("El usuario no está autorizado para registrar cobros.")
     if bypass_data and not admission_attention:
-        actor_user = get_user(str(username or "")) or actor_user
         bypass_reason = str(bypass_data.get("reason") or "").strip()
         if not can_bypass_patient_verification(actor_user):
             raise PermissionError(
@@ -10679,7 +11643,7 @@ def save_receipt_with_items(
             or os.environ.get("COMPUTERNAME")
             or "ESTACION"
         )
-    elif not admission_attention and recibo_id is None:
+    elif not admission_attention and recibo_id is None and not self_pay:
         raise ValueError("Debes verificar una atención antes de crear el recibo.")
     if admission_attention:
         attention_data = (
@@ -10701,21 +11665,14 @@ def save_receipt_with_items(
             or str(attention_data.get("coverage_status") or "")
             == COVERAGE_UNINSURED_DECLARED
         ):
-            actor_user = get_user(str(username or "")) or actor_user
             if not can_view_uninsured_patients(actor_user):
                 raise PermissionError(
                     "Tu rol no puede facturar pacientes sin seguro."
                 )
-        readiness = str(attention_data.get("billing_readiness") or "")
-        if readiness and readiness != READINESS_READY:
-            reasons = list(attention_data.get("readiness_reasons") or ())
-            raise ValueError(
-                "La atención todavía no está completa para Facturación."
-                + ("\n- " + "\n- ".join(reasons) if reasons else "")
-            )
+        _require_initial_attention_readiness(attention_data, recibo_id)
     item_rows = []
     for categoria, items in grouped:
-        item_ars = ars if categoria in ARS_CATEGORIES else ""
+        item_ars = tariff_name if categoria in ARS_CATEGORIES else ""
         for item_name, precio, cantidad, item_total, _ in items:
             item_rows.append(
                 (
@@ -10730,7 +11687,10 @@ def save_receipt_with_items(
 
     editing = recibo_id is not None
     authorization_number = str(authorization_number or "").strip()
-    if bypass_data and not admission_attention:
+    if self_pay:
+        document_state = DOCUMENT_READY
+        review_status, review_reason = AUTH_REVIEW_NOT_APPLICABLE, ""
+    elif bypass_data and not admission_attention:
         document_state, review_status, review_reason = (
             classify_privileged_bypass_authorization(authorization_number)
         )
@@ -10746,29 +11706,78 @@ def save_receipt_with_items(
         review_status, review_reason = AUTH_REVIEW_NOT_APPLICABLE, ""
     authorization_changed_at = now_str() if authorization_number else None
     authorization_actor = (username or "Sistema") if authorization_number else None
-    admission_values = list(_admission_values(admission_attention))
-    service_type = str(
-        (admission_attention or {}).get("attention_type", "")
-        if isinstance(admission_attention, dict)
-        else getattr(admission_attention, "attention_type", "")
-    ).upper() or "EMERGENCIA"
-    if service_type not in ("EMERGENCIA", "CONSULTA"):
-        service_type = "EMERGENCIA"
+    service_type = _receipt_service_type(admission_attention)
     if admission_attention:
         admission_values[6] = str(username or "Sistema")
-    with db_connect() as con:
+    with receipt_persistence_diagnostics(
+        write_runtime_log, bypass=bypass_data,
+        global_id=admission_values[15], source_id=admission_values[8],
+    ), db_connect() as con:
+        if local_request_id:
+            from receipt_command_sync import lock_receipt_request
+            confirmed = lock_receipt_request(con, local_request_id, local_request_hash, str(username))
+            if confirmed is not None:
+                return confirmed[0]
+        from billing_item_rule_store import validate_honorarium_charge
+
+        validate_honorarium_charge(con, ars, admission_values[13], item_rows, recibo_id)
+        from receipt_patient_correction import (
+            correct_linked_name,
+            correct_edited_receipt_metadata,
+            lock_metadata_attention,
+            normalized_patient_name,
+        )
+        name_attention = None
+        if editing:
+            nombre = normalized_patient_name(nombre)
+            name_attention = lock_metadata_attention(con, recibo_id)
+        from self_pay_billing import validate_amounts
+        # Every receipt, not only self-pay: the ARS listing inherits these totals (audit F2).
+        validate_amounts(sala, item_rows, total)
+        _require_current_medication_markup(con, item_rows, medication_markup_version)
+        if self_pay:
+            from self_pay_billing import validate_tariffs
+            validate_tariffs(con, room=sala, items=item_rows, service_type=service_type, receipt_id=recibo_id)
         admission_processing = _lock_and_validate_admission_processing(
             con,
             admission_attention,
             session_id=str(admission_session_id or ""),
             receipt_id=recibo_id,
+            user_context=actor_user,
         )
+        _apply_shared_admission_identifiers(admission_values, admission_processing)
+        if admission_attention and not (editing and is_administrator(actor_user)):
+            from billing_admission_edit import validate_admission_snapshot
+            validate_admission_snapshot(
+                {"service_date": fecha}, {"service_date": attention_data.get("service_date") or attention_data.get("fecha")},
+            )
+        if not is_administrator(actor_user):
+            from billing_field_policy import require_room_price
+            old_price = None
+            if editing:
+                existing_price = con.execute(
+                    "SELECT sala FROM recibos WHERE id=%s FOR UPDATE", (int(recibo_id),),
+                ).fetchone()
+                old_price = existing_price["sala"] if existing_price else None
+                old_price = _room_price_after_insurer_change(con, recibo_id, ars, actor_user, old_price)
+            tariff = con.execute(
+                "SELECT sala_emergencia,consulta_price FROM ars WHERE nombre=%s AND is_active=1 FOR SHARE",
+                (tariff_name,),
+            ).fetchone()
+            if tariff_name and tariff is None and old_price is None:
+                raise ValueError("No se pudo resolver la tarifa vigente de la ARS. Solicite revisión a ADMIN.")
+            catalog_price = (
+                tariff["consulta_price" if service_type == "CONSULTA" else "sala_emergencia"]
+                if tariff else 0
+            )
+            require_room_price(admin=False, supplied=sala, catalog=catalog_price or 0, existing=old_price)
         if editing:
             current = con.execute(
-                """SELECT estado_facturacion, revision_version, total, sala, ars,
-                          tipo_cobertura, numero_autorizacion, estado_documento,
-                          admission_atencion_id, admission_nss_snapshot,
+                """SELECT estado_facturacion, revision_version, total, sala, ars, nombre, fecha, dx,
+                          tipo_cobertura, numero_autorizacion, estado_documento, service_type,
+                          admission_atencion_id, admission_global_attention_id, admission_nss_snapshot,
                           admission_cedula_snapshot, admission_source_instance_id,
+                          specialty_snapshot,
                           verification_bypassed, verification_bypass_role,
                           verification_bypass_device, receipt_origin,
                           EXISTS(
@@ -10780,17 +11789,59 @@ def save_receipt_with_items(
             ).fetchone()
             if not current:
                 raise ValueError("El recibo que intentas editar ya no existe.")
+            require_same_insurance(ars, coverage, dict(current), admin=user_has_permission(actor_user, PERMISSION_CHANGE_RECEIPT_ARS))
+            from billing_field_policy import require_validated_header_edit
+            require_validated_header_edit(
+                auxiliary=normalize_role(actor_user.get("role")) == ROLE_AUX and not self_pay,
+                validated=bool(admission_attention),
+                supplied={"nombre": nombre, "dx": dx, "fecha": fecha, "ars": ars, "sala": sala},
+                previous=dict(current),
+            )
             if bool(current.get("verification_bypassed")) and not admission_attention:
                 document_state, review_status, review_reason = (
                     classify_privileged_bypass_authorization(authorization_number)
                 )
             current_status = str(current["estado_facturacion"] or BILLING_UNCLASSIFIED)
-            if current_status not in (BILLING_PENDING, BILLING_UNCLASSIFIED):
+            editable_statuses = (BILLING_PENDING, BILLING_UNCLASSIFIED, BILLING_NOT_INVOICED) if self_pay else (BILLING_PENDING, BILLING_UNCLASSIFIED)
+            if current_status not in editable_statuses:
                 raise ValueError(
                     f"El recibo está {BILLING_STATUS_LABELS.get(current_status, current_status).lower()} y no puede editarse. "
                     "Debe reabrirse como pendiente antes de modificarlo."
                 )
+            corrected_name = correct_linked_name(
+                con,
+                {**current, "id": int(recibo_id)},
+                name_attention,
+                nombre,
+                actor_user,
+            )
+            _apply_corrected_admission_metadata(admission_values, corrected_name)
+            if str(current["ars"] or "").strip().casefold() != str(ars or "").strip().casefold():
+                from receipt_ars_correction import require_current_tariff, correct_linked_insurer
+                service_type = str(current["service_type"] or service_type)
+                require_current_tariff(con, ars, sala, item_rows, total, service_type, get_effective_price)
+                if current["admission_atencion_id"] or current["admission_global_attention_id"]:
+                    corrected = correct_linked_insurer(con, dict(current), attention_data if admission_attention else None, ars, actor_user)
+                    admission_values[4] = corrected["canonical_ars"]
+                    admission_values[7] = corrected["source_updated_at"]
+                    admission_values[9] = corrected["snapshot_hash"]
+                    admission_values[10] = corrected["coverage_status"]
+                    admission_values[11] = corrected["readiness"]
             has_new_attention = admission_values[0] is not None
+            from receipt_list_consistency import restore_legacy_list_identity
+            current = restore_legacy_list_identity(con, recibo_id, dict(current))
+            corrected_metadata = correct_edited_receipt_metadata(
+                con,
+                {**current, "id": int(recibo_id)},
+                name_attention,
+                fecha,
+                authorization_number,
+                actor_user,
+                now_str(),
+            )
+            _apply_corrected_admission_metadata(admission_values, corrected_metadata)
+            if current.get("admission_atencion_id") and current.get("specialty_snapshot"):
+                admission_values[13] = current["specialty_snapshot"]
             effective_attention_id = (
                 current["admission_atencion_id"] or admission_values[0]
             )
@@ -10807,7 +11858,7 @@ def save_receipt_with_items(
                 if str(admission_values[8] or "").strip()
                 else current["admission_source_instance_id"]
             )
-            _guard_active_receipt_duplicate(
+            corrected_key = _guard_active_receipt_duplicate(
                 con, nombre=nombre, fecha=fecha, username=username,
                 attention_id=effective_attention_id, nss=effective_nss,
                 cedula=effective_cedula, source_instance_id=effective_source,
@@ -10817,6 +11868,8 @@ def save_receipt_with_items(
                 """UPDATE recibos
                    SET nombre=%s, fecha=%s, dx=%s, ars=%s, tipo_cobertura=%s, sala=%s, total=%s,
                        is_backdated=%s, revision_version=revision_version+1,
+                       dedup_key=CASE WHEN nombre IS DISTINCT FROM %s
+                           THEN %s ELSE dedup_key END,
                        numero_autorizacion=%s,
                        autorizacion_at=CASE
                            WHEN COALESCE(numero_autorizacion,'')<>%s THEN %s
@@ -10844,7 +11897,7 @@ def save_receipt_with_items(
                        admission_source_instance_id=COALESCE(
                            NULLIF(%s,''), admission_source_instance_id),
                        admission_global_attention_id=COALESCE(
-                           NULLIF(%s,'')::UUID, admission_global_attention_id),
+                           %s::UUID, admission_global_attention_id),
                        admission_snapshot_hash=COALESCE(
                            NULLIF(%s,''), admission_snapshot_hash),
                        admission_coverage_status=COALESCE(
@@ -10859,10 +11912,12 @@ def save_receipt_with_items(
                        service_type=COALESCE(NULLIF(%s,''), service_type),
                        specialty_snapshot=COALESCE(NULLIF(%s,''), specialty_snapshot),
                        admission_username_snapshot=COALESCE(NULLIF(%s,''), admission_username_snapshot)
-                   WHERE id=%s AND estado_facturacion IN ('PENDIENTE','SIN_CLASIFICAR')""",
+                   WHERE id=%s AND (estado_facturacion IN ('PENDIENTE','SIN_CLASIFICAR')
+                     OR (%s AND estado_facturacion='NO_FACTURADO'))""",
                 (
                     nombre or "", fecha or "", dx or "", ars or "", coverage,
-                    float(sala), float(total), int(is_backdated), authorization_number,
+                    float(sala), float(total), int(is_backdated), nombre,
+                    corrected_key or None, authorization_number,
                     authorization_number, authorization_changed_at,
                     authorization_number, authorization_actor,
                     document_state, review_status, review_reason or None,
@@ -10889,7 +11944,7 @@ def save_receipt_with_items(
                     now_str() if admission_processing else None,
                     str(username or "Sistema") if admission_processing else None,
                     service_type, admission_values[13], admission_values[14],
-                    int(recibo_id),
+                    int(recibo_id), self_pay,
                 ),
             )
             if updated.rowcount != 1:
@@ -10941,7 +11996,7 @@ def save_receipt_with_items(
                     int(numero), nombre or "", fecha or "", dx or "", ars or "", coverage,
                     float(sala), float(total), "", username or "",
                     created_at or now_str(), int(is_backdated),
-                    BILLING_PENDING, created_at or now_str(),
+                    BILLING_NOT_INVOICED if self_pay else BILLING_PENDING, created_at or now_str(),
                     authorization_number, authorization_changed_at,
                     authorization_actor,
                     document_state,
@@ -10995,9 +12050,9 @@ def save_receipt_with_items(
                        motivo, observacion, referencia, total_al_momento, ars_al_momento, recibo_version
                    ) VALUES(%s,NULL,%s,%s,%s,%s,%s,%s,%s,%s,0)""",
                 (
-                    saved_id, BILLING_PENDING, str(username or "Sistema"), now_str(),
+                    saved_id, BILLING_NOT_INVOICED if self_pay else BILLING_PENDING, str(username or "Sistema"), now_str(),
                     "Creación del recibo",
-                    "Documento completo; listo para auditoría"
+                    f"Cobro directo: {payment_status}" if self_pay else "Documento completo; listo para auditoría"
                     if document_state == DOCUMENT_READY
                     else "Documento preliminar pendiente de autorización",
                     "",
@@ -11148,6 +12203,8 @@ def save_receipt_with_items(
         if editing:
             revision_snapshot = {
                 "previous": {
+                    "name": str(current["nombre"] or ""),
+                    "service_date": str(current["fecha"] or ""),
                     "total": previous_total,
                     "room": float(current["sala"] or 0),
                     "ars": str(current["ars"] or ""),
@@ -11156,6 +12213,8 @@ def save_receipt_with_items(
                     "document_state": str(current["estado_documento"] or DOCUMENT_PRELIMINARY),
                 },
                 "new": {
+                    "name": str(nombre or ""),
+                    "service_date": str(fecha or ""),
                     "total": float(total),
                     "room": float(sala),
                     "ars": str(ars or ""),
@@ -11189,6 +12248,21 @@ def save_receipt_with_items(
                 ),
             )
 
+        if self_pay:
+            from self_pay_billing import save_payment
+            save_payment(con, saved_id, coverage, payment_status, exemption_reason, username)
+            con.execute("UPDATE recibos SET receipt_origin='SELF_PAY',estado_facturacion='NO_FACTURADO' WHERE id=%s", (saved_id,))
+            document_context = {**dict(document_context or {}), "payment_status": payment_status, "exemption_reason": exemption_reason}
+
+        if editing:
+            from receipt_list_consistency import sync_pending_lists
+
+            if str(current["ars"] or "") != str(ars or ""):
+                from receipt_ars_correction import detach_previous_insurer_batches
+
+                detach_previous_insurer_batches(con, saved_id, ars, str(username or "Sistema"), now_str())
+            sync_pending_lists(con, saved_id, str(username or "Sistema"), now_str())
+
         document_version = save_receipt_document_snapshot(
             con,
             saved_id,
@@ -11215,12 +12289,20 @@ def save_receipt_with_items(
             ),
         )
 
+        if local_request_id:
+            from receipt_command_sync import confirm_receipt_request
+            confirm_receipt_request(con, local_request_id, local_request_hash, saved_id)
+
+    if committed_document is not None:
+        committed_document.update(document_version)
+        committed_document["receipt_number"] = document_version["snapshot"]["header"]["receipt_number"]
     return saved_id
 
 def _receipt_actor(actor):
     if isinstance(actor, dict):
-        return dict(actor)
-    username = str(actor or "").strip()
+        username = str(actor.get("username") or "").strip()
+    else:
+        username = str(actor or "").strip()
     return get_user(username) if username else None
 
 
@@ -11256,6 +12338,44 @@ def _assert_receipts_not_in_active_batches(con, receipt_ids):
         )
 
 
+def _assert_receipts_not_invoiced_or_paid(con, receipt_ids):
+    """The trash permission covers pending work only (audit F1, v1.3.18).
+
+    An invoiced receipt is already in an ARS claim, and a paid self-pay receipt
+    is already in a cash closure. Hiding either one changes totals that were
+    already reported.
+    """
+    invoiced = con.execute(
+        """SELECT numero FROM recibos
+           WHERE id = ANY(%s) AND UPPER(COALESCE(estado_facturacion,''))=%s
+           ORDER BY numero""",
+        (list(receipt_ids), BILLING_INVOICED),
+    ).fetchall()
+    if invoiced:
+        raise ValueError(
+            "El recibo Nº {} está facturado y no puede moverse a la papelera.".format(
+                invoiced[0]["numero"]
+            )
+        )
+    has_self_pay = con.execute(
+        "SELECT to_regclass('public.receipt_self_pay') IS NOT NULL AS present"
+    ).fetchone()["present"]
+    if not has_self_pay:
+        return
+    paid = con.execute(
+        """SELECT r.numero FROM receipt_self_pay sp JOIN recibos r ON r.id=sp.receipt_id
+           WHERE sp.receipt_id = ANY(%s) AND sp.payment_status='PAGADO'
+           ORDER BY r.numero""",
+        (list(receipt_ids),),
+    ).fetchall()
+    if paid:
+        raise ValueError(
+            "El recibo Nº {} ya fue cobrado y no puede moverse a la papelera.".format(
+                paid[0]["numero"]
+            )
+        )
+
+
 def move_receipts_to_trash(receipt_ids, actor, reason=""):
     user, username = _require_receipt_permission(
         actor, PERMISSION_DELETE_PENDING,
@@ -11276,6 +12396,7 @@ def move_receipts_to_trash(receipt_ids, actor, reason=""):
         if len(rows) != len(ids):
             raise ValueError("Uno de los recibos ya no existe o ya está en la papelera.")
         _assert_receipts_not_in_active_batches(con, ids)
+        _assert_receipts_not_invoiced_or_paid(con, ids)
         con.execute(
             """UPDATE recibos
                SET is_deleted=1, deleted_at=%s, deleted_by=%s, deleted_reason=%s
@@ -11681,12 +12802,24 @@ def list_action_history(
     return [dict(row) for row in rows]
 
 def _receipt_history_filter_sql(
-    *, patient_or_receipt="", nss="", cedula="", ars="", username="",
-    billing_status=BILLING_ALL, flow_filter="all", assignment_filter=AUDIT_ASSIGNMENT_ALL,
-    current_username="", date_from="", date_to="", user_mode="include",
-    usernames=None, include_excluded_ars=False,
+    *,
+    patient_or_receipt="",
+    nss="",
+    cedula="",
+    ars="",
+    username="",
+    billing_status=BILLING_ALL,
+    flow_filter="all",
+    assignment_filter=AUDIT_ASSIGNMENT_ALL,
+    current_username="",
+    date_from="",
+    date_to="",
+    user_mode="include",
+    usernames=None,
+    include_excluded_ars=False,
+    sort_order="recent",
 ):
-    clauses = ["r.is_deleted=0"]
+    clauses = ["r.is_deleted=0", "COALESCE(r.receipt_origin,'')<>'SELF_PAY'"]
     if not include_excluded_ars:
         clauses.append(medication_ars_sql_exclusion("r.ars"))
     params = []
@@ -11697,6 +12830,12 @@ def _receipt_history_filter_sql(
         if text_value.isdigit():
             clauses[-1] = f"({clauses[-1]} OR CAST(r.numero AS TEXT) LIKE %s)"
             params.append(f"%{text_value}%")
+            clauses[-1] = (
+                "("
+                + clauses[-1]
+                + " OR r.admission_nss_snapshot LIKE %s OR r.admission_cedula_snapshot LIKE %s)"
+            )
+            params.extend((f"%{text_value}%", f"%{text_value}%"))
     for column, value in (
         ("r.admission_nss_snapshot", nss),
         ("r.admission_cedula_snapshot", cedula),
@@ -11717,24 +12856,29 @@ def _receipt_history_filter_sql(
     ]
     if selected_users:
         if str(user_mode or "include").lower() == "exclude":
-            clauses.append(
-                "NOT (LOWER(BTRIM(COALESCE(r.username,'')))=ANY(%s))"
-            )
+            clauses.append("NOT (LOWER(BTRIM(COALESCE(r.username,'')))=ANY(%s))")
         else:
-            clauses.append(
-                "LOWER(BTRIM(COALESCE(r.username,'')))=ANY(%s)"
-            )
+            clauses.append("LOWER(BTRIM(COALESCE(r.username,'')))=ANY(%s)")
         params.append(selected_users)
+    if flow_filter == "ready":
+        clauses.append(
+            "r.estado_documento=%s AND r.estado_facturacion IN ('PENDIENTE','SIN_CLASIFICAR')"
+        )
+        params.append(DOCUMENT_READY)
     if billing_status and billing_status != BILLING_ALL:
         clauses.append("COALESCE(r.estado_facturacion, %s)=%s")
         params.extend((BILLING_UNCLASSIFIED, str(billing_status)))
     if assignment_filter == AUDIT_ASSIGNMENT_UNASSIGNED:
-        clauses.append("NULLIF(BTRIM(COALESCE(r.auditoria_asignada_a, '')), '') IS NULL")
+        clauses.append(
+            "NULLIF(BTRIM(COALESCE(r.auditoria_asignada_a, '')), '') IS NULL"
+        )
     elif assignment_filter == AUDIT_ASSIGNMENT_MINE:
         clauses.append("r.auditoria_asignada_a=%s")
         params.append(str(current_username or ""))
     elif assignment_filter == AUDIT_ASSIGNMENT_OTHERS:
-        clauses.append("NULLIF(BTRIM(COALESCE(r.auditoria_asignada_a, '')), '') IS NOT NULL")
+        clauses.append(
+            "NULLIF(BTRIM(COALESCE(r.auditoria_asignada_a, '')), '') IS NOT NULL"
+        )
         if current_username:
             clauses.append("r.auditoria_asignada_a<>%s")
             params.append(str(current_username))
@@ -11749,11 +12893,17 @@ def _receipt_history_filter_sql(
 
 def list_receipts_history_rows(*, _connection=None, limit=100, offset=0, **filters):
     where_sql, params = _receipt_history_filter_sql(**filters)
+    order = {
+        "recent": "r.id DESC",
+        "service_recent": "r.fecha DESC NULLS LAST,r.id DESC",
+        "service_oldest": "r.fecha ASC NULLS LAST,r.id DESC",
+        "total": "r.total DESC,r.id DESC",
+    }.get(filters.get("sort_order"), "r.id DESC")
     query = f"""SELECT r.id, r.numero, r.nombre, r.fecha, r.ars, r.tipo_cobertura,
                        r.total, r.username, r.created_at, r.pdf_filename, r.is_backdated,
                        r.estado_facturacion, r.estado_facturacion_at,
                        r.estado_facturacion_por, r.referencia_facturacion,
-                       r.numero_autorizacion, r.estado_documento,
+                       r.numero_autorizacion, r.estado_documento,r.admission_nss_snapshot,
                        r.auditoria_asignada_a,
                        CASE WHEN r.estado_facturacion IN ('PENDIENTE','SIN_CLASIFICAR')
                             THEN GREATEST(0, CURRENT_DATE-NULLIF(r.created_at,'')::timestamp::date)
@@ -11763,11 +12913,13 @@ def list_receipts_history_rows(*, _connection=None, limit=100, offset=0, **filte
                        r.review_status,r.review_reason
                 FROM recibos r
                 WHERE {where_sql}
-                ORDER BY r.id DESC
+                ORDER BY {order}
                 LIMIT %s OFFSET %s"""
     query_params = params + (max(1, min(int(limit), 250)), max(0, int(offset)))
     if _connection is not None:
-        return [dict(row) for row in _connection.execute(query, query_params).fetchall()]
+        return [
+            dict(row) for row in _connection.execute(query, query_params).fetchall()
+        ]
     with db_connect() as con:
         return [dict(row) for row in con.execute(query, query_params).fetchall()]
 
@@ -11849,7 +13001,7 @@ def get_receipt_history_metrics(*, _connection=None):
         WITH active AS (
             SELECT estado_facturacion,total,created_at,auditoria_asignada_a,
                    estado_documento,tipo_cobertura,ars
-            FROM recibos WHERE is_deleted=0
+            FROM recibos WHERE is_deleted=0 AND COALESCE(receipt_origin,'')<>'SELF_PAY'
               AND """ + medication_ars_sql_exclusion("ars") + """
         ), status_summary AS (
             SELECT COALESCE(estado_facturacion,%s) AS status,
@@ -12544,33 +13696,50 @@ def list_report_history(limit: int = 300):
     rows.sort(key=lambda r: (r.get("generated_at") or ""), reverse=True)
     return rows[:limit]
 
-def delete_report_record(source_table: str, record_id: int, filepath: str = ""):
+def _report_file_inside_reports_dir(stored_path: str) -> Path | None:
+    """The report PDF in REPORTS_DIR with the stored name; never a path elsewhere (audit S5)."""
+    candidate = stable_storage_path(REPORTS_DIR, stored_path)
+    if not candidate:
+        return None
+    try:
+        folder = Path(REPORTS_DIR).resolve()
+        resolved = Path(candidate).resolve()
+    except OSError:
+        return None
+    if resolved.parent != folder or not resolved.is_file():
+        return None
+    return resolved
+
+
+def delete_report_record(source_table: str, record_id: int, filepath: str = "", *, actor=None):
+    """Hide a generated report and remove its PDF; only an active administrator (audit R1)."""
     allowed_tables = {"daily_reports", "report_history"}
     if source_table not in allowed_tables:
         raise ValueError("Tipo de reporte inválido.")
 
-    stored_filepath = filepath or ""
     with db_connect() as con:
-        cur = con.execute(f"SELECT filepath FROM {source_table} WHERE id=%s", (int(record_id),))
-        row = cur.fetchone()
-        if row and row["filepath"]:
-            stored_filepath = row["filepath"]
-
+        _require_active_admin(
+            con, actor, "Solo un administrador activo puede eliminar reportes."
+        )
+        row = con.execute(
+            f"SELECT filepath FROM {source_table} WHERE id=%s FOR UPDATE",
+            (int(record_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError("El reporte ya no existe.")
+        stored_filepath = str(row["filepath"] or "")
         con.execute(
             f"UPDATE {source_table} SET is_deleted=TRUE WHERE id=%s",
             (int(record_id),),
         )
 
-    filename = os.path.basename(stored_filepath or filepath or "")
-    for candidate in {
-        stored_filepath,
-        stable_storage_path(REPORTS_DIR, filename),
-    }:
-        if candidate and os.path.exists(candidate):
-            try:
-                os.remove(candidate)
-            except Exception:
-                pass
+    # The database path is not trusted: only the same file name inside REPORTS_DIR.
+    target = _report_file_inside_reports_dir(stored_filepath)
+    if target is not None:
+        try:
+            target.unlink()
+        except OSError:
+            pass
 
 def get_user_preferences(username: str) -> dict:
     with db_connect() as con:
@@ -12693,6 +13862,9 @@ def get_recibo_data(recibo_id: int):
         recibo = dict(cur.fetchone())
         cur = con.execute("SELECT * FROM recibo_items WHERE recibo_id=%s", (recibo_id,))
         recibo["items"] = [dict(r) for r in cur.fetchall()]
+        if recibo.get("receipt_origin") == "SELF_PAY":
+            payment = con.execute("SELECT payment_status,exemption_reason FROM receipt_self_pay WHERE receipt_id=%s", (int(recibo_id),)).fetchone()
+            recibo.update(dict(payment or {}))
         return recibo
 
 
@@ -12919,8 +14091,7 @@ def get_receipt_audit_preflight(recibo_id: int, actor=None) -> dict:
 
 def assign_receipt_for_audit(recibo_id: int, actor, release: bool = False):
     username, user = _actor_context(actor)
-    if not user_has_permission(user, PERMISSION_VIEW_BILLING_AUDIT):
-        raise PermissionError("Tu rol no puede gestionar la cola de auditoría.")
+    user, _permission_username = _require_receipt_permission(user, PERMISSION_VIEW_BILLING_AUDIT, "Tu rol no puede gestionar la cola de auditoría.")
     with db_connect() as con:
         row = con.execute(
             """SELECT id, numero, ars, total, estado_facturacion, revision_version,
@@ -13022,12 +14193,14 @@ def change_receipt_billing_status(
         row = con.execute(
             """SELECT id, numero, ars, total, estado_facturacion, revision_version,
                       pdf_synced, is_deleted, is_backdated, auditoria_asignada_a,
-                      numero_autorizacion, estado_documento, tipo_cobertura
+                      numero_autorizacion, estado_documento, tipo_cobertura, receipt_origin
                FROM recibos WHERE id=%s FOR UPDATE""",
             (int(recibo_id),),
         ).fetchone()
         if not row:
             raise ValueError("El recibo no existe.")
+        if row.get("receipt_origin") == "SELF_PAY":
+            raise ValueError("Los cobros directos se gestionan como pagados o exonerados en su historial propio.")
         if int(row["is_deleted"] or 0):
             raise ValueError("Restaura el recibo antes de cambiar su estado de facturación.")
         current = str(row["estado_facturacion"] or BILLING_UNCLASSIFIED).upper()
@@ -13082,6 +14255,8 @@ def change_receipt_billing_status(
                             or "LEGACY"
                         ),
                         current_user=user,
+                        receipt_id=int(recibo_id),
+                        connection=con,
                     )
                 except Exception as exc:
                     raise ValueError(
@@ -13363,7 +14538,7 @@ def get_billing_status_summary():
     with db_connect() as con:
         rows = con.execute(
             """SELECT estado_facturacion, COUNT(*), COALESCE(SUM(total), 0)
-               FROM recibos WHERE is_deleted=0 GROUP BY estado_facturacion"""
+               FROM recibos WHERE is_deleted=0 AND COALESCE(receipt_origin,'')<>'SELF_PAY' GROUP BY estado_facturacion"""
         ).fetchall()
     for row in rows:
         status = str(row[0] or BILLING_UNCLASSIFIED)
@@ -13432,6 +14607,28 @@ def update_medication_markup_cache(percent, version=0) -> float:
     return value
 
 
+CART_MARKUP_VERSION_ROLE = Qt.UserRole + 41
+
+
+def cart_medication_markup_version(table):
+    """Oldest markup version among medications added in this session, or None.
+
+    Rows loaded from a saved receipt carry no version: they keep their price.
+    """
+    versions = []
+    for row in range(table.rowCount()):
+        item = table.item(row, 0)
+        value = item.data(CART_MARKUP_VERSION_ROLE) if item is not None else None
+        if value is not None:
+            versions.append(int(value))
+    return min(versions) if versions else None
+
+
+def current_medication_markup_version() -> int:
+    with _medication_markup_lock:
+        return int(_medication_markup_state["version"])
+
+
 def get_medication_markup_percent(*, force_refresh=False) -> float:
     """Return the central markup without doing I/O from normal UI calculations."""
     if force_refresh:
@@ -13452,12 +14649,16 @@ def calculate_medication_price(base_price: float, percent=None) -> float:
         get_medication_markup_percent()
         if percent is None else max(0.0, min(100.0, float(percent)))
     )
-    return round(float(base_price) * (1.0 + markup / 100.0), 2)
+    from billing_money import effective_medication_price
+
+    return float(effective_medication_price(base_price, markup))
 
 
 def medication_base_price_from_effective(effective_price: float, percent=None) -> float:
     markup = get_medication_markup_percent() if percent is None else float(percent)
-    return round(float(effective_price) / (1.0 + markup / 100.0), 2)
+    from billing_money import medication_base_price
+
+    return float(medication_base_price(effective_price, markup))
 
 
 def set_medication_markup_percent(percent: float, current_user: dict) -> float:
@@ -14123,7 +15324,13 @@ class PeriodSelectorWidget(QWidget):
 class ComparisonPdfDialog(QDialog):
     """Vista previa, guardado e impresión del PDF comparativo ya generado."""
 
-    def __init__(self, pdf_path, parent=None, dialog_title="Reporte comparativo listo", detail_text=None):
+    def __init__(
+        self,
+        pdf_path,
+        parent=None,
+        dialog_title="Reporte comparativo listo",
+        detail_text=None,
+    ):
         super().__init__(parent)
         self.pdf_path = pdf_path
         self.setWindowTitle("Vista previa de la comparación")
@@ -14131,10 +15338,13 @@ class ComparisonPdfDialog(QDialog):
         root = QVBoxLayout(self)
         title = QLabel(dialog_title)
         title.setStyleSheet("font-size: 16pt; font-weight: 900; color: #123F83;")
-        detail = QLabel(detail_text or (
-            "El documento se generó con la misma información que está visible en el panel. "
-            "Revísalo antes de imprimir o guarda una copia en otra ubicación."
-        ))
+        detail = QLabel(
+            detail_text
+            or (
+                "El documento se generó con la misma información que está visible en el panel. "
+                "Revísalo antes de imprimir o guarda una copia en otra ubicación."
+            )
+        )
         detail.setWordWrap(True)
         detail.setStyleSheet(
             "background: #F3F7FC; color: #36516E; padding: 12px; border-radius: 8px;"
@@ -14145,6 +15355,9 @@ class ComparisonPdfDialog(QDialog):
         root.addWidget(title)
         root.addWidget(detail)
         root.addWidget(filename)
+        if dialog_title == "Reporte histórico":
+            root.addWidget(self._historical_pdf_view())
+            self.resize(1000, 780)
         buttons_card = QWidget()
         buttons_card.setObjectName("ModernActionBar")
         buttons = QHBoxLayout(buttons_card)
@@ -14170,6 +15383,7 @@ class ComparisonPdfDialog(QDialog):
 
     def _printer(self):
         printer = QPrinter(QPrinter.HighResolution)
+        printer.setPageSize(QPageSize(QPageSize.PageSizeId.Letter))
         printer.setPageOrientation(QPageLayout.Landscape)
         return printer
 
@@ -14223,6 +15437,21 @@ class ComparisonPdfDialog(QDialog):
             FloatingToast("Copia del reporte guardada", self).show()
         except Exception as exc:
             QMessageBox.critical(self, "Guardar PDF", f"No se pudo guardar la copia:\n{exc}")
+
+    def _historical_pdf_view(self):
+        from PySide6.QtPdfWidgets import QPdfView
+
+        self.setWindowTitle("Reporte histórico")
+        self._pdf_document = QPdfDocument(self)
+        error = self._pdf_document.load(self.pdf_path)
+        if error != QPdfDocument.Error.None_ or self._pdf_document.pageCount() == 0:
+            raise OSError("El archivo PDF no contiene páginas legibles.")
+        self._pdf_view = QPdfView(self)
+        self._pdf_view.setDocument(self._pdf_document)
+        self._pdf_view.setPageMode(QPdfView.PageMode.MultiPage)
+        self._pdf_view.setZoomMode(QPdfView.ZoomMode.FitToWidth)
+        return self._pdf_view
+
 
 def _clean_name(s: str):
     s = (s or '').strip()
@@ -14390,14 +15619,19 @@ def normalize_role(role) -> str:
     return normalized
 
 def is_administrator(user: dict) -> bool:
-    return bool(user) and normalize_role(user.get("role")) == ROLE_ADMIN
+    if not user or normalize_role(user.get("role")) != ROLE_ADMIN:
+        return False
+    try:
+        return int(user.get("is_active", 1) or 0) == 1
+    except (TypeError, ValueError):
+        return False
 
 def user_is_admin(user: dict) -> bool:
     return is_administrator(user)
 
 
 def _is_privileged_billing_role(user: dict) -> bool:
-    return normalize_role((user or {}).get("role")) in {ROLE_ADMIN, ROLE_AUDIT}
+    return normalize_role((user or {}).get("role")) in UNLIMITED_HISTORY_BILLING_ROLES
 
 
 def can_override_admission_billing_claim(user: dict) -> bool:
@@ -14407,8 +15641,110 @@ def can_override_admission_billing_claim(user: dict) -> bool:
 
 def can_access_billing_admission_history(user: dict) -> bool:
     """El historial localiza atenciones; la matriz decide si se pueden usar."""
-    return normalize_role((user or {}).get("role")) in {
-        ROLE_AUX, ROLE_AUDIT, ROLE_ADMIN,
+    return normalize_role((user or {}).get("role")) in BILLING_HISTORY_ROLES
+
+
+def _same_operational_source(attention: dict, state: dict, has_state: bool) -> bool:
+    if not has_state:
+        return True
+    current_source = str(state.get("operational_source_id") or "").strip()
+    attention_source = str(attention.get("operational_source_id") or "").strip()
+    return bool(
+        current_source
+        and attention_source
+        and attention_source == current_source
+    )
+
+
+def _is_current_admission_attention(attention: dict, state: dict, same_source: bool) -> bool:
+    current_turn = state.get("turn_id")
+    if current_turn is None:
+        return str(attention.get("turn_scope") or "").upper() in {
+            "CURRENT",
+            "TURNO ACTUAL",
+        }
+    try:
+        return same_source and int(attention.get("turn_id") or 0) == int(current_turn)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_inherited_admission_attention(attention: dict, same_source: bool) -> bool:
+    from billing_history_handoff import has_inherited_receipt
+
+    inherited_scope = str(attention.get("turn_scope") or "").upper() in {
+        "INHERITED",
+        "HEREDADA",
+        "HEREDADA DEL TURNO ANTERIOR",
+    }
+    return same_source and (
+        bool(attention.get("explicitly_inherited"))
+        or has_inherited_receipt(attention)
+        or inherited_scope
+    )
+
+
+def _admission_turn_scope(attention: dict, state: dict, has_state: bool) -> tuple[str, bool]:
+    same_source = _same_operational_source(attention, state, has_state)
+    if _is_current_admission_attention(attention, state, same_source):
+        return "CURRENT", same_source
+    if _is_inherited_admission_attention(attention, same_source):
+        return "INHERITED", same_source
+    return "HISTORICAL", same_source
+
+
+def _admission_receipt_state(attention: dict) -> tuple[object, str, bool]:
+    receipt_id = attention.get("linked_receipt_id") or attention.get("receipt_id")
+    billing_status = str(
+        attention.get("linked_billing_status")
+        or attention.get("estado_facturacion")
+        or "SIN_RECIBO"
+    ).upper()
+    document_status = str(
+        attention.get("linked_document_status")
+        or attention.get("estado_documento")
+        or ""
+    ).upper()
+    completed = billing_status in {"COMPLETO", "FACTURADO", "FINAL"} or bool(
+        receipt_id and document_status == "FINAL"
+    )
+    return receipt_id, billing_status, completed
+
+
+def _admission_scope_decision(
+    scope: str,
+    role: str,
+    *,
+    same_source: bool,
+    within_two_days: bool,
+    allow_older: bool,
+) -> tuple[bool, str]:
+    if scope in {"CURRENT", "INHERITED"}:
+        return True, f"{scope}_PENDING_ALLOWED"
+    if not same_source:
+        return False, "HISTORICAL_SOURCE_DENIED"
+    if role not in BILLING_HISTORY_ROLES:
+        return False, "HISTORICAL_ROLE_DENIED"
+    if allow_older or within_two_days:
+        return True, "HISTORICAL_PENDING_ALLOWED"
+    return False, "HISTORICAL_TIME_DENIED"
+
+
+def _admission_access_flags(
+    scope_allowed: bool,
+    completed: bool,
+    receipt_id,
+    role: str,
+) -> dict:
+    pending = scope_allowed and not completed
+    existing = bool(receipt_id)
+    return {
+        "can_use_for_billing": bool(pending and not existing),
+        "can_continue_receipt": bool(pending and existing),
+        "can_open_receipt": bool(scope_allowed and completed and existing),
+        "can_reopen_completed": bool(
+            scope_allowed and completed and role == ROLE_ADMIN and existing
+        ),
     }
 
 
@@ -14421,65 +15757,58 @@ def evaluate_admission_billing_access(
     data = dict(attention or {})
     state = dict(current_operational_state or {})
     role = normalize_role((current_user or {}).get("role"))
-    current_turn = state.get("turn_id")
-    current_source = str(state.get("operational_source_id") or "").strip()
-    attention_source = str(data.get("operational_source_id") or "").strip()
-    same_source = not current_source or not attention_source or (
-        attention_source == current_source
+    scope, same_source = _admission_turn_scope(
+        data,
+        state,
+        current_operational_state is not None,
     )
-    try:
-        is_current = (
-            same_source
-            and current_turn is not None
-            and int(data.get("turn_id") or 0) == int(current_turn)
-        )
-    except (TypeError, ValueError):
-        is_current = False
-    if current_turn is None:
-        is_current = str(data.get("turn_scope") or "").upper() in {"CURRENT", "TURNO ACTUAL"}
-    inherited = same_source and (
-        bool(data.get("explicitly_inherited"))
-        or str(data.get("turn_scope") or "").upper()
-        in {"INHERITED", "HEREDADA", "HEREDADA DEL TURNO ANTERIOR"}
+    receipt_id, billing_status, completed = _admission_receipt_state(data)
+    scope_allowed, pending_reason = _admission_scope_decision(
+        scope,
+        role,
+        same_source=same_source,
+        within_two_days=bool(data.get("within_history_billing_window")),
+        allow_older=can_bill_older_attention(current_user),
     )
-    scope = "CURRENT" if is_current else "INHERITED" if inherited else "HISTORICAL"
-    receipt_id = data.get("linked_receipt_id") or data.get("receipt_id")
-    billing_status = str(
-        data.get("linked_billing_status") or data.get("estado_facturacion") or "SIN_RECIBO"
-    ).upper()
-    completed = billing_status in {"COMPLETO", "FACTURADO", "FINAL"} or bool(
-        receipt_id and str(
-            data.get("linked_document_status") or data.get("estado_documento") or ""
-        ).upper() == "FINAL"
-    )
-    scope_allowed = scope in {"CURRENT", "INHERITED"}
-    reason_code = (
-        f"{scope}_PENDING_ALLOWED" if scope_allowed and not completed
-        else "ALREADY_BILLED" if completed
-        else "HISTORICAL_ROLE_DENIED"
-    )
-    return {
+    result = {
         "turn_scope": scope,
         "billing_status": billing_status,
         "receipt_id": receipt_id,
-        "can_use_for_billing": bool(scope_allowed and not completed and not receipt_id),
-        "can_continue_receipt": bool(scope_allowed and not completed and receipt_id),
-        "can_open_receipt": bool(scope_allowed and completed and receipt_id),
-        "can_reopen_completed": bool(scope_allowed and completed and role == ROLE_ADMIN and receipt_id),
-        "reason_code": reason_code,
+        "reason_code": "ALREADY_BILLED" if completed else pending_reason,
     }
+    result.update(_admission_access_flags(scope_allowed, completed, receipt_id, role))
+    return result
 
 
 def can_bypass_patient_verification(user: dict) -> bool:
-    return _is_privileged_billing_role(user)
+    return user_has_permission(user, PERMISSION_BYPASS_VERIFICATION)
 
 
 def can_confirm_unlinked_receipt(user: dict) -> bool:
-    return _is_privileged_billing_role(user)
+    return user_has_permission(user, PERMISSION_CONFIRM_UNLINKED)
 
 
 def can_view_uninsured_patients(user: dict) -> bool:
-    return _is_privileged_billing_role(user)
+    return user_has_permission(user, PERMISSION_VIEW_UNINSURED)
+
+
+def can_bill_older_attention(user: dict | None) -> bool:
+    return user_has_permission(user or {}, PERMISSION_BILL_OLDER_ATTENTION)
+
+
+def validate_receipt_date_for_user(service_date, user, *, today=None):
+    from billing_date_policy import validate_receipt_date
+
+    return validate_receipt_date(
+        service_date, allow_older=can_bill_older_attention(user),
+        today=today if today is not None else datetime.now().date(),
+    )
+
+
+def validate_receipt_job_date(job):
+    if not job.get("reopen_local_request"):
+        validate_receipt_date_for_user(job["date_str"], job["current_user"])
+
 
 def user_can_manage_sessions(user: dict) -> bool:
     return is_administrator(user)
@@ -14521,9 +15850,77 @@ ROLE_PERMISSIONS = {
 }
 
 
+for _role in (ROLE_ADMIN, ROLE_AUDIT):
+    ROLE_PERMISSIONS[_role].update(
+        (
+            PERMISSION_BYPASS_VERIFICATION,
+            PERMISSION_VIEW_UNINSURED,
+            PERMISSION_CONFIRM_UNLINKED,
+            PERMISSION_BILL_OLDER_ATTENTION,
+        )
+    )
+ROLE_PERMISSIONS[ROLE_ADMIN].update(
+    (PERMISSION_MANAGE_USER_PERMISSIONS, PERMISSION_CHANGE_RECEIPT_ARS)
+)
+for _permissions in ROLE_PERMISSIONS.values():
+    _permissions.add(PERMISSION_SAVE_PRELIMINARY_WITHOUT_AUTHORIZATION)
+
+PERMISSION_LABELS = {
+    PERMISSION_VALIDATE_RECEIPT: "Validar recibos",
+    PERMISSION_MARK_NOT_INVOICED: "Marcar no facturado",
+    PERMISSION_REOPEN_RECEIPT: "Reabrir recibos",
+    PERMISSION_VIEW_BILLING_AUDIT: "Ver auditoría de facturación",
+    PERMISSION_EDIT_PENDING: "Editar recibos pendientes",
+    PERMISSION_DELETE_PENDING: "Retirar recibos pendientes",
+    PERMISSION_MANAGE_TRASH: "Administrar papelera",
+    PERMISSION_MANAGE_BILLING_LISTS: "Administrar listados ARS",
+    PERMISSION_VIEW_ADMISSION_QUEUE: "Acceder a Admisión",
+    PERMISSION_VIEW_ADMISSION_RECONCILIATION: "Conciliar Admisión",
+    PERMISSION_MANAGE_USER_PERMISSIONS: "Administrar permisos individuales",
+    PERMISSION_CHANGE_RECEIPT_ARS: "Corregir ARS del recibo",
+    PERMISSION_BYPASS_VERIFICATION: "Omitir verificación de atención",
+    PERMISSION_VIEW_UNINSURED: "Facturar pacientes sin seguro",
+    PERMISSION_CONFIRM_UNLINKED: "Confirmar recibos sin vínculo",
+    PERMISSION_BILL_OLDER_ATTENTION: "Facturar atenciones de más de 48 horas",
+    PERMISSION_SAVE_PRELIMINARY_WITHOUT_AUTHORIZATION: "Guardar preliminares sin autorización",
+}
+
+
+def save_user_permission_overrides(username, values, actor, *, expected=None):
+    from user_permissions import save_overrides
+
+    with db_connect() as con:
+        return save_overrides(
+            con,
+            username,
+            values,
+            actor,
+            expected,
+            lambda current: user_has_permission(
+                current, PERMISSION_MANAGE_USER_PERMISSIONS
+            ),
+            PERMISSION_LABELS,
+        )
+
+
 def user_has_permission(user: dict, permission: str) -> bool:
+    from user_permissions import effective_permission
+
     role = normalize_role((user or {}).get("role"))
-    return permission in ROLE_PERMISSIONS.get(role, set())
+    return effective_permission(user, permission, ROLE_PERMISSIONS.get(role, set()))
+
+
+def require_preliminary_authorization_for_user(user, authorization, coverage):
+    from user_permissions import require_preliminary_authorization
+
+    require_preliminary_authorization(
+        user,
+        authorization,
+        coverage,
+        allowed=user_has_permission(
+            user, PERMISSION_SAVE_PRELIMINARY_WITHOUT_AUTHORIZATION
+        ),
+    )
 
 
 def main_module_labels_for_user(user: dict) -> tuple[str, ...]:
@@ -15397,7 +16794,8 @@ def draw_footer(c, page_w, current_user):
     c.drawCentredString(page_w / 2, band_y + 0.03 * inch, "Gracias por confiar en nuestros servicios - Hospital Provincial Dr. Ángel Contreras Mejía")
 
 
-_receipt_render_lock = threading.RLock()
+_receipt_render_registry_lock = threading.Lock()
+_receipt_render_locks: WeakValueDictionary[Path, LockType] = WeakValueDictionary()
 
 
 def _receipt_snapshot_render_data(document_record):
@@ -15440,12 +16838,17 @@ def _receipt_snapshot_render_data(document_record):
         "hospital_line_2": document.get("hospital_line_2"),
         "document_title": document.get("document_title"),
         "numero": header.get("receipt_number"),
+        "estado_facturacion": header.get("billing_status"),
         "fecha": header.get("service_date"),
         "paciente": patient.get("name"),
+        "nss": patient.get("nss"),
+        "insurance_document_type": patient.get("insurance_document_type"),
+        "insurance_document_number": patient.get("insurance_document_number"),
         "diagnostico": header.get("diagnosis"),
-        "ars": header.get("ars") or (
-            "NO ASEGURADO"
-            if str(header.get("coverage") or "").upper() == "NO_ASEGURADO"
+        "ars": header.get("ars")
+        or (
+            coverage_label(str(header.get("coverage"))).upper()
+            if is_self_pay(str(header.get("coverage")))
             else "N/A"
         ),
         "sala": float(header.get("room_charge") or 0),
@@ -15456,6 +16859,8 @@ def _receipt_snapshot_render_data(document_record):
         "generado": header.get("generated_at"),
         "numero_autorizacion": header.get("authorization_number"),
         "estado_documento": header.get("document_state"),
+        "payment_status": document.get("payment_status"),
+        "exemption_reason": document.get("exemption_reason"),
         "logo_path": LOGO_PATH,
     }
 
@@ -15479,7 +16884,9 @@ def _receipt_snapshot_cache_path(document_record):
 
 def render_receipt_snapshot_pdf(document_record, renderer=None):
     output_path = _receipt_snapshot_cache_path(document_record)
-    with _receipt_render_lock:
+    with _receipt_render_registry_lock:
+        output_lock = _receipt_render_locks.setdefault(output_path, threading.Lock())
+    with output_lock:
         if output_path.exists() and output_path.stat().st_size > 0:
             return str(output_path)
         temporary_path = output_path.with_name(
@@ -15625,6 +17032,9 @@ def resolve_receipt_document(receipt_id, action="open", renderer=None):
         ):
             try:
                 document = loader(con, receipt.receipt_id)
+                from receipt_documents import refresh_billed_receipt_snapshot
+
+                document = refresh_billed_receipt_snapshot(con, raw, document)
                 path = render_receipt_snapshot_pdf(document, renderer=renderer)
                 write_runtime_log(
                     f"Recibo documento accion={action} id={receipt.receipt_id} origen={origin}"
@@ -15633,12 +17043,20 @@ def resolve_receipt_document(receipt_id, action="open", renderer=None):
             except SnapshotHashError as exc:
                 # An integrity failure is not equivalent to an absent legacy
                 # representation and must never be hidden by a fallback.
-                if receipt.storage_mode != STORAGE_HYBRID:
+                if receipt.storage_mode != STORAGE_HYBRID or receipt.billing_status == BILLING_INVOICED:
                     raise
                 attempts.append((origin, type(exc).__name__))
             except Exception as exc:
                 attempts.append((origin, type(exc).__name__))
 
+        if receipt.billing_status == BILLING_INVOICED:
+            document = _structured_receipt_document(con, receipt)
+            return render_receipt_snapshot_pdf(document, renderer=renderer)
+
+    return _resolve_legacy_receipt_document(receipt, action, renderer, attempts)
+
+
+def _resolve_legacy_receipt_document(receipt, action, renderer, attempts):
     try:
         path = _legacy_receipt_pdf_path(receipt)
         write_runtime_log(
@@ -15893,6 +17311,8 @@ def _render_legacy_report_metadata(report: NormalizedReportRecord):
 
 
 def _find_cached_report_snapshot_pdf(source_table, source_key_value):
+    from report_pdf_integrity import is_readable_report_pdf
+
     """Return the newest complete local render for an offline history open."""
     safe_source = re.sub(
         r"[^A-Za-z0-9_.-]+", "_", f"{source_table}_{source_key_value}"
@@ -15904,7 +17324,7 @@ def _find_cached_report_snapshot_pdf(source_table, source_key_value):
     )
     for candidate in candidates:
         try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
+            if is_readable_report_pdf(candidate):
                 return str(candidate)
         except OSError:
             continue
@@ -16183,29 +17603,190 @@ class PDFStorageSyncWorker(QThread):
 class PDFWorkerSignals(QObject):
     finished_signal = Signal(bool, str, str, int)
     sync_requested = Signal(int, str, str)
+    print_failed = Signal()
+    offline_credential_revoked = Signal()
+
+
+def _open_generated_receipt(pdf_path):
+    try:
+        if open_file_path(pdf_path):
+            return
+        import webbrowser
+
+        if webbrowser.open(Path(pdf_path).resolve().as_uri()):
+            return
+    except Exception:
+        pass
+    write_runtime_log("RECEIPT_PREVIEW_OPEN_FAILED")
+
+
+def _print_generated_receipt(pdf_path, on_failure):
+    started = perf_counter()
+    try:
+        v15 = load_v15_application_module()
+        if not v15.imprimir_pdf(pdf_path, copias=1, propagar_error=True):
+            raise RuntimeError("La impresora rechazó el recibo.")
+    except Exception as exc:
+        write_runtime_log(f"RECEIPT_PRINT_FAILED error_type={type(exc).__name__}")
+        on_failure()
+    else:
+        write_pdf_performance(
+            f"Impresión automática de recibo | enviado={(perf_counter() - started) * 1000:.1f}ms"
+        )
+
+
+def _local_receipt_actor(job):
+    username = str(job["current_user"]["username"])
+    actor = get_user(username)
+    if not actor or not actor.get("is_active", 1) or not user_has_permission(actor, PERMISSION_EDIT_PENDING):
+        raise PermissionError("El usuario ya no puede registrar recibos.")
+    return actor
+
+
+def _local_receipt_attention(job, actor, session_id):
+    username = str(actor["username"])
+    attention = job.get("admission_attention")
+    if attention:
+        verified = claim_projected_billable_attention(
+            int(attention["attention_id"]), str(attention["source_instance_id"]),
+            username=username, session_id=session_id, current_user=actor,
+            global_attention_id=str(attention.get("global_attention_id") or ""),
+        )
+        if verified is None:
+            raise ValueError("La atención local necesita revisión en Admisión.")
+        attention = verified.snapshot()
+    return attention
+
+
+def publish_local_receipt_command(job, request_id, digest, *, session_id=""):
+    from receipt_command_sync import find_confirmed_request
+    actor = _local_receipt_actor(job)
+    username = str(actor["username"])
+    with db_connect() as con:
+        confirmed = find_confirmed_request(con, request_id, digest, username)
+    if confirmed is not None:
+        return confirmed
+    attention = _local_receipt_attention(job, actor, session_id)
+    number = get_next_recibo_number()
+    receipt_id = save_receipt_with_items(
+        None, number, job["patient"], job["date_str"], job["dx_raw"],
+        job["ars_name"], job["sala"], job["total_general"], "", username,
+        job.get("is_backdated") or 0, now_str(), job["grouped"],
+        coverage=job.get("coverage") or "ASEGURADO",
+        authorization_number=job.get("authorization_number") or "",
+        admission_attention=attention, admission_session_id=session_id,
+        document_context={"visible_user": actor.get("full_name") or username},
+        verification_bypass=job.get("verification_bypass"),
+        payment_status=job.get("payment_status") or "",
+        exemption_reason=job.get("exemption_reason") or "",
+        local_request_id=request_id, local_request_hash=digest,
+    )
+    with db_connect() as con:
+        confirmed = find_confirmed_request(con, request_id, digest, username)
+    if confirmed is None or confirmed[0] != receipt_id:
+        raise RuntimeError("No se pudo verificar la confirmación del recibo local.")
+    return confirmed
+
+
+def local_billing_startup(username):
+    from receipt_continuity import local_catalog_startup
+    try:
+        return local_catalog_startup(username)
+    except Exception as exc:
+        write_runtime_log(f"LOCAL_CATALOG_READ_FAILED error_type={type(exc).__name__}")
+        return {}
+
+
+def prepare_local_billing_catalog(startup_data, current_user):
+    from receipt_continuity import remember_startup_catalog
+    if bool(current_user.get("_offline_login")):
+        for name, tariff in startup_data.get("local_tariffs", {}).items():
+            ARS_RUNTIME_CACHE.put(name, tariff)
+        markup = startup_data.get("local_medication_markup")
+        if markup is not None:
+            update_medication_markup_cache(markup["percent"], markup["version"])
+    else:
+        try:
+            remember_startup_catalog(startup_data, str(current_user.get("username") or ""))
+        except Exception as exc:
+            write_runtime_log(f"LOCAL_CATALOG_CACHE_FAILED error_type={type(exc).__name__}")
+    return list(startup_data.get("local_tariffs", {}))
+
+
+def query_final_receipt_attention(attention, current_user, session_id, receipt_id, *, global_attention_id, central_available=True):
+    if not central_available:
+        raise ConnectionError("connection refused: central retry deferred")
+    from receipt_edit_integrity import receipt_validation_snapshot
+    attention_id = attention.get("attention_id") or attention.get("admission_atencion_id")
+    return get_projected_billable_attention(
+        int(attention_id), str(attention.get("source_instance_id") or "LEGACY"),
+        current_user=current_user, global_attention_id=global_attention_id,
+        session_id=session_id, receipt_id=receipt_id,
+        expected_snapshot=receipt_validation_snapshot(
+            attention, editable_header=(receipt_id is not None and is_administrator(current_user)),
+        ),
+        explain_denial=True,
+    )
+
+
+def local_receipt_saved_message(message, number):
+    if str(message).startswith("__LOCAL_RECEIPT_SAVED__:"):
+        return "Recibo local guardado · pendiente de sincronización"
+    return f"Recibo N° {number} guardado correctamente"
 
 
 class PDFDatabaseWorker(threading.Thread):
-    def __init__(self):
+    RENDERER_IDLE_SECONDS = 120
+
+    def __init__(self, username="", session_id="", *, offline_fingerprint=None):
         super().__init__(name="PDFEngineThread", daemon=True)
+        # Set only for an offline login: the credential to confirm on reconnect.
+        self.offline_fingerprint = offline_fingerprint
         self.signals = PDFWorkerSignals()
         self.jobs = queue.Queue()
         self._running = True
         self.renderer = None
+        self._renderer_expires_at: float | None = None
+        self.username = str(username)
+        self.session_id = str(session_id)
+        self._local_sync = None
+        self._offline_revocation_sent = False
+        self._local_backup_schedule = None
+        from network_retry import NetworkRetryGate
+        self._local_retry_gate = NetworkRetryGate()
 
-    def warm_up(self):
-        started = perf_counter()
-        try:
+    @property
+    def can_contact_central(self):
+        return self._local_retry_gate.ready
+
+    @contextmanager
+    def _using_receipt_renderer(self):
+        if self.renderer is None:
             from pdf_engine import ReceiptPDFRenderer
 
             self.renderer = ReceiptPDFRenderer(persistent=True)
-            self.renderer.start()
-            write_pdf_performance(
-                f"Motor PDF precargado en {perf_counter() - started:.3f}s"
-            )
-        except Exception as exc:
-            self.renderer = None
-            write_runtime_log(f"No se pudo precargar Chromium: {exc}")
+        try:
+            yield self.renderer
+        except Exception:
+            self._close_renderer()
+            raise
+        else:
+            self._renderer_expires_at = perf_counter() + self.RENDERER_IDLE_SECONDS
+
+    def _close_renderer(self):
+        renderer = self.renderer
+        self.renderer = None
+        self._renderer_expires_at = None
+        if renderer is not None:
+            renderer.close()
+
+    def _run_idle_maintenance(self):
+        if (
+            self._renderer_expires_at is not None
+            and perf_counter() >= self._renderer_expires_at
+        ):
+            self._close_renderer()
+        self._synchronize_local_receipts()
 
     def submit(self, job):
         self.jobs.put(dict(job))
@@ -16215,17 +17796,78 @@ class PDFDatabaseWorker(threading.Thread):
         self.jobs.put(None)
 
     def run(self):
-        self.warm_up()
         try:
             while self._running:
-                job = self.jobs.get()
+                try:
+                    job = self.jobs.get(timeout=10)
+                except queue.Empty:
+                    self._run_idle_maintenance()
+                    continue
                 if job is None:
                     break
                 self.process(job)
+                del job
         finally:
-            if self.renderer is not None:
-                self.renderer.close()
-                self.renderer = None
+            self._close_renderer()
+
+    def _synchronize_local_receipts(self):
+        if not self.username:
+            return
+        try:
+            from local_receipts import LocalReceiptSynchronizer
+            from receipt_continuity import local_receipt_store
+            from admission_source.emergency_core.backup import BackupManager, DailyBackupSchedule
+            store = local_receipt_store()
+            if self._local_backup_schedule is None:
+                self._local_backup_schedule = DailyBackupSchedule(
+                    BackupManager(store.path, store.path.parent / "backups"),
+                )
+            self._local_backup_schedule.run_due()
+            if self._local_sync is None:
+                self._local_sync = LocalReceiptSynchronizer(
+                    store,
+                    lambda job, identity, digest: publish_local_receipt_command(
+                        job, identity, digest, session_id=self.session_id,
+                    ),
+                    is_temporary_connection_error,
+                    retry_gate=self._local_retry_gate,
+                    revalidate=self._offline_revalidator(),
+                )
+            result = self._local_sync.run(self.username)
+            if result.get("revoked") and not self._offline_revocation_sent:
+                self._offline_revocation_sent = True
+                device_id, _device_name = _local_device_identity()
+                _OFFLINE_AUTH_CACHE.forget(self.username, device_id)
+                write_runtime_log("OFFLINE_CREDENTIAL_REVOKED local_receipts=PENDING")
+                self.signals.offline_credential_revoked.emit()
+        except Exception as exc:
+            write_runtime_log(f"LOCAL_RECEIPT_SYNC_FAILED error_type={type(exc).__name__}")
+
+    def _offline_revalidator(self):
+        if self.offline_fingerprint is None:
+            return None
+        fingerprint = str(self.offline_fingerprint)
+        return lambda username: offline_credential_still_valid(username, fingerprint)
+
+    def _save_local_receipt(self, job, request_id):
+        from receipt_continuity import local_receipt_store, render_local_receipt
+        from admission_source.emergency_core.backup import BackupManager
+        store = local_receipt_store()
+        try:
+            BackupManager(store.path, store.path.parent / "backups").create("recibo_local")
+        except Exception as exc:
+            write_runtime_log(f"LOCAL_RECEIPT_BACKUP_FAILED error_type={type(exc).__name__}")
+        try:
+            with self._using_receipt_renderer() as renderer:
+                pdf_path = render_local_receipt(job, request_id, renderer)
+        except Exception as exc:
+            pdf_path = ""
+            write_runtime_log(f"LOCAL_RECEIPT_RENDER_FAILED error_type={type(exc).__name__}")
+        self.signals.finished_signal.emit(
+            True,
+            ("__LOCAL_RECEIPT_REOPENED__:" if job.get("reopen_local_request") else "__LOCAL_RECEIPT_SAVED__:") + request_id,
+            pdf_path, 0,
+        )
 
     def _legacy_process_disabled(self, job):
         self.patient = job["patient"]
@@ -16527,6 +18169,98 @@ class PDFDatabaseWorker(threading.Thread):
             write_runtime_log(f"Error generando PDF: {e}")
             self.signals.finished_signal.emit(False, str(e), "", 0)
 
+    def _prepare_local_job(self, job):
+        if job.get("reopen_local_request"):
+            self._save_local_receipt(job, job["reopen_local_request"])
+            return "", "", True
+        if job.get("editing_id") is not None:
+            return "", "", False
+        from receipt_continuity import local_receipt_store
+        from local_receipts import receipt_command
+        identity = local_receipt_store().enqueue(job)
+        _payload, digest = receipt_command(job)
+        if not self.can_contact_central or job["current_user"].get("_offline_login") or job.get("force_local"):
+            self._save_local_receipt(job, identity)
+            return identity, digest, True
+        return identity, digest, False
+
+    def _confirm_local_command(self, identity, receipt_id, number):
+        self._local_retry_gate.succeeded()
+        if identity:
+            from receipt_continuity import local_receipt_store
+            local_receipt_store().confirm(identity, receipt_id, int(number))
+
+    def _handle_local_failure(self, job, identity, error):
+        if not identity:
+            return False
+        from receipt_continuity import local_receipt_store
+        if is_temporary_connection_error(error):
+            self._local_retry_gate.failed(error)
+            self._save_local_receipt(job, identity)
+            return True
+        local_receipt_store().record_failure(identity, error, review=True)
+        return False
+
+    def _render_saved_receipt(self, receipt_id):
+        with db_connect() as con:
+            stored_receipt = con.execute(
+                """SELECT id,estado_facturacion,document_storage_mode,pdf_filename
+                   FROM recibos WHERE id=%s""",
+                (receipt_id,),
+            ).fetchone()
+            storage_mode = str(
+                stored_receipt["document_storage_mode"]
+                or STORAGE_LEGACY
+            )
+            direct_document = (
+                load_current_receipt_snapshot(con, receipt_id)
+                if storage_mode == STORAGE_LEGACY
+                else None
+            )
+            if direct_document is not None:
+                from receipt_documents import refresh_billed_receipt_snapshot
+
+                direct_document = refresh_billed_receipt_snapshot(con, stored_receipt, direct_document)
+        pdf_path = (
+            render_receipt_snapshot_pdf(
+                direct_document, renderer=self.renderer
+            )
+            if direct_document is not None
+            else resolve_receipt_document_path(
+                receipt_id, renderer=self.renderer
+            )
+        )
+        return pdf_path, storage_mode
+
+    def _render_committed_receipt(self, receipt_id, document):
+        with self._using_receipt_renderer() as renderer:
+            if document:
+                path = render_receipt_snapshot_pdf(document, renderer=renderer)
+                return path, document["storage_mode"]
+            return self._render_saved_receipt(receipt_id)
+
+    def _revalidate_receipt_edit(self, job):
+        attention = job["admission_attention"]
+        try:
+            live = query_final_receipt_attention(
+                attention, job["current_user"], str(job.get("admission_session_id") or ""),
+                job["editing_id"],
+                global_attention_id=str(attention.get("global_attention_id") or ""),
+                central_available=self.can_contact_central,
+            )
+        except ValueError as exc:
+            raise AdmissionAttentionUnavailableError(
+                getattr(exc, "reason_code", "ADMISSION_DATA_CHANGED"), str(exc),
+            ) from exc
+        if not live:
+            schedule_admission_claim_release(
+                attention, session_id=str(job.get("admission_session_id") or ""),
+            )
+            raise AdmissionAttentionUnavailableError("ATTENTION_NOT_FOUND")
+        verified = live.snapshot()
+        verified["billing_claim_acquired_at"] = attention.get("billing_claim_acquired_at", "")
+        return verified
+
     def process(self, job):
         """Guarda el snapshot y reconstruye una copia temporal para abrir/imprimir."""
         patient = job["patient"]
@@ -16537,12 +18271,22 @@ class PDFDatabaseWorker(threading.Thread):
         room = job["sala"]
         grouped = job["grouped"]
         total = job["total_general"]
-        editing_id = job["editing_id"]
-        editing_number = job["editing_num"]
+        editing_id = job.get("editing_id")
+        editing_number = job.get("editing_num")
         current_user = job["current_user"]
         authorization = str(job.get("authorization_number") or "").strip()
         total_started = perf_counter()
+        local_request_id = ""
+        local_request_hash = ""
         try:
+            billing_authorization(authorization)
+            require_preliminary_authorization_for_user(current_user, authorization, coverage)
+            validate_receipt_job_date(job)
+            if editing_id is not None and job.get("admission_attention"):
+                job = {**job, "admission_attention": self._revalidate_receipt_edit(job)}
+            local_request_id, local_request_hash, handled = self._prepare_local_job(job)
+            if handled:
+                return
             generated_at = now_str()
             if editing_id is not None:
                 try:
@@ -16564,6 +18308,7 @@ class PDFDatabaseWorker(threading.Thread):
             )
             number_elapsed = perf_counter() - number_started
             database_started = perf_counter()
+            committed_document = {}
             receipt_id = save_receipt_with_items(
                 editing_id,
                 receipt_number,
@@ -16588,33 +18333,19 @@ class PDFDatabaseWorker(threading.Thread):
                     )
                 },
                 verification_bypass=job.get("verification_bypass"),
+                payment_status=str(job.get("payment_status") or ""),
+                exemption_reason=str(job.get("exemption_reason") or ""),
+                local_request_id=local_request_id,
+                local_request_hash=local_request_hash,
+                committed_document=committed_document,
+                medication_markup_version=job.get("medication_markup_version"),
             )
+            self._confirm_local_command(local_request_id, receipt_id, receipt_number)
             database_elapsed = perf_counter() - database_started
             try:
                 render_started = perf_counter()
-                with db_connect() as con:
-                    stored_receipt = con.execute(
-                        """SELECT document_storage_mode,pdf_filename
-                           FROM recibos WHERE id=%s""",
-                        (receipt_id,),
-                    ).fetchone()
-                    storage_mode = str(
-                        stored_receipt["document_storage_mode"]
-                        or STORAGE_LEGACY
-                    )
-                    direct_document = (
-                        load_current_receipt_snapshot(con, receipt_id)
-                        if storage_mode == STORAGE_LEGACY
-                        else None
-                    )
-                pdf_path = (
-                    render_receipt_snapshot_pdf(
-                        direct_document, renderer=self.renderer
-                    )
-                    if direct_document is not None
-                    else resolve_receipt_document_path(
-                        receipt_id, renderer=self.renderer
-                    )
+                pdf_path, storage_mode = self._render_committed_receipt(
+                    receipt_id, committed_document,
                 )
                 if storage_mode in (STORAGE_LEGACY, STORAGE_HYBRID):
                     legacy_filename = f"recibo_{int(receipt_number)}.pdf"
@@ -16660,10 +18391,12 @@ class PDFDatabaseWorker(threading.Thread):
                 True, "Éxito", pdf_path, int(receipt_number)
             )
         except AdmissionAttentionUnavailableError as exc:
+            self._handle_local_failure(job, local_request_id, exc)
             self.signals.finished_signal.emit(
                 False, "__ADMISSION_UNAVAILABLE__:" + str(exc), "", 0
             )
         except DuplicateReceiptError as exc:
+            self._handle_local_failure(job, local_request_id, exc)
             payload = {"message": str(exc), "receipt": exc.receipt}
             self.signals.finished_signal.emit(
                 False,
@@ -16673,11 +18406,15 @@ class PDFDatabaseWorker(threading.Thread):
                 0,
             )
         except Exception as exc:
+            if self._handle_local_failure(job, local_request_id, exc):
+                return
             write_runtime_log(
-                "Error guardando recibo SNAPSHOT "
-                f"| error={type(exc).__name__}: {str(exc)[:500]}"
+                "RECEIPT_WORKER_FAILED operation=SAVE_RECEIPT "
+                f"exception_type={type(exc).__name__}"
             )
-            self.signals.finished_signal.emit(False, str(exc), "", 0)
+            self.signals.finished_signal.emit(
+                False, receipt_save_error_message(exc), "", 0
+            )
 
 
 def number_to_text(num: int) -> str:
@@ -17314,6 +19051,7 @@ def imprimir_factura_desde_html(html: str, parent=None, is_preview: bool = False
         return browser
     
     printer = QPrinter()
+    printer.setPageSize(QPageSize(QPageSize.PageSizeId.Letter))
     printer.setOutputFormat(QPrinter.PdfFormat)
     
     if parent:
@@ -17705,8 +19443,68 @@ def safe_generate_pending_reports(username: str):
         print(f"Error generando reporte pendiente: {e}")
     return generated, errors
 
+def _word_catalog_texts(doc):
+    texts = [paragraph.text for paragraph in doc.paragraphs]
+    texts.extend(
+        cell.text for table in doc.tables for row in table.rows for cell in row.cells
+    )
+    return texts
+
+
+def _word_catalog_target(path: str, preferred_category: str) -> str:
+    if Document is None:
+        raise RuntimeError("Falta dependencia python-docx")
+    doc = Document(path)
+    categories = UNIVERSAL_CATEGORIES + ARS_CATEGORIES
+    for text in _word_catalog_texts(doc):
+        heading = remove_accents(text).strip().casefold().rstrip(":")
+        heading = re.sub(
+            r"^(?:precios?|listado|lista|catalogo)\s+(?:de\s+)?", "", heading
+        )
+        for category in categories:
+            if heading == remove_accents(category).casefold():
+                return "universal" if category in UNIVERSAL_CATEGORIES else "ars"
+    return "universal" if preferred_category in UNIVERSAL_CATEGORIES else "ars"
+
+
+def import_word_catalog(path: str, preferred_category: str, ars_name: str):
+    target = _word_catalog_target(path, preferred_category)
+    if target == "universal":
+        return target, import_word_to_universal_catalog(path)
+    if not ars_name:
+        raise ValueError(
+            "Selecciona una ARS para importar los servicios del documento."
+        )
+    return target, import_word_to_ars_catalog(path, ars_name)
+
+
+def word_catalog_import_message(target: str, summary: dict, ars_name: str) -> str:
+    if target == "universal":
+        return (
+            f"Medicamentos — Actualizados: {summary['Medicamentos']['updated']} | Nuevos: {summary['Medicamentos']['inserted']}\n"
+            f"Materiales — Actualizados: {summary['Materiales']['updated']} | Nuevos: {summary['Materiales']['inserted']}\n\n"
+            f"Regla aplicada: Medicamentos guardados a precio base y mostrados con "
+            f"+{get_medication_markup_percent():.2f}% en Facturación."
+        )
+    rows = [f"ARS: {ars_name}\n"]
+    rows.extend(
+        f"{category} — Actualizados: {summary[category]['updated']} | Nuevos: {summary[category]['inserted']}"
+        for category in ARS_CATEGORIES
+    )
+    return "\n".join(rows)
+
+
+def _require_word_catalog_items(parsed, message: str):
+    if not any(parsed.values()):
+        raise ValueError(message)
+
+
 def import_word_to_universal_catalog(path: str):
     parsed = parse_word_for_universal_categories(path)
+    _require_word_catalog_items(
+        parsed,
+        "No se encontraron medicamentos o materiales con precios válidos en el archivo Word.",
+    )
     summary = {cat: {"updated": 0, "inserted": 0} for cat in UNIVERSAL_CATEGORIES}
     existing_maps = {cat: {} for cat in UNIVERSAL_CATEGORIES}
     for cat in UNIVERSAL_CATEGORIES:
@@ -17739,9 +19537,12 @@ def import_word_to_ars_catalog(path: str, ars_name: str):
     if not ars_name: raise ValueError("Debes seleccionar una ARS.")
     ars_name = require_medication_ars(ars_name)
     parsed = parse_word_for_ars_categories(path)
+    _require_word_catalog_items(
+        parsed,
+        "No se detectaron encabezados válidos de servicios ARS en el archivo Word.",
+    )
     summary = {cat: {"updated": 0, "inserted": 0} for cat in ARS_CATEGORIES}
     existing_maps = {cat: {name.strip().casefold(): name for name in get_ars_items(cat, ars_name).keys()} for cat in ARS_CATEGORIES}
-    total_loaded = 0
     _ensure_ars(ars_name)
     with db_connect() as con:
         for cat in ARS_CATEGORIES:
@@ -17760,8 +19561,6 @@ def import_word_to_ars_catalog(path: str, ars_name: str):
                 else:
                     summary[cat]["inserted"] += 1
                     existing_maps[cat][key] = display_name
-                total_loaded += 1
-    if total_loaded == 0: raise ValueError("No se detectaron encabezados válidos en el archivo Word.")
     return summary
 
 def parse_word_for_universal_categories(path: str):
@@ -18020,7 +19819,12 @@ class RegisterUserDialog(QDialog):
             FloatingToast("Las contraseñas no coinciden", self, is_error=True).show()
             return
         try:
-            create_user(self.full_name.text().strip(), self.username.text().strip(), self.password.text(), self.question.text().strip(), self.answer.text(), self.role.currentText())
+            create_user(
+                self.full_name.text().strip(), self.username.text().strip(),
+                self.password.text(), self.question.text().strip(), self.answer.text(),
+                self.role.currentText(),
+                actor=getattr(self.parent(), "current_user", None),
+            )
             self.accept()
         except psycopg2.IntegrityError:
             FloatingToast("Ese usuario ya existe", self, is_error=True).show()
@@ -18297,7 +20101,7 @@ class RecoverPasswordDialog(QDialog):
         self._loaded_username = username if q else ""
         self._question_loaded = bool(q)
         self.question_lbl.setText(
-            f"<b>{q}</b>" if q else "<span style='color:#c62828;'>Usuario no encontrado.</span>"
+            f"<b>{q}</b>" if q else "<span style='color:#c62828;'>No hay una pregunta de recuperación disponible.</span>"
         )
         self._update_reset_state()
 
@@ -18310,13 +20114,22 @@ class RecoverPasswordDialog(QDialog):
         if not username:
             FloatingToast("Indica el usuario", self, is_error=True).show()
             return
-        ok = reset_password_by_security(username, self.answer.text(), self.new_password.text())
+        try:
+            ok = reset_password_by_security(username, self.answer.text(), self.new_password.text())
+        except (AccountLocked, ValueError) as exc:
+            FloatingToast(str(exc), self, is_error=True).show()
+            return
         if not ok:
-            FloatingToast("Respuesta incorrecta", self, is_error=True).show()
+            FloatingToast("No se pudo restablecer la clave con esos datos.", self, is_error=True).show()
             return
         log_action(username, "Recuperación de acceso", "Credencial restablecida con pregunta de seguridad")
         FloatingToast("✅ Clave actualizada", self).show()
         self.accept()
+
+# Short, sentence-case label: the long upper-case text was clipped
+# ("…PARA FACTURAF") on standard-width billing panels.
+VERIFY_PATIENT_LABEL = "Verificar paciente"
+
 
 class LoginAuthenticationWorker(QThread):
     completed = Signal(object)
@@ -18402,9 +20215,7 @@ class LoginAuthenticationWorker(QThread):
                 )
             startup_data = (
                 {
-                    "universal": {cat: {} for cat in UNIVERSAL_CATEGORIES},
-                    "preferences": {"theme": "claro"},
-                    "catalog_favorites": set(),
+                    **local_billing_startup(user["username"]),
                     "local_admission_ready": local_admission_ready,
                 }
                 if bool(user.get("_offline_login"))
@@ -18413,10 +20224,10 @@ class LoginAuthenticationWorker(QThread):
                         cat: get_universal(cat) for cat in UNIVERSAL_CATEGORIES
                     },
                     "preferences": get_user_preferences(user["username"]),
-                    "catalog_favorites": list_user_catalog_favorites(
-                        user["username"]
-                    ),
+                    "catalog_favorites": list_user_catalog_favorites(user["username"]),
                     "local_admission_ready": local_admission_ready,
+                    "material_rules": load_billing_material_rules(),
+                    "honorarium_settings": load_ars_honorarium_prompt_settings(),
                 }
             )
             self.completed.emit(
@@ -18435,6 +20246,16 @@ class LoginAuthenticationWorker(QThread):
                 {
                     "code": "ACTIVE_SESSION",
                     "message": exc.user_message(),
+                    "error_type": type(exc).__name__,
+                }
+            )
+        except (AccountLocked, ClientVersionRejected) as exc:
+            if candidate_session_id:
+                release_local_session_mutex(candidate_session_id)
+            self.failed.emit(
+                {
+                    "code": "ACCOUNT_LOCKED" if isinstance(exc, AccountLocked) else "CLIENT_TOO_OLD",
+                    "message": str(exc),
                     "error_type": type(exc).__name__,
                 }
             )
@@ -18643,13 +20464,6 @@ class LoginDialog(QDialog):
         if status != "OK":
             self._show_login_error("No fue posible iniciar la sesión.")
             return
-        if data.get("recovered_same_device"):
-            QMessageBox.information(
-                self,
-                "Sesión recuperada",
-                "Se encontró una sesión anterior de este usuario en esta "
-                "computadora. Se recuperará el acceso.",
-            )
         self.lbl_error.hide()
         self.user = dict(data.get("user") or {})
         self.session_id = str(data.get("session_id") or "")
@@ -18903,6 +20717,13 @@ class UniversalCatalogWorker(QThread):
                 result = set_medication_markup_percent(
                     self.payload["percent"], self.payload["current_user"]
                 )
+            elif self.operation == "DELETE_SELECTION":
+                deleted_count = delete_universal_catalog_selection(
+                    self.payload["category"], self.payload["ids"],
+                    current_user=self.payload["current_user"],
+                    confirmed_active_ids=self.payload["confirmed_active_ids"],
+                )
+                result = {"ids": self.payload["ids"], "count": deleted_count}
             else:
                 mutate_universal_catalog(
                     self.operation,
@@ -18927,11 +20748,13 @@ class UniversalCatalogAdminDialog(QDialog):
         super().__init__(parent)
         self.current_user = dict(current_user or {})
         self._worker = None
-        self._catalog_data = {"items": [], "markup": DEFAULT_MEDICATION_MARKUP_PERCENT}
+        self._catalog_data: dict = {"items": [], "markup": DEFAULT_MEDICATION_MARKUP_PERCENT}
         self.catalog_changed = False
+        self._catalog_reload_status = ""
         self.setWindowTitle("Catálogo de Medicamentos y Materiales")
-        self.setMinimumSize(920, 620)
-        self.resize(1120, 760)
+        from admission_history_layout import fit_history_dialog
+
+        fit_history_dialog(self)
         layout = QVBoxLayout(self)
         title = QLabel("CATÁLOGO DE MEDICAMENTOS Y MATERIALES")
         title.setObjectName("ModernTitle")
@@ -18942,6 +20765,9 @@ class UniversalCatalogAdminDialog(QDialog):
         self.tables = {}
         self.searches = {}
         self.action_buttons = []
+        self.single_item_buttons: dict[str, list[QPushButton]] = {}
+        self.delete_buttons: dict[str, QPushButton] = {}
+        self.selection_labels: dict[str, QLabel] = {}
         self._build_category_tab("Medicamentos", layout_markup=True)
         self._build_category_tab("Materiales", layout_markup=False)
         layout.addWidget(self.tabs, 1)
@@ -18981,43 +20807,129 @@ class UniversalCatalogAdminDialog(QDialog):
         table = QTableWidget(0, len(columns))
         table.setHorizontalHeaderLabels(columns)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        table.customContextMenuRequested.connect(
+            lambda position, c=category: self._show_catalog_menu(c, position)
+        )
         page_layout.addWidget(table, 1)
+        selection_label = QLabel()
+        selection_label.setWordWrap(True)
+        page_layout.addWidget(selection_label)
+        self.selection_labels[category] = selection_label
         actions = QHBoxLayout()
-        for text, callback in (
-            ("Agregar", lambda _=False, c=category: self._add_item(c)),
-            ("Editar", lambda _=False, c=category: self._edit_item(c)),
-            ("Activar / desactivar", lambda _=False, c=category: self._toggle_item(c)),
-            ("Eliminar", lambda _=False, c=category: self._delete_item(c)),
+        self.single_item_buttons[category] = []
+        for text, callback, selection in (
+            ("Agregar", lambda _=False, c=category: self._add_item(c), "any"),
+            ("Editar", lambda _=False, c=category: self._edit_item(c), "single"),
+            ("Activar / desactivar", lambda _=False, c=category: self._toggle_item(c), "single"),
+            ("Eliminar selección", lambda _=False, c=category: self._delete_item(c), "multiple"),
         ):
             button = QPushButton(text)
             button.clicked.connect(callback)
             actions.addWidget(button)
             self.action_buttons.append(button)
+            if selection == "multiple":
+                self.delete_buttons[category] = button
+                set_button_role(button, "danger")
+            elif selection == "single":
+                self.single_item_buttons[category].append(button)
+        if category == "Medicamentos":
+            self.material_links_button = QPushButton("Materiales vinculados")
+            self.material_links_button.clicked.connect(self._edit_material_links)
+            actions.addWidget(self.material_links_button)
+            self.action_buttons.append(self.material_links_button)
+            self.single_item_buttons[category].append(self.material_links_button)
         actions.addStretch(1)
         page_layout.addLayout(actions)
-        search.textChanged.connect(lambda text, t=table: filter_table_widget(t, text))
+        search.textChanged.connect(lambda text, c=category: self._filter_catalog(c, text))
         self.searches[category] = search
         self.tables[category] = table
+        table.itemSelectionChanged.connect(lambda c=category: self._update_catalog_selection(c))
         self.tabs.addTab(page, category)
+        self._update_catalog_selection(category)
 
-    def _selected(self, category: str):
+    def _show_catalog_menu(self, category, position):
+        if self._worker is not None:
+            return
         table = self.tables[category]
-        row = table.currentRow()
-        if row < 0:
-            FloatingToast("Selecciona un elemento.", self, is_error=True).show()
-            return None
+        index = table.indexAt(position)
+        if index.isValid():
+            if not table.selectionModel().isRowSelected(index.row()):
+                table.setCurrentCell(
+                    index.row(), 0,
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        else:
+            table.clearSelection()
+            table.setCurrentCell(-1, -1)
+        menu = QMenu(table)
+        count = len(self._selected_catalog_rows(category))
+        callbacks = (
+            ("Agregar", lambda: self._add_item(category), True),
+            ("Editar", lambda: self._edit_item(category), count == 1),
+            ("Activar / desactivar", lambda: self._toggle_item(category), count == 1),
+            ("Eliminar selección", lambda: self._delete_item(category), count > 0),
+        )
+        for label, callback, enabled in callbacks:
+            menu.addAction(label, callback).setEnabled(enabled)
+        if category == "Medicamentos":
+            action = menu.addAction("Materiales vinculados", self._edit_material_links)
+            action.setEnabled(count == 1)
+        self._catalog_menu = menu
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(table.viewport().mapToGlobal(position))
+
+    def _filter_catalog(self, category, term):
+        table = self.tables[category]
+        table.clearSelection()
+        filter_table_widget(table, term)
+
+    def _selected_catalog_rows(self, category):
+        table = self.tables[category]
+        return [
+            self._catalog_selection_row(table, index.row())
+            for index in table.selectionModel().selectedRows()
+            if not table.isRowHidden(index.row())
+        ]
+
+    @staticmethod
+    def _catalog_selection_row(table, row):
         return {
             "name": table.item(row, 0).text(),
+            "id": table.item(row, 0).data(Qt.ItemDataRole.UserRole),
             "price": float(table.item(row, 1).data(Qt.UserRole) or 0.0),
             "active": table.item(row, table.columnCount() - 1).text() == "Activo",
         }
 
+    def _update_catalog_selection(self, category):
+        selected = self._selected_catalog_rows(category)
+        count = len(selected)
+        active = sum(item["active"] for item in selected)
+        summary = f"Seleccionados: {count}" if count else ""
+        if active:
+            summary += f" · Activos en la selección: {active}"
+        self.selection_labels[category].setText(summary)
+        available = self._worker is None
+        for button in self.single_item_buttons[category]:
+            button.setEnabled(available and count == 1)
+        self.delete_buttons[category].setEnabled(available and count > 0)
+
+    def _selected(self, category: str):
+        selected = self._selected_catalog_rows(category)
+        if len(selected) != 1:
+            FloatingToast("Selecciona un solo elemento.", self, is_error=True).show()
+            return None
+        return selected[0]
+
     def _set_busy(self, busy: bool, message=""):
         for button in self.action_buttons:
             button.setEnabled(not busy)
+        if not busy:
+            for category in self.tables:
+                self._update_catalog_selection(category)
         if message:
             self.status_label.setText(message)
 
@@ -19034,28 +20946,48 @@ class UniversalCatalogAdminDialog(QDialog):
         self._worker = worker
         worker.completed.connect(self._worker_completed)
         worker.failed.connect(self._worker_failed)
+        worker.finished.connect(self._catalog_worker_finished)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
     @Slot(str, object)
     def _worker_completed(self, operation: str, result):
-        self._worker = None
         if operation == "load":
             self._catalog_data = dict(result or {})
             self.markup_spin.setValue(float(self._catalog_data.get("markup") or 0.0))
             self._populate_tables()
-            self._set_busy(False, "Catálogo central actualizado.")
+            self._set_busy(False, self._catalog_reload_status or "Catálogo central actualizado.")
+            self._catalog_reload_status = ""
             return
+        if operation == "DELETE_SELECTION":
+            deleted_ids = set(result["ids"])
+            self._catalog_data["items"] = [
+                item for item in self._catalog_data.get("items", [])
+                if item["id"] not in deleted_ids
+            ]
+            self._populate_tables()
+            self._catalog_reload_status = f"Ítems eliminados del catálogo central: {result['count']}."
         self.catalog_changed = True
         ARS_RUNTIME_CACHE.invalidate()
         self._set_busy(False, "Cambio guardado correctamente.")
-        QTimer.singleShot(0, self.reload_async)
+        self._reload_catalog_after_write = True
 
     @Slot(str, str)
     def _worker_failed(self, operation: str, message: str):
-        self._worker = None
         self._set_busy(False, "No se pudo completar la operación.")
         QMessageBox.warning(self, "Catálogo", message)
+
+    def _catalog_worker_finished(self):
+        self._worker = None
+        if getattr(self, "_reload_catalog_after_write", False):
+            self._reload_catalog_after_write = False
+            self.reload_async()
+        else:
+            self._set_busy(False)
+
+    def done(self, result):
+        if self._worker is None:
+            super().done(result)
 
     def _populate_tables(self):
         markup = float(self._catalog_data.get("markup") or 0.0)
@@ -19076,11 +21008,19 @@ class UniversalCatalogAdminDialog(QDialog):
                      "Activo" if int(item.get("is_active") or 0) else "Inactivo"]
                 )
                 for column, value in enumerate(values):
-                    cell = QTableWidgetItem(str(value))
-                    if column == 1:
-                        cell.setData(Qt.UserRole, base)
+                    cell = self._catalog_cell(value, column, item, base)
                     table.setItem(row, column, cell)
+            self._filter_catalog(category, self.searches[category].text())
         self._update_markup_example()
+
+    @staticmethod
+    def _catalog_cell(value, column, item, base):
+        cell = QTableWidgetItem(str(value))
+        if column == 0:
+            cell.setData(Qt.ItemDataRole.UserRole, item.get("id"))
+        if column == 1:
+            cell.setData(Qt.ItemDataRole.UserRole, base)
+        return cell
 
     def _update_markup_example(self, *_args):
         percent = float(self.markup_spin.value())
@@ -19105,6 +21045,25 @@ class UniversalCatalogAdminDialog(QDialog):
         )
         if ok:
             self._mutate("UPSERT", category, "", name.strip(), price)
+
+    def _edit_material_links(self):
+        selected = self._selected("Medicamentos")
+        if not selected:
+            return
+        from medication_material_dialog import MedicationMaterialDialog
+
+        dialog = MedicationMaterialDialog(
+            selected["id"],
+            load=load_medication_material_editor,
+            save=lambda identity, quantities: save_medication_material_links(
+                identity, quantities, self.current_user
+            ),
+            worker_factory=HonorariumSettingsWorker,
+            parent=self,
+        )
+        dialog.exec()
+        if dialog.saved:
+            self.catalog_changed = True
 
     def _edit_item(self, category: str):
         selected = self._selected(category)
@@ -19131,15 +21090,59 @@ class UniversalCatalogAdminDialog(QDialog):
             )
 
     def _delete_item(self, category: str):
-        selected = self._selected(category)
-        if not selected:
+        selected = self._selected_catalog_rows(category)
+        if not selected or self._worker is not None:
             return
-        answer = QMessageBox.question(
-            self, "Eliminar", f"¿Desactivar '{selected['name']}' del catálogo?",
+        active = [row for row in selected if row["active"]]
+        if active:
+            selected = self._confirm_active_catalog_deletion(selected, active)
+        elif QMessageBox.question(
+            self, "Eliminar ítems inactivos",
+            f"¿Eliminar definitivamente los {len(selected)} ítems seleccionados del catálogo central? "
+            "Los conceptos de los recibos guardados se conservan.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        if selected:
+            self._start_worker(
+                "DELETE_SELECTION",
+                {
+                    "category": category,
+                    "ids": [row["id"] for row in selected],
+                    "confirmed_active_ids": [row["id"] for row in selected if row["active"]],
+                    "current_user": self.current_user,
+                },
+                "Eliminando selección del catálogo central...",
+            )
+
+    def _confirm_active_catalog_deletion(self, selected, active):
+        box = QMessageBox(self)
+        box.setWindowTitle("La selección contiene activos")
+        box.setIcon(QMessageBox.Warning)
+        inactive_count = len(selected) - len(active)
+        box.setText(f"Activos: {len(active)} · Inactivos: {inactive_count}")
+        names = ", ".join(row["name"] for row in active[:5])
+        if len(active) > 5:
+            names += f" y {len(active) - 5} más"
+        box.setInformativeText(
+            f"Activos seleccionados: {names}. Se retirarán de Facturación si confirmas su borrado."
         )
-        if answer == QMessageBox.Yes:
-            self._mutate("DELETE", category, selected["name"], selected["name"], selected["price"])
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        delete_all = box.addButton("Eliminar incluidos los activos", QMessageBox.DestructiveRole)
+        delete_inactive = (
+            box.addButton("Eliminar solo inactivos", QMessageBox.ActionRole)
+            if inactive_count else None
+        )
+        cancel = box.addButton(QMessageBox.Cancel)
+        cancel.setText("Cancelar")
+        box.setDefaultButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is delete_all:
+            return selected
+        if delete_inactive is not None and clicked is delete_inactive:
+            return [row for row in selected if not row["active"]]
+        return []
 
     def _mutate(self, operation, category, name, new_name, price):
         self._start_worker(
@@ -19633,6 +21636,7 @@ class ARSManagerDialog(QDialog):
         self.current_user = current_user
         self._report_document_worker = None
         self._manager_load_worker = None
+        self._manager_action_worker = None
         self._pending_manager_ars = ""
         parent_ars_combo = getattr(parent, "ars_combo", None)
         self._ars_names = (
@@ -19706,8 +21710,10 @@ class ARSManagerDialog(QDialog):
         form.setHorizontalSpacing(14)
         form.setVerticalSpacing(6)
         self.sala_spin = configure_decimal_spinbox(QDoubleSpinBox()); self.sala_spin.setRange(0, 1_000_000); self.sala_spin.setDecimals(2); self.sala_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        up = QToolButton(); up.setIcon(self.style().standardIcon(QStyle.SP_ArrowUp)); up.setIconSize(QSize(14,14))
-        dn = QToolButton(); dn.setIcon(self.style().standardIcon(QStyle.SP_ArrowDown)); dn.setIconSize(QSize(14,14))
+        up = QToolButton()
+        up.setText("▲")
+        up.setAccessibleName("Aumentar sala de emergencia")
+        dn = QToolButton(); dn.setText("▼"); dn.setAccessibleName("Disminuir sala de emergencia")
         hl = QHBoxLayout(); hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(4)
         hl.addWidget(self.sala_spin, 1); hl.addWidget(up); hl.addWidget(dn)
         box = QWidget(); box.setLayout(hl)
@@ -19819,7 +21825,7 @@ class ARSManagerDialog(QDialog):
             content_layout.addWidget(mig)
             self.btn_toggle_migrate.clicked.connect(lambda: mig.setVisible(not mig.isVisible()))
             self.btn_exec_migrate.clicked.connect(self.migrate_ars)
-        content_layout.addStretch(1)
+        self._build_insurer_workspace(content_layout, configuration_box, profile_box, catalogs)
         layout.addWidget(self.ars_scroll, 1)
         self.ars_combo.currentTextChanged.connect(self.on_ars_change)
         self.btn_add.clicked.connect(self.add_ars)
@@ -19833,6 +21839,8 @@ class ARSManagerDialog(QDialog):
         self.btn_edit_hono.clicked.connect(lambda: self.open_category_editor('Honorarios'))
         up.clicked.connect(lambda: self.sala_spin.setValue(self.sala_spin.value()+SALA_STEP))
         dn.clicked.connect(lambda: self.sala_spin.setValue(max(0.0, self.sala_spin.value()-SALA_STEP)))
+        for control in (self.sala_spin, up, dn, self.btn_save):
+            control.setEnabled(is_administrator(self.current_user))
         if self.ars_combo.count() > 0:
             self.on_ars_change(self.ars_combo.currentText())
         dbtns = QDialogButtonBox(QDialogButtonBox.Close)
@@ -19858,16 +21866,43 @@ class ARSManagerDialog(QDialog):
         self.apply_ars_theme(bool(getattr(parent, "is_dark_mode", False)))
         self._fit_initial_geometry()
 
+    def _build_insurer_workspace(
+        self, content_layout, configuration_box, profile_box, catalogs
+    ):
+        from ars_manager_workspace import InsurerWorkspace
+
+        groups = [
+            ("Tarifas", [configuration_box]),
+            ("Perfil fiscal", [profile_box]),
+            ("Catálogos", [catalogs]),
+        ]
+        moved = [configuration_box, profile_box, catalogs]
+        if user_is_admin(self.current_user):
+            self.btn_fuse = QPushButton("Fusionar con el nombre principal de Admisión")
+            self.btn_fuse.clicked.connect(self.open_merge_dialog)
+            self.btn_toggle_migrate.setText("Copiar catálogo entre ARS")
+            groups.append(
+                (
+                    "Equivalencias",
+                    [self.btn_fuse, self.btn_toggle_migrate, self.migration_group],
+                )
+            )
+            moved.extend([self.btn_toggle_migrate, self.migration_group])
+        for widget in moved:
+            content_layout.removeWidget(widget)
+        self.workspace = InsurerWorkspace(self, groups, self.ars_scroll_content)
+        content_layout.addWidget(self.workspace, 1)
+
     def _fit_initial_geometry(self):
         available = self._available_geometry
         hint = self.sizeHint()
         target_width = min(
             max(560, available.width() - 32),
-            max(self.minimumWidth(), hint.width(), int(available.width() * 0.90)),
+            max(self.minimumWidth(), min(1180, hint.width()), min(1180, int(available.width() * 0.90))),
         )
         target_height = min(
             max(430, available.height() - 32),
-            max(self.minimumHeight(), hint.height(), int(available.height() * 0.96)),
+            max(self.minimumHeight(), min(760, hint.height()), min(760, int(available.height() * 0.90))),
         )
         self.resize(target_width, target_height)
 
@@ -19884,8 +21919,8 @@ class ARSManagerDialog(QDialog):
             QDialog#ARSManagerDialog {{
                 background: {background}; color: {text};
             }}
-            QDialog#ARSManagerDialog QLabel {{
-                color: {text};
+            QDialog#ARSManagerDialog QLabel, QDialog#ARSManagerDialog QLineEdit, QDialog#ARSManagerDialog QTextEdit {{
+                color: {text}; placeholder-text-color: {muted};
             }}
             QScrollArea#ARSManagerScroll,
             QScrollArea#ARSManagerScroll > QWidget > QWidget,
@@ -19916,11 +21951,11 @@ class ARSManagerDialog(QDialog):
             QPushButton#ARSCategoryCard {{
                 text-align: left; padding: 14px 18px; min-height: 36px;
                 border-radius: 10px; font-size: 11pt; font-weight: 800;
-                background: {tokens['audit_bg']}; color: {title};
+                background: {tokens["audit_bg"]}; color: {title};
                 border: 1px solid {border};
             }}
             QPushButton#ARSCategoryCard:hover {{
-                background: {tokens['sel_bg']}; color: {title};
+                background: {tokens["sel_bg"]}; color: {title};
             }}
             """
         )
@@ -19963,6 +21998,58 @@ class ARSManagerDialog(QDialog):
             self.mig_src.clear(); self.mig_src.addItems(items)
         if hasattr(self, 'mig_dst'):
             self.mig_dst.clear(); self.mig_dst.addItems(items)
+        if hasattr(self, "workspace"):
+            self.workspace.refresh_names(items)
+
+    def _run_manager_action(self, operation):
+        if self._manager_action_worker is not None:
+            return
+
+        def run():
+            operation()
+            return ars_list()
+
+        self._manager_action_worker = HonorariumSettingsWorker(run, self)
+        self._manager_action_worker.completed.connect(self._manager_action_done)
+        self._manager_action_worker.failed.connect(
+            lambda message: QMessageBox.warning(self, "Gestión de ARS", str(message))
+        )
+        self._manager_action_worker.finished.connect(self._manager_action_finished)
+        self._manager_action_worker.finished.connect(
+            self._manager_action_worker.deleteLater
+        )
+        self.workspace.setEnabled(False)
+        self._manager_action_worker.start()
+
+    def _manager_action_done(self, names):
+        self._ars_names = list(names)
+        self.refresh_ars()
+        ARS_RUNTIME_CACHE.invalidate()
+
+    def _manager_action_finished(self):
+        self._manager_action_worker = None
+        self.workspace.setEnabled(True)
+
+    def open_merge_dialog(self):
+        if not user_is_admin(self.current_user):
+            return
+        from ars_manager_workspace import InsurerMergeDialog
+
+        dialog = InsurerMergeDialog(
+            self._ars_names or [],
+            lambda source, target: preview_ars_merge(source, target, self.current_user),
+            lambda source, target, token: merge_billing_insurers(
+                source, target, self.current_user, token
+            ),
+            HonorariumSettingsWorker,
+            self,
+        )
+        if dialog.exec() == QDialog.Accepted:
+            self._run_manager_action(lambda: None)
+
+    def reject(self):
+        if self._manager_action_worker is None and self._manager_load_worker is None:
+            super().reject()
 
     def on_ars_change(self, name):
         if name and not medication_ars_is_selectable(name):
@@ -19980,12 +22067,12 @@ class ARSManagerDialog(QDialog):
         self._manager_load_worker = worker
         worker.completed.connect(self._on_manager_data_loaded)
         worker.failed.connect(self._on_manager_data_failed)
+        worker.finished.connect(self._manager_data_finished)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
     @Slot(str, object, object, float)
     def _on_manager_data_loaded(self, name, runtime, profile, elapsed_ms):
-        self._manager_load_worker = None
         ARS_RUNTIME_CACHE.put(name, dict(runtime or {}))
         if name == self.ars_combo.currentText().strip():
             self.sala_spin.setValue(float(dict(runtime or {}).get("sala_emergencia") or 0.0))
@@ -19994,22 +22081,20 @@ class ARSManagerDialog(QDialog):
         write_runtime_log(
             f"Gestión ARS carga background_ms={float(elapsed_ms):.1f} ars={name}"
         )
-        pending = self._pending_manager_ars
-        self._pending_manager_ars = ""
-        if pending and pending != name:
-            QTimer.singleShot(0, lambda value=pending: self.on_ars_change(value))
 
     @Slot(str, str, float)
     def _on_manager_data_failed(self, name, error_type, elapsed_ms):
-        self._manager_load_worker = None
         self._clear_profile_fields()
         write_runtime_log(
             f"Gestión ARS error={error_type} background_ms={float(elapsed_ms):.1f} ars={name}"
         )
+
+    def _manager_data_finished(self):
+        self._manager_load_worker = None
         pending = self._pending_manager_ars
         self._pending_manager_ars = ""
-        if pending and pending != name:
-            QTimer.singleShot(0, lambda value=pending: self.on_ars_change(value))
+        if pending:
+            QTimer.singleShot(0, lambda: self.on_ars_change(pending))
 
     def _apply_manager_profile(self, name: str, profile: dict):
         self.profile_display_name.setText(str(profile.get("display_name") or name))
@@ -20124,15 +22209,17 @@ class ARSManagerDialog(QDialog):
         FloatingToast("✅ ARS agregada", self).show()
 
     def delete_ars_clicked(self):
+        if not user_is_admin(self.current_user):
+            return
         name = self.ars_combo.currentText()
         if not name: return
         if QMessageBox.question(self, "Eliminar", f"¿Eliminar '{name}'?") != QMessageBox.Yes: return
-        delete_ars(name)
-        log_action(self.current_user["username"], "Eliminar ARS", name, ars_name=name)
-        self.refresh_ars(force=True)
-        FloatingToast("✅ ARS eliminada", self).show()
+        self._run_manager_action(lambda: delete_ars(name, self.current_user))
 
     def save_price(self):
+        if not is_administrator(self.current_user):
+            QMessageBox.warning(self, "Tarifa de sala", "Sólo ADMIN puede modificar la tarifa de sala.")
+            return
         name = self.ars_combo.currentText()
         if not name: return
         if not medication_ars_is_selectable(name):
@@ -20162,21 +22249,23 @@ class ARSManagerDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, "Seleccionar archivo Word", "", "Word (*.docx)")
         if not path: return
         try:
-            summary = import_word_to_ars_catalog(path, ars_name)
+            target, summary = import_word_catalog(path, "Laboratorios", ars_name)
+            is_universal = target == "universal"
+            if is_universal:
+                self.universal_catalog_changed = True
             log_action(
-                self.current_user['username'], "Importar Word ARS",
+                self.current_user["username"],
+                "Importar Word Universal" if is_universal else "Importar Word ARS",
                 f"ARS: {ars_name} | Archivo: {os.path.basename(path)}",
-                module="Gestión ARS", entity_type="importación_ars",
-                entity_id=os.path.basename(path), ars_name=ars_name,
+                module="Gestión ARS",
+                entity_type="catálogo_universal" if is_universal else "importación_ars",
+                entity_id=os.path.basename(path),
+                ars_name="CATÁLOGO UNIVERSAL" if is_universal else ars_name,
             )
             ARS_RUNTIME_CACHE.invalidate(ars_name)
             QMessageBox.information(
                 self, "Importación completada",
-                (f"ARS: {ars_name}\n\n"
-                 f"Laboratorios — Actualizados: {summary['Laboratorios']['updated']} | Nuevos: {summary['Laboratorios']['inserted']}\n"
-                 f"Imágenes     — Actualizados: {summary['Imágenes']['updated']} | Nuevos: {summary['Imágenes']['inserted']}\n"
-                 f"Procedimientos — Actualizados: {summary['Procedimientos']['updated']} | Nuevos: {summary['Procedimientos']['inserted']}\n"
-                 f"Honorarios     — Actualizados: {summary['Honorarios']['updated']} | Nuevos: {summary['Honorarios']['inserted']}")
+                word_catalog_import_message(target, summary, ars_name),
             )
         except Exception as e:
             QMessageBox.critical(self, "Importar Word", f"Error al procesar el archivo:\n{e}")
@@ -20194,7 +22283,11 @@ class ARSManagerDialog(QDialog):
 def add_secondary_logout_button(layout, main_window, source_module):
     if main_window is None or not hasattr(main_window, "request_logout"):
         return None
-    button = QPushButton("Cerrar sesión")
+    # "mi" removes the doubt, in user and admin dialogs, about whose
+    # session this button closes.
+    button = QPushButton("Cerrar mi sesión")
+    button.setProperty("semanticIcon", "logout")
+    button.setToolTip("Cierra su propia sesión en este equipo.")
     set_button_role(button, "danger")
     button.clicked.connect(
         lambda _checked=False: main_window.request_logout(source_module)
@@ -20208,94 +22301,189 @@ class UsersAdminDialog(QDialog):
         super().__init__(parent)
         self.current_user = current_user
         self.setWindowTitle("Administración de usuarios")
-        self.setMinimumSize(1050, 600)
+        fit_admin_dialog(self, (1210, 690))
+        is_dark = bool(getattr(parent, "is_dark_mode", False))
         lay = QVBoxLayout(self)
-        
+        self.btn_add = QPushButton("Crear usuario")
+        self.btn_add.setEnabled(user_is_admin(self.current_user))
+        self.btn_add.clicked.connect(self.create_user)
+        set_button_role(self.btn_add, "success", is_dark=is_dark)
+        lay.addWidget(
+            admin_heading(
+                "Administración de usuarios",
+                "Consulta cuentas, permisos y sesiones desde el usuario seleccionado.",
+                self.btn_add,
+            )
+        )
+
+        search_bar = QHBoxLayout()
+        search_label = QLabel("Buscar")
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("🔍 Buscar usuario...")
-        self.search_edit.textChanged.connect(lambda t: filter_table_widget(self.table, t))
-        lay.addWidget(self.search_edit)
+        self.search_edit.setObjectName("AdminSearch")
+        self.search_edit.setPlaceholderText("Usuario, nombre o rol…")
+        self.search_edit.setAccessibleName("Buscar cuenta por usuario, nombre o rol")
+        self.search_edit.setClearButtonEnabled(True)
+        search_label.setBuddy(self.search_edit)
+        self.btn_refresh = QPushButton("Actualizar")
+        set_button_role(self.btn_refresh, "secondary", is_dark=is_dark)
+        self.btn_refresh.clicked.connect(self.load_users)
+        search_bar.addWidget(search_label)
+        search_bar.addWidget(self.search_edit, 1)
+        search_bar.addWidget(self.btn_refresh)
+        lay.addLayout(search_bar)
+        self.user_count = admin_label(role="Status")
+        lay.addWidget(self.user_count)
 
         self.table = QTableWidget(0, 8)
-        self.table.setHorizontalHeaderLabels(["Usuario", "Nombre", "Rol", "Activo", "Sesión actual", "Creado", "Último login", "Recibos"])
-        self.table.verticalHeader().hide()
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setHorizontalHeaderLabels(
+            [
+                "Usuario",
+                "Nombre",
+                "Rol",
+                "Cuenta",
+                "Sesión",
+                "Creado",
+                "Último acceso",
+                "Recibos",
+            ]
+        )
+        admin_table(
+            self.table,
+            {0: 165, 1: 220, 2: 130, 3: 95, 4: 105},
+            stretch=1,
+            hidden=(5, 6, 7),
+        )
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        
-        # ---> ACTIVAR MENÚ CONTEXTUAL (CLIC DERECHO) <---
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_context_menu)
-        
-        lay.addWidget(self.table)
-        
+        self.user_inspector = RecordInspector(
+            self.table,
+            "Usuario seleccionado",
+            "Selecciona un usuario para ver su ficha.",
+        )
+        lay.addWidget(AdminSplit(self.table, self.user_inspector), 1)
+
         row = QHBoxLayout()
-        self.btn_refresh = QPushButton("Actualizar")
-        self.btn_add = QPushButton("Crear usuario")
-        self.btn_toggle = QPushButton("Activar / Desactivar")
-        self.btn_role = QPushButton("Cambiar rol")
-        self.btn_reset = QPushButton("Restablecer contraseña")
-        self.btn_remote_logout = QPushButton("Cerrar sesión remota")
-        row.addWidget(self.btn_refresh); row.addWidget(self.btn_add); row.addWidget(self.btn_toggle); row.addWidget(self.btn_role); row.addWidget(self.btn_reset); row.addWidget(self.btn_remote_logout); row.addStretch(1)
+        self.btn_manage = QPushButton("Acciones del usuario")
+        set_button_role(self.btn_manage, "info", is_dark=is_dark)
+        self.btn_manage.clicked.connect(self._open_user_actions)
+        row.addWidget(self.btn_manage)
+        row.addStretch(1)
         self.btn_logout = add_secondary_logout_button(
             row, parent, "Gestión de Usuarios"
         )
+        close_button = QPushButton("Cerrar")
+        set_button_role(close_button, "neutral", is_dark=is_dark)
+        close_button.clicked.connect(self.reject)
+        row.addWidget(close_button)
         lay.addLayout(row)
-        
-        self.btn_refresh.clicked.connect(self.load_users)
-        self.btn_add.clicked.connect(self.create_user)
-        self.btn_toggle.clicked.connect(self.toggle_active)
-        self.btn_role.clicked.connect(self.change_role)
-        self.btn_reset.clicked.connect(self.reset_password)
-        self.btn_remote_logout.clicked.connect(self.close_remote_session)
-        close_btn = QDialogButtonBox(QDialogButtonBox.Close)
-        close_btn.rejected.connect(self.reject)
-        lay.addWidget(close_btn)
+        self.search_edit.textChanged.connect(self._filter_users)
+        self.table.itemSelectionChanged.connect(self._update_user_actions)
+        self._update_user_actions()
+        self.setStyleSheet(get_stylesheet(is_dark) + admin_styles(is_dark))
         self.load_users()
-        set_button_role(self.btn_refresh, 'info')
-        set_button_role(self.btn_add, 'success')
-        set_button_role(self.btn_toggle, 'warning')
-        set_button_role(self.btn_role, 'info')
-        set_button_role(self.btn_reset, 'danger')
-        set_button_role(self.btn_remote_logout, 'warning')
-        if not user_is_admin(self.current_user):
-            self.btn_add.setEnabled(False)
-            self.btn_toggle.setEnabled(False)
-            self.btn_role.setEnabled(False)
-            self.btn_reset.setEnabled(False)
-        for btn in close_btn.buttons(): set_button_role(btn, 'neutral')
+        self.search_edit.setFocus()
 
     def load_users(self):
-        counts = get_user_receipt_counts()
-        active_sessions = get_active_sessions_map()
+        row = selected_table_row(self.table)
+        current = self.table.item(row, 0).text() if row is not None else None
+        try:
+            counts = get_user_receipt_counts()
+            active_sessions = get_active_sessions_map()
+            users = list_users()
+        except Exception as exc:
+            self.user_count.setText(
+                "No se pudieron cargar los usuarios. Pulsa Actualizar."
+            )
+            write_runtime_log(f"Administración de usuarios error={type(exc).__name__}")
+            return
         self.table.setRowCount(0)
-        for user in list_users():
-            r = self.table.rowCount(); self.table.insertRow(r)
+        for user in users:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
             username = user["username"]
             session_status = "Activa" if username in active_sessions else "No activa"
             values = [
                 username,
                 user["full_name"],
                 user["role"],
-                "Sí" if int(user["is_active"]) else "No",
+                "Activa" if int(user["is_active"]) else "Inactiva",
                 session_status,
                 user["created_at"] or "",
                 user.get("last_login") or "",
                 counts.get(username, 0)
             ]
             for c, val in enumerate(values):
-                item = QTableWidgetItem(str(val))
-                if c == 4 and session_status == "Activa":
-                    item.setForeground(QColor("#2e7d32"))
-                    font = item.font()
-                    font.setBold(True)
-                    item.setFont(font)
-                self.table.setItem(r, c, item)
+                self.table.setItem(r, c, QTableWidgetItem(str(val)))
+            if username == current:
+                self.table.selectRow(r)
+        self._filter_users(self.search_edit.text())
+
+    def _filter_users(self, text):
+        filter_table_widget(self.table, text)
+        visible = sum(
+            not self.table.isRowHidden(row) for row in range(self.table.rowCount())
+        )
+        self.user_count.setText(
+            f"{visible} de {self.table.rowCount()} usuarios"
+            if visible
+            else "No hay usuarios que coincidan con la búsqueda."
+        )
+        self.user_inspector.refresh()
+        self._update_user_actions()
+
+    def _update_user_actions(self):
+        allowed = (
+            user_is_admin(self.current_user)
+            or user_can_manage_sessions(self.current_user)
+            or user_has_permission(
+                self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS
+            )
+        )
+        self.btn_manage.setEnabled(
+            allowed and selected_table_row(self.table) is not None
+        )
+
+    def _open_user_actions(self):
+        if selected_table_row(self.table) is not None:
+            menu = self._user_action_menu()
+            menu.exec(self.btn_manage.mapToGlobal(self.btn_manage.rect().bottomLeft()))
+
+    def edit_permissions(self):
+        if not user_has_permission(
+            self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS
+        ):
+            FloatingToast(
+                "No tienes permiso para administrar permisos individuales",
+                self,
+                is_error=True,
+            ).show()
+            return
+        username = self._selected_username()
+        if not username:
+            return
+        user = get_user(username)
+        if not user:
+            return
+        from user_permissions_dialog import UserPermissionsDialog
+
+        dialog = UserPermissionsDialog(
+            user,
+            PERMISSION_LABELS,
+            ROLE_PERMISSIONS.get(normalize_role(user["role"]), set()),
+            lambda values, previous: save_user_permission_overrides(
+                username, values, self.current_user, expected=previous
+            ),
+            self,
+        )
+        if dialog.exec() == QDialog.Accepted:
+            self.current_user.update(get_user(self.current_user["username"]) or {})
 
     def _selected_username(self):
-        row = self.table.currentRow()
-        if row < 0:
+        row = selected_table_row(self.table)
+        if row is None:
             FloatingToast("Selecciona un usuario", self, is_error=True).show()
             return None
         return self.table.item(row, 0).text().strip()
@@ -20324,7 +22512,11 @@ class UsersAdminDialog(QDialog):
         user = get_user(username)
         if not user: return
         new_status = not bool(int(user["is_active"]))
-        set_user_active(username, new_status)
+        try:
+            set_user_active(username, new_status, actor=self.current_user)
+        except PermissionError as exc:
+            FloatingToast(str(exc), self, is_error=True).show()
+            return
         log_action(
             self.current_user["username"], "Cambiar estado usuario",
             f"{username} -> {'activo' if new_status else 'inactivo'}",
@@ -20348,7 +22540,11 @@ class UsersAdminDialog(QDialog):
         new_role, ok = QInputDialog.getItem(self, "Cambiar rol", "Selecciona el nuevo rol:", roles, current_idx, False)
         
         if ok and new_role and new_role != user["role"]:
-            update_user_role(username, new_role)
+            try:
+                update_user_role(username, new_role, actor=self.current_user)
+            except PermissionError as exc:
+                FloatingToast(str(exc), self, is_error=True).show()
+                return
             log_action(
                 self.current_user["username"], "Cambiar rol",
                 f"{username} -> {new_role}", module="Seguridad",
@@ -20366,7 +22562,11 @@ class UsersAdminDialog(QDialog):
         if not username: return
         new_pass, ok = QInputDialogWithText.get(self, "Restablecer contraseña", f"Nueva contraseña para {username}:")
         if not ok or not new_pass.strip(): return
-        admin_reset_password(username, new_pass.strip())
+        try:
+            admin_reset_password(username, new_pass.strip(), actor=self.current_user)
+        except (PermissionError, ValueError) as exc:
+            FloatingToast(str(exc), self, is_error=True).show()
+            return
         log_action(
             self.current_user["username"], "Reset de contraseña",
             f"Credencial restablecida para {username}", module="Seguridad",
@@ -20378,14 +22578,26 @@ class UsersAdminDialog(QDialog):
     def show_context_menu(self, pos):
         row = self.table.rowAt(pos.y())
         if row < 0: return
+        self.table.setCurrentCell(row, 0)
         self.table.selectRow(row)
-        
+        menu = self._user_action_menu()
+        if menu.actions():
+            menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _user_action_menu(self):
         menu = QMenu(self)
+
+        if user_has_permission(
+            self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS
+        ):
+            permissions_action = menu.addAction("Permisos individuales")
+            permissions_action.triggered.connect(self.edit_permissions)
+            menu.addSeparator()
         
         if user_is_admin(self.current_user):
-            a_toggle = QAction("🔄 Activar / Desactivar", self)
-            a_role = QAction("🏷️ Cambiar rol", self)
-            a_reset = QAction("🔑 Restablecer contraseña", self)
+            a_toggle = QAction("Activar o desactivar cuenta", self)
+            a_role = QAction("Cambiar rol", self)
+            a_reset = QAction("Restablecer contraseña", self)
             
             a_toggle.triggered.connect(self.toggle_active)
             a_role.triggered.connect(self.change_role)
@@ -20396,13 +22608,13 @@ class UsersAdminDialog(QDialog):
             menu.addAction(a_reset)
             menu.addSeparator()
 
-        a_remote = QAction("🚪 Cerrar sesión remota", self)
-        a_remote.triggered.connect(self.close_remote_session)
-        menu.addAction(a_remote)
+        if user_can_manage_sessions(self.current_user):
+            a_remote = menu.addAction("Cerrar sesión remota")
+            a_remote.triggered.connect(self.close_remote_session)
         
         if user_is_admin(self.current_user):
             menu.addSeparator()
-            a_delete = QAction("❌ Eliminar usuario", self)
+            a_delete = QAction("Eliminar usuario", self)
             a_delete.triggered.connect(self.delete_user)
             
             font = a_delete.font()
@@ -20411,7 +22623,7 @@ class UsersAdminDialog(QDialog):
             
             menu.addAction(a_delete)
             
-        menu.exec(self.table.viewport().mapToGlobal(pos))
+        return menu
 
     def close_remote_session(self):
         if not user_can_manage_sessions(self.current_user):
@@ -20515,7 +22727,7 @@ class UsersAdminDialog(QDialog):
         
         if res == QMessageBox.Yes:
             try:
-                delete_user_db(username)
+                delete_user_db(username, actor=self.current_user)
                 log_action(
                     self.current_user["username"], "Eliminar usuario",
                     f"Usuario eliminado del sistema: {username}",
@@ -20558,10 +22770,20 @@ class HistoryDialog(QDialog):
         self._load_worker = None
         self._pending_history_request = None
         self.setWindowTitle("Historial de acciones")
-        self.setMinimumSize(1180, 680)
+        fit_admin_dialog(self, (1280, 740))
+        is_dark = bool(getattr(main_window, "is_dark_mode", False))
         lay = QVBoxLayout(self)
+        lay.addWidget(
+            admin_heading(
+                "Historial de acciones",
+                "Acota el período y selecciona un registro para consultar sus detalles.",
+            )
+        )
 
-        filters = QGridLayout()
+        filters_card = QWidget()
+        filters_card.setObjectName("AdminToolbar")
+        filters = QGridLayout(filters_card)
+        filters.setContentsMargins(12, 8, 12, 8)
         self.date_from = QDateEdit()
         self.date_from.setCalendarPopup(True)
         self.date_from.setDisplayFormat("dd-MM-yyyy")
@@ -20573,62 +22795,63 @@ class HistoryDialog(QDialog):
         self.user_filter = QComboBox()
         self.module_filter = QComboBox()
         self.action_filter = QComboBox()
-        options = {"users": [], "modules": [], "actions": []}
         self.user_filter.addItem("Todos los usuarios", "")
         self.module_filter.addItem("Todos los módulos", "")
         self.action_filter.addItem("Todas las acciones", "")
-        for value in options["users"]:
-            self.user_filter.addItem(value, value)
-        for value in options["modules"]:
-            self.module_filter.addItem(value, value)
-        for value in options["actions"]:
-            self.action_filter.addItem(value, value)
         self.btn_apply = QPushButton("Aplicar filtros")
         self.btn_reset_filters = QPushButton("Restablecer")
-        set_button_role(self.btn_apply, "info")
-        set_button_role(self.btn_reset_filters, "neutral")
-        filters.addWidget(QLabel("Desde:"), 0, 0)
-        filters.addWidget(self.date_from, 0, 1)
-        filters.addWidget(QLabel("Hasta:"), 0, 2)
-        filters.addWidget(self.date_to, 0, 3)
-        filters.addWidget(QLabel("Usuario:"), 1, 0)
-        filters.addWidget(self.user_filter, 1, 1)
-        filters.addWidget(QLabel("Módulo:"), 1, 2)
-        filters.addWidget(self.module_filter, 1, 3)
-        filters.addWidget(QLabel("Acción:"), 2, 0)
-        filters.addWidget(self.action_filter, 2, 1, 1, 2)
-        filters.addWidget(self.btn_apply, 2, 3)
-        filters.addWidget(self.btn_reset_filters, 2, 4)
-        filters.setColumnStretch(1, 1)
-        filters.setColumnStretch(3, 1)
-        lay.addLayout(filters)
+        set_button_role(self.btn_apply, "info", is_dark=is_dark)
+        set_button_role(self.btn_reset_filters, "neutral", is_dark=is_dark)
+        for index, (caption, control) in enumerate(
+            (
+                ("Desde", self.date_from),
+                ("Hasta", self.date_to),
+                ("Usuario", self.user_filter),
+                ("Módulo", self.module_filter),
+                ("Acción", self.action_filter),
+            )
+        ):
+            row, column = divmod(index, 3)
+            label = QLabel(caption)
+            label.setBuddy(control)
+            filters.addWidget(label, row * 2, column)
+            filters.addWidget(control, row * 2 + 1, column)
+            filters.setColumnStretch(column, 1)
+            if isinstance(control, QComboBox):
+                control.setSizeAdjustPolicy(
+                    QComboBox.AdjustToMinimumContentsLengthWithIcon
+                )
+                control.setMinimumContentsLength(12)
+        filter_actions = QHBoxLayout()
+        filter_actions.addWidget(self.btn_reset_filters)
+        filter_actions.addWidget(self.btn_apply)
+        filters.addLayout(filter_actions, 3, 2)
+        lay.addWidget(filters_card)
 
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels([
             "Fecha y hora", "Usuario", "Rol", "Módulo", "Acción",
             "Tipo de entidad", "ID de entidad", "ARS", "Descripción",
         ])
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Interactive)
-        header.setStretchLastSection(True)
-        self.table.setColumnWidth(0, 155)
-        self.table.setColumnWidth(1, 135)
-        self.table.setColumnWidth(2, 170)
-        self.table.setColumnWidth(3, 130)
-        self.table.setColumnWidth(4, 220)
-        self.table.setColumnWidth(5, 125)
-        self.table.setColumnWidth(6, 100)
-        self.table.setColumnWidth(7, 130)
+        admin_table(
+            self.table,
+            {0: 162, 1: 157, 3: 126, 4: 235},
+            stretch=4,
+            hidden=(2, 5, 6, 7, 8),
+        )
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        lay.addWidget(self.table)
+        self.action_inspector = RecordInspector(
+            self.table, "Detalle del registro", "Selecciona una acción del historial."
+        )
+        lay.addWidget(AdminSplit(self.table, self.action_inspector), 1)
 
         bottom = QHBoxLayout()
-        self.count_label = QLabel("")
+        self.count_label = admin_label(role="Status")
         self.btn_more = QPushButton("Cargar más")
-        set_button_role(self.btn_more, "info")
+        self.btn_more.setEnabled(False)
+        set_button_role(self.btn_more, "info", is_dark=is_dark)
         bottom.addWidget(self.count_label)
         bottom.addWidget(self.btn_more)
         bottom.addStretch(1)
@@ -20636,10 +22859,12 @@ class HistoryDialog(QDialog):
             bottom, main_window, "Historial de acciones"
         )
         btns = QDialogButtonBox(QDialogButtonBox.Close)
+        btns.button(QDialogButtonBox.Close).setText("Cerrar")
+        set_button_role(btns.button(QDialogButtonBox.Close), "neutral", is_dark=is_dark)
         btns.rejected.connect(self.reject)
         bottom.addWidget(btns)
         lay.addLayout(bottom)
-        for btn in btns.buttons(): set_button_role(btn, 'neutral')
+        self.setStyleSheet(get_stylesheet(is_dark) + admin_styles(is_dark))
         self.btn_apply.clicked.connect(lambda: self.load_rows(reset=True))
         self.btn_reset_filters.clicked.connect(self.reset_filters)
         self.btn_more.clicked.connect(lambda: self.load_rows(reset=False))
@@ -20671,6 +22896,7 @@ class HistoryDialog(QDialog):
             self._pending_history_request = request
             return
         self.count_label.setText("Actualizando historial...")
+        self.btn_more.setEnabled(False)
         worker = ActionHistoryLoadWorker(
             query, include_options=include_options,
             parent=QApplication.instance(),
@@ -20720,9 +22946,19 @@ class HistoryDialog(QDialog):
             for column, value in enumerate(values):
                 self.table.setItem(table_row, column, QTableWidgetItem(str(value)))
         self._offset += len(rows)
-        self.count_label.setText(f"Mostrando {self.table.rowCount()} acciones")
+        self._show_history_count()
         self.btn_more.setEnabled(len(rows) == self.PAGE_SIZE)
         self._run_pending_history_request()
+
+    def _show_history_count(self):
+        count = self.table.rowCount()
+        if count == 0:
+            message = "No hay acciones para estos filtros."
+        elif count == 1:
+            message = "1 acción cargada"
+        else:
+            message = f"{count:,} acciones cargadas"
+        self.count_label.setText(message)
 
     @Slot(str)
     def _history_load_failed(self, error_type: str):
@@ -21030,6 +23266,23 @@ class ReceiptTrashDialog(QDialog):
 class BillingStatusDialog(QDialog):
     """Confirmación explícita para una transición de estado financiero."""
 
+    @staticmethod
+    def _receipt_summary(receipt):
+        summary = QLabel(
+            f"Recibo: {receipt.get('numero', '')}\n"
+            f"Paciente: {receipt.get('nombre', '')}\n"
+            f"ARS: {receipt.get('ars') or 'Sin ARS'}\n"
+            f"Total: RD$ {float(receipt.get('total') or 0):,.2f}\n"
+            f"Estado actual: {billing_status_label(receipt.get('estado_facturacion'))}\n"
+            f"Documento: {document_state_label(receipt.get('estado_documento'))}\n"
+            f"Autorización: {receipt.get('numero_autorizacion') or 'Pendiente'}\n"
+            f"Diagnóstico: {receipt.get('dx') or 'Pendiente'}"
+        )
+        summary.setTextFormat(Qt.TextFormat.PlainText)
+        summary.setWordWrap(True)
+        summary.setObjectName("AuditSummary")
+        return summary
+
     def __init__(self, receipt: dict, target_status: str, actor=None, parent=None):
         super().__init__(parent)
         self.receipt = receipt
@@ -21045,18 +23298,7 @@ class BillingStatusDialog(QDialog):
         title = QLabel(self.windowTitle().upper())
         title.setStyleSheet("font-size: 16pt; font-weight: 900; color: #123F83;")
         root.addWidget(title)
-        summary = QLabel(
-            f"Recibo: {receipt.get('numero', '')}\n"
-            f"Paciente: {receipt.get('nombre', '')}\n"
-            f"ARS: {receipt.get('ars') or 'Sin ARS'}\n"
-            f"Total: RD$ {float(receipt.get('total') or 0):,.2f}\n"
-            f"Estado actual: {billing_status_label(receipt.get('estado_facturacion'))}\n"
-            f"Documento: {document_state_label(receipt.get('estado_documento'))}\n"
-            f"Autorización: {receipt.get('numero_autorizacion') or 'Pendiente'}"
-        )
-        summary.setWordWrap(True)
-        summary.setObjectName("AuditSummary")
-        root.addWidget(summary)
+        root.addWidget(self._receipt_summary(receipt))
         self.preflight = get_receipt_audit_preflight(
             int(receipt["id"]), self.actor
         )
@@ -21141,6 +23383,8 @@ class BillingStatusDialog(QDialog):
         }.get(target_status, "Aplicar"))
         buttons.button(QDialogButtonBox.Cancel).setText("Cancelar")
         set_button_role(ok, "success" if target_status == BILLING_INVOICED else "warning")
+        if target_status == BILLING_INVOICED and self.preflight["blockers"]:
+            ok.setEnabled(False)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -22479,24 +24723,32 @@ class LegacyMonthlyBillingListsPage(QWidget):
 
 
 class MonthlyReceiptEditorDialog(QDialog):
-    """Corrige únicamente la fotografía destinada al expediente de la ARS."""
+    """Corrige los datos compartidos entre el recibo y el expediente pendiente."""
 
     def __init__(self, receipt: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Corregir datos para el envío")
         self.setMinimumWidth(540)
         root = QVBoxLayout(self)
+        self._original_patient_name = str(
+            receipt.get("patient_snapshot") or receipt.get("nombre") or ""
+        )
+        from monthly_receipt_fields import receipt_service_date_snapshot
+
+        self._original_service_date = receipt_service_date_snapshot(receipt)
 
         patient = QLabel(
-            f"<b>{receipt.get('patient_snapshot') or receipt.get('nombre') or ''}</b><br>"
-            f"Recibo {receipt.get('numero') or ''}"
+            f"{self._original_patient_name}\nRecibo {receipt.get('numero') or ''}"
         )
+        patient.setTextFormat(Qt.TextFormat.PlainText)
         patient.setWordWrap(True)
+        patient.setObjectName("DesignValue")
         root.addWidget(patient)
 
         hint = QLabel(
-            "La corrección se guarda en este expediente y queda registrada en "
-            "el historial. No sobrescribe silenciosamente la atención original."
+            "El nombre, la fecha, la identificación, la autorización y la especialidad "
+            "se actualizan en el recibo y sus listados pendientes. Si está vinculado, "
+            "también se corrigen en Admisión. La corrección queda registrada."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(
@@ -22505,48 +24757,87 @@ class MonthlyReceiptEditorDialog(QDialog):
         )
         root.addWidget(hint)
 
-        form = QFormLayout()
-        self.document_type = QComboBox()
-        self.document_type.addItems(["NSS", "CÉDULA"])
-        current_type = str(
-            receipt.get("document_type_snapshot") or "NSS"
-        ).upper()
-        self.document_type.setCurrentText(
-            "CÉDULA" if current_type in {"CÉDULA", "CEDULA"} else "NSS"
+        from workspace_design import workspace_styles, title
+
+        self.setStyleSheet(
+            workspace_styles(bool(getattr(parent, "_monthly_design_dark", False)))
         )
+        root.insertWidget(0, title("Corregir datos para el envío"))
+        form = QGridLayout()
+        from monthly_receipt_fields import list_document_options, normalize_document_type
+        self.document_type = QComboBox()
+        self.document_type.addItems(list_document_options(receipt.get("ars_snapshot") or receipt.get("ars")))
+        current_type = str(receipt.get("document_type_snapshot") or "NSS").upper()
+        self.document_type.setCurrentText(normalize_document_type(current_type))
         self.document_number = QLineEdit(
             str(receipt.get("document_number_snapshot") or "")
         )
-        self.document_number.setPlaceholderText(
-            "Número que aparecerá en el listado"
-        )
-        self.authorization = QLineEdit(
-            str(receipt.get("authorization_snapshot") or "")
-        )
+        self.document_number.setPlaceholderText("Número que aparecerá en el listado")
+        self.authorization = QLineEdit(str(receipt.get("authorization_snapshot") or ""))
         self.authorization.setPlaceholderText("Número de autorización")
-        self.specialty = QLineEdit(
-            str(receipt.get("specialty_snapshot") or "EMERGENCIOLOGÍA")
+        from billing_specialties import (
+            SpecialtyComboBox,
+            normalized_specialty,
+            specialty_values,
         )
-        form.addRow("Tipo de documento:", self.document_type)
-        form.addRow("NSS / cédula:", self.document_number)
-        form.addRow("Autorización:", self.authorization)
-        form.addRow("Especialidad:", self.specialty)
+
+        self._normalize_specialty = normalized_specialty
+        self.patient_name = QLineEdit(self._original_patient_name)
+        self.patient_name.setMaxLength(160)
+        form.addWidget(QLabel("Nombre del paciente"), 0, 0, 1, 2)
+        form.addWidget(self.patient_name, 1, 0, 1, 2)
+        choices = specialty_values(getattr(parent, "current_receipts", ()))
+        self.specialty = SpecialtyComboBox(
+            receipt.get("specialty_snapshot") or "EMERGENCIOLOGÍA", choices
+        )
+        self._install_service_date()
+        self.document_label = QLabel(self.document_type.currentText())
+        self.document_type.currentTextChanged.connect(self.document_label.setText)
+        for row, column, caption, control in (
+            (2, 0, "Tipo de documento", self.document_type),
+            (2, 1, "Autorización", self.authorization),
+            (4, 0, self.document_label, self.document_number),
+            (4, 1, "Especialidad", self.specialty),
+            (6, 0, "Fecha de servicio", self.service_date),
+        ):
+            self._add_correction_control(form, row, column, caption, control)
+        self.document_number.setMaxLength(24)
+        from authorization_validation import install_authorization_validator
+
+        install_authorization_validator(self.authorization)
         root.addLayout(form)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.Cancel | QDialogButtonBox.Save
-        )
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Save)
         buttons.button(QDialogButtonBox.Save).setText("Guardar corrección")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _install_service_date(self):
+        initial_date = QDate.fromString(self._original_service_date[:10], "yyyy-MM-dd")
+        self.service_date = QDateEdit(
+            initial_date if initial_date.isValid() else QDate.currentDate()
+        )
+        self.service_date.setCalendarPopup(True)
+        self.service_date.setDisplayFormat("dd-MM-yyyy")
+
+    @staticmethod
+    def _add_correction_control(form, row, column, caption, control):
+        form.addWidget(
+            caption if isinstance(caption, QLabel) else QLabel(caption), row, column
+        )
+        form.addWidget(control, row + 1, column)
 
     def values(self) -> dict:
         return {
             "document_type": self.document_type.currentText(),
             "document_number": self.document_number.text().strip(),
             "authorization": self.authorization.text().strip(),
-            "specialty": self.specialty.text().strip(),
+            "specialty": self._normalize_specialty(self.specialty.currentText()),
+            "patient_name": self.patient_name.text().strip(),
+            "expected_patient_name": self._original_patient_name,
+            "service_date": self.service_date.date().toString("yyyy-MM-dd"),
+            "expected_service_date": self._original_service_date or None,
         }
 
 
@@ -22569,85 +24860,52 @@ def monthly_batch_candidate_key(candidate: dict) -> str:
     return ""
 
 
-def normalize_monthly_candidate_name(value) -> str:
-    normalized = unicodedata.normalize("NFKD", str(value or "").casefold())
-    without_accents = "".join(
-        char for char in normalized if not unicodedata.combining(char)
-    )
-    return " ".join(without_accents.split())
-
-
-def normalize_monthly_candidate_document(value) -> str:
-    return re.sub(r"\D+", "", str(value or ""))
-
-
 def filter_monthly_batch_candidates(
     candidates,
     search_mode: str = "ALL",
     term: str = "",
 ) -> tuple[list[dict], str | None]:
     """Filter already loaded ARS candidates without changing eligibility."""
-    normalized_mode = str(search_mode or "ALL").upper()
-    normalized_term = str(term or "").strip()
-    if not normalized_term:
-        return list(candidates), None
+    from monthly_candidate_search import filter_candidates
 
-    if normalized_mode == "NAME" or (
-        normalized_mode == "ALL" and not normalize_monthly_candidate_document(normalized_term)
-    ):
-        words = normalize_monthly_candidate_name(normalized_term).split()
-        return [
-            candidate for candidate in candidates
-            if all(
-                word in normalize_monthly_candidate_name(candidate.get("nombre"))
-                for word in words
-            )
-        ], None
+    return filter_candidates(candidates, search_mode, term)
 
-    document_term = normalize_monthly_candidate_document(normalized_term)
-    if len(document_term) < 4:
-        return [], "Escriba al menos 4 dígitos."
-    fields = (
-        ("nss_snapshot",)
-        if normalized_mode == "NSS"
-        else ("cedula_snapshot",)
-        if normalized_mode == "CEDULA"
-        else ("nss_snapshot", "cedula_snapshot")
-    )
-    exact_matches = [
-        candidate for candidate in candidates
-        if any(
-            normalize_monthly_candidate_document(candidate.get(field)) == document_term
-            for field in fields
+
+def run_billing_status_dialog(parent, receipt, target, actor):
+    try:
+        dialog = BillingStatusDialog(receipt, target, actor=actor, parent=parent)
+    except Exception as exc:
+        QMessageBox.critical(parent, "Prevalidación de auditoría", str(exc))
+        return False
+    if dialog.exec() != QDialog.Accepted:
+        return False
+    try:
+        change_receipt_billing_status(
+            int(receipt["id"]), target, actor, **dialog.values()
         )
-    ]
-    if exact_matches:
-        return exact_matches, None
-    return [
-        candidate for candidate in candidates
-        if any(
-            document_term in normalize_monthly_candidate_document(candidate.get(field))
-            for field in fields
-        )
-    ], None
+    except Exception as exc:
+        QMessageBox.critical(parent, "Estado de facturación", str(exc))
+        return False
+    return True
 
 
 class MonthlyBatchCandidateSelectionDialog(QDialog):
     """Local candidate finder with selection persisted by candidate_key."""
 
     SEARCH_MODES = (
-        ("Todos", "ALL", "Nombre, NSS o cédula"),
+        ("Todos", "ALL", "Nombre, recibo, NSS o cédula"),
         ("Nombre", "NAME", "Nombre del paciente"),
         ("NSS", "NSS", "Número de NSS"),
         ("Cédula", "CEDULA", "Número de cédula"),
+        ("Recibo", "RECEIPT", "Número de recibo"),
     )
 
     def __init__(self, candidates, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Añadir pacientes de la ARS")
-        self.resize(1120, 640)
-        self.setMinimumSize(860, 460)
+        fit_admin_dialog(self, (1260, 700))
         self.setSizeGripEnabled(True)
+        self.billing_actor = getattr(parent, "current_user", None) or {}
         self._candidates = [
             dict(candidate) for candidate in candidates
             if monthly_batch_candidate_key(candidate)
@@ -22657,6 +24915,7 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
             for candidate in self._candidates
         }
         self.selected_candidate_keys: set[str] = set()
+        self.confirmed_receipt_ids: set[int] = set()
         self._show_selected_only = False
         self._updating_checkboxes = False
 
@@ -22685,26 +24944,43 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         summary_layout.addWidget(self.clear_selection_button)
         layout.addLayout(summary_layout)
 
-        self.table = QTableWidget(0, 11)
+        self.table = QTableWidget(0, 12)
         self.table.setHorizontalHeaderLabels([
             "ID", "Seleccionar", "Recibo", "Paciente", "ARS", "Fecha",
-            "NSS", "Cédula", "Autorización", "Especialidad", "Monto",
+            "NSS", "Cédula", "Autorización", "Especialidad", "Monto", "Facturación",
         ])
         self.table.setColumnHidden(0, True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        admin_table(
+            self.table,
+            {
+                1: 85,
+                2: 84,
+                3: 215,
+                4: 115,
+                5: 99,
+                6: 106,
+                7: 106,
+                8: 108,
+                9: 122,
+                10: 103,
+                11: 155,
+            },
+        )
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
-        for column, width in {
-            1: 90, 2: 88, 4: 130, 5: 96, 6: 118, 7: 118,
-            8: 115, 9: 135, 10: 105,
-        }.items():
-            self.table.setColumnWidth(column, width)
+        header.moveSection(header.visualIndex(11), header.visualIndex(3) + 1)
         layout.addWidget(self.table, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
         self.add_selected_button = buttons.button(QDialogButtonBox.Ok)
+        buttons.button(QDialogButtonBox.Cancel).setText("Cerrar")
+        self.invoice_button = QPushButton("Revisar y confirmar como facturado")
+        self.invoice_button.setAutoDefault(False)
+        set_button_role(self.invoice_button, "success")
+        self.invoice_button.clicked.connect(self._invoice_current)
+        buttons.addButton(self.invoice_button, QDialogButtonBox.ActionRole)
         buttons.accepted.connect(self._accept_selected)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -22717,6 +24993,8 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         self.show_selected_button.clicked.connect(self._toggle_selected_view)
         self.clear_selection_button.clicked.connect(self._clear_selection)
         self.table.itemChanged.connect(self._checkbox_changed)
+        self.table.itemSelectionChanged.connect(self._update_invoice_action)
+        self._update_invoice_action()
         self._search_mode_changed()
         self._apply_filter()
 
@@ -22746,9 +25024,12 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
                     data.get("authorization_snapshot", ""),
                     data.get("specialty_snapshot", ""),
                     f"RD$ {float(data.get('total_snapshot') or data.get('total') or 0):,.2f}",
+                    billing_status_label(data.get("estado_facturacion"))
+                    if candidate_key.startswith("R:")
+                    else "Sin recibo",
                 ]
                 for column, value in enumerate(values):
-                    item = QTableWidgetItem(str(value))
+                    item = QTableWidgetItem(str(value) if value not in (None, "") else "")
                     if column == 1:
                         item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
                         item.setCheckState(Qt.Unchecked)
@@ -22779,6 +25060,47 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
             key_item = self.table.item(row, 0)
             self.table.setRowHidden(row, not key_item or key_item.text() not in matching_keys)
         self._update_summary(len(matching_keys), message)
+        self._update_invoice_action()
+
+    def _selected_invoice_candidate(self):
+        row = selected_table_row(self.table)
+        if row is None:
+            return None
+        key = self.table.item(row, 0).text()
+        candidate = self._candidate_by_key[key]
+        status = candidate.get("estado_facturacion") or BILLING_UNCLASSIFIED
+        if key.startswith("R:") and status in (BILLING_PENDING, BILLING_UNCLASSIFIED):
+            return row, key, candidate
+        return None
+
+    def _update_invoice_action(self):
+        allowed = user_has_permission(self.billing_actor, PERMISSION_VALIDATE_RECEIPT)
+        self.invoice_button.setVisible(allowed)
+        self.invoice_button.setEnabled(
+            allowed and self._selected_invoice_candidate() is not None
+        )
+
+    def _invoice_current(self):
+        selected = self._selected_invoice_candidate()
+        if selected is None or not user_has_permission(
+            self.billing_actor, PERMISSION_VALIDATE_RECEIPT
+        ):
+            return
+        row, key, candidate = selected
+        try:
+            receipt = get_recibo_data(int(key[2:]))
+        except Exception as exc:
+            QMessageBox.critical(self, "Consultar recibo", str(exc))
+            return
+        if not run_billing_status_dialog(
+            self, receipt, BILLING_INVOICED, self.billing_actor
+        ):
+            return
+        self.confirmed_receipt_ids.add(int(key[2:]))
+        candidate["estado_facturacion"] = BILLING_INVOICED
+        self.table.item(row, 11).setText(billing_status_label(BILLING_INVOICED))
+        self._update_invoice_action()
+        FloatingToast("Recibo confirmado como facturado", self).show()
 
     def _update_summary(self, visible_count: int, message: str | None = None):
         selected_count = len(self.selected_candidate_keys)
@@ -22881,6 +25203,7 @@ class MonthlyBillingListsPage(QWidget):
         self._monthly_workers = set()
         self._batch_load_token = 0
         self._batches_load_pending = False
+        self._patients_loading = False
         self.setObjectName("MonthlyBillingListsPage")
 
         root = QVBoxLayout(self)
@@ -22964,9 +25287,7 @@ class MonthlyBillingListsPage(QWidget):
         self.batches.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeToContents
         )
-        self.batches.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.Stretch
-        )
+        self.batches.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.batches.setColumnWidth(3, 75)
         self.batches.setColumnWidth(4, 90)
         nav.addWidget(self.batches, 1)
@@ -23030,6 +25351,8 @@ class MonthlyBillingListsPage(QWidget):
             lambda: self.load_batches_async(self.current_batch_id)
         )
         self._reset_configuration_form()
+        from monthly_workspace_design import MonthlyWorkspace
+        self.monthly_workspace = MonthlyWorkspace(self)
         self.load_batches_async()
         parent_window = self.parentWidget()
         while parent_window is not None and not hasattr(parent_window, "is_dark_mode"):
@@ -23047,36 +25370,39 @@ class MonthlyBillingListsPage(QWidget):
             + modern_module_stylesheet(bool(is_dark))
             + f"""
             QTabWidget#MonthlySectionTabs::pane {{
-                border: 1px solid {tokens['border']}; border-radius: 10px;
-                top: -1px; background: {tokens['input_bg']};
+                border: 1px solid {tokens["border"]}; border-radius: 10px;
+                top: -1px; background: {tokens["input_bg"]};
             }}
             QTabWidget#MonthlySectionTabs QTabBar::tab {{
                 min-height: 26px; padding: 10px 18px; margin: 0 4px 0 0;
-                border: 1px solid {tokens['border']}; border-radius: 8px 8px 0 0;
-                background: {tokens['alt_bg']}; color: {tokens['text']}; font-weight: 800;
+                border: 1px solid {tokens["border"]}; border-radius: 8px 8px 0 0;
+                background: {tokens["alt_bg"]}; color: {tokens["text"]}; font-weight: 800;
             }}
             QTabWidget#MonthlySectionTabs QTabBar::tab:selected {{
-                background: {tokens['input_bg']}; color: {tokens['title_color']};
-                border-bottom: 3px solid {tokens['title_color']};
+                background: {tokens["input_bg"]}; color: {tokens["title_color"]};
+                border-bottom: 3px solid {tokens["title_color"]};
             }}
             QTabWidget#MonthlySectionTabs QTabBar::tab:!selected:hover {{
-                background: {tokens['sel_bg']}; color: {tokens['sel_text']};
+                background: {tokens["sel_bg"]}; color: {tokens["sel_text"]};
             }}
             QTableWidget#MonthlySavedTable {{ border-radius: 9px; }}
             QTabWidget#MonthlyWorkflowSteps::pane {{
-                background: {tokens['input_bg']}; border: 1px solid {tokens['border']}; border-radius: 9px;
+                background: {tokens["input_bg"]}; border: 1px solid {tokens["border"]}; border-radius: 9px;
             }}
             QTabWidget#MonthlyWorkflowSteps QTabBar::tab {{
                 padding: 8px 14px; min-width: 110px; font-weight: 800;
             }}
             QWidget#MonthlySavedFilters {{
-                background: {tokens['input_bg']}; border: 1px solid {tokens['border']}; border-radius: 10px;
+                background: {tokens["input_bg"]}; border: 1px solid {tokens["border"]}; border-radius: 10px;
             }}
             QSplitter#MonthlyMainSplitter::handle {{
-                background: {tokens['border']}; margin: 0 3px;
+                background: {tokens["border"]}; margin: 0 3px;
             }}
             """
         )
+        from monthly_workspace_design import apply_monthly_design_theme
+
+        apply_monthly_design_theme(self, is_dark)
 
     def apply_layout_profile(self, snapshot):
         compact = snapshot.applied_profile in (PROFILE_VERY_COMPACT, PROFILE_COMPACT)
@@ -23565,9 +25891,7 @@ class MonthlyBillingListsPage(QWidget):
         self.patient_search.setPlaceholderText(
             "Buscar paciente, NSS, cédula, recibo o autorización..."
         )
-        self.patient_search.textChanged.connect(
-            lambda text: filter_table_widget(self.patients, text)
-        )
+        self.patient_search.textChanged.connect(self._filter_patients)
         self.patient_metrics = QLabel()
         top.addWidget(self.patient_search, 1)
         top.addWidget(self.patient_metrics)
@@ -23618,21 +25942,36 @@ class MonthlyBillingListsPage(QWidget):
         self.patients = QTableWidget(0, 10)
         self.patients.setHorizontalHeaderLabels(
             [
-                "ID", "Estado", "Recibo", "Tipo doc.", "NSS / cédula",
-                "Paciente", "Fecha servicio", "Autorización",
-                "Especialidad", "Valor",
+                "ID",
+                "Estado",
+                "Recibo",
+                "Tipo doc.",
+                "NSS / cédula",
+                "Paciente",
+                "Fecha servicio",
+                "Autorización",
+                "Especialidad",
+                "Valor",
             ]
         )
         self.patients.setColumnHidden(0, True)
         self.patients.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.patients.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.patients.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.patients.horizontalHeader().setSectionResizeMode(
-            5, QHeaderView.Stretch
+        self.patients.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.patients.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.patients.customContextMenuRequested.connect(
+            self._show_patients_context_menu
         )
+        self.patients.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.patients.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         for column, width in {
-            1: 85, 2: 75, 3: 85, 4: 135, 6: 105,
-            7: 125, 8: 150, 9: 110,
+            1: 85,
+            2: 75,
+            3: 85,
+            4: 135,
+            6: 105,
+            7: 125,
+            8: 150,
+            9: 110,
         }.items():
             self.patients.setColumnWidth(column, width)
         self.patients.doubleClicked.connect(self.edit_selected_patient)
@@ -23659,15 +25998,14 @@ class MonthlyBillingListsPage(QWidget):
         self.add_receipt_button.clicked.connect(self.add_available_receipt)
         self.add_all_receipts_button.clicked.connect(self.add_all_available_receipts)
         self.remove_receipt_button.clicked.connect(self.remove_selected_receipt)
+        self.patients.itemSelectionChanged.connect(self._update_patient_actions)
         self.candidate_date_filter.currentIndexChanged.connect(
             self._candidate_filter_changed
         )
         self.candidate_date_from.dateChanged.connect(
             self._candidate_custom_date_changed
         )
-        self.candidate_date_to.dateChanged.connect(
-            self._candidate_custom_date_changed
-        )
+        self.candidate_date_to.dateChanged.connect(self._candidate_custom_date_changed)
         actions.addWidget(self.edit_patient_button)
         actions.addWidget(self.add_receipt_button)
         actions.addWidget(self.add_all_receipts_button)
@@ -23676,6 +26014,66 @@ class MonthlyBillingListsPage(QWidget):
         actions.addWidget(self.remove_receipt_button)
         layout.addLayout(actions)
         return page
+
+    def _filter_patients(self, text):
+        if hasattr(self, "monthly_workspace"):
+            self.monthly_workspace.filter_rows(text)
+            return
+        filter_table_widget(self.patients, text)
+        self._update_patient_actions()
+
+    def _update_patient_actions(self):
+        selected = self._selected_receipts()
+        editable = self._is_current_batch_editable() and not self._patients_loading
+        self.edit_patient_button.setEnabled(
+            editable and len(selected) == 1 and bool(selected[0].get("recibo_id"))
+        )
+        self.remove_receipt_button.setEnabled(editable and bool(selected))
+        self.remove_receipt_button.setText(f"Retirar ({len(selected)})")
+        self.remove_receipt_button.setToolTip(
+            "Retirar los seleccionados solo del listado; conservar recibos e historial."
+        )
+        if hasattr(self, "monthly_workspace"):
+            self.monthly_workspace.update_details()
+
+    def _patients_context_menu(self):
+        menu = QMenu(self)
+        for button in (
+            self.edit_patient_button,
+            self.search_candidates_button,
+            self.add_receipt_button,
+            self.add_all_receipts_button,
+        ):
+            action = menu.addAction(button.text())
+            action.setEnabled(button.isEnabled())
+            action.triggered.connect(button.click)
+        menu.addSeparator()
+        select_all = menu.addAction("Seleccionar todos los visibles")
+        select_all.setEnabled(
+            bool(self.current_receipts) and not self._patients_loading
+        )
+        select_all.triggered.connect(self.patients.selectAll)
+        clear = menu.addAction("Limpiar selección")
+        clear.setEnabled(bool(self._selected_receipts()) and not self._patients_loading)
+        clear.triggered.connect(self.patients.clearSelection)
+        menu.addSeparator()
+        remove = menu.addAction(
+            f"Retirar seleccionados ({len(self._selected_receipts())})"
+        )
+        remove.setEnabled(self.remove_receipt_button.isEnabled())
+        remove.triggered.connect(self.remove_receipt_button.click)
+        return menu
+
+    def _show_patients_context_menu(self, position):
+        index = self.patients.indexAt(position)
+        if (
+            index.isValid()
+            and not self.patients.item(index.row(), index.column()).isSelected()
+        ):
+            self.patients.selectRow(index.row())
+        menu = self._patients_context_menu()
+        menu.exec(self.patients.viewport().mapToGlobal(position))
+        menu.deleteLater()
 
     def _build_export_tab(self):
         page = QWidget()
@@ -23879,6 +26277,7 @@ class MonthlyBillingListsPage(QWidget):
             self.current_batch_id
             and self.current_batch
             and batch_is_editable(self.current_batch)
+            and user_has_permission(self.current_user, PERMISSION_MANAGE_BILLING_LISTS)
         )
 
     def _update_configuration_save_state(self, *_args):
@@ -23979,13 +26378,10 @@ class MonthlyBillingListsPage(QWidget):
             if not problems:
                 complete += 1
             temporary = not data.get("recibo_id") and data.get("admission_attention_id")
-            status = "POR REVISAR" if temporary else ("LISTO" if not problems else "REVISAR")
-            entry_key = (
-                f"R:{int(data['recibo_id'])}"
-                if data.get("recibo_id")
-                else f"A:{data.get('admission_source_instance_id') or 'LEGACY'}:"
-                     f"{int(data.get('admission_attention_id') or 0)}"
+            status = (
+                "POR REVISAR" if temporary else ("LISTO" if not problems else "REVISAR")
             )
+            entry_key = monthly_batch_candidate_key(data)
             values = [
                 entry_key,
                 status,
@@ -24001,9 +26397,7 @@ class MonthlyBillingListsPage(QWidget):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
                 if column == 1:
-                    item.setForeground(
-                        QColor("#0B6B45" if not problems else "#A32121")
-                    )
+                    item.setForeground(QColor("#0B6B45" if not problems else "#A32121"))
                     item.setToolTip(
                         "Registro completo"
                         if not problems
@@ -24017,6 +26411,8 @@ class MonthlyBillingListsPage(QWidget):
             f"<span style='color:#A32121'>{len(receipts) - complete} por revisar</span> · "
             f"<b>RD$ {total:,.2f}</b>"
         )
+        if hasattr(self, "monthly_workspace"):
+            self.monthly_workspace.filled(receipts)
 
     def _candidate_date_bounds(self):
         mode = self.candidate_date_filter.currentData()
@@ -24075,6 +26471,8 @@ class MonthlyBillingListsPage(QWidget):
         return worker
 
     def _set_patients_loading(self, loading: bool, text="Cargando pacientes…"):
+        self._patients_loading = loading
+        self._update_patient_actions()
         self.patients_loading_label.setText(text)
         self.patients_loading_label.setVisible(loading)
         if loading:
@@ -24381,26 +26779,28 @@ class MonthlyBillingListsPage(QWidget):
             failed,
         )
 
+    def _selected_receipts(self):
+        if not self.current_batch_id:
+            return []
+        keys = {
+            self.patients.item(index.row(), 0).text()
+            for index in self.patients.selectionModel().selectedRows()
+            if not self.patients.isRowHidden(index.row())
+            and self.patients.item(index.row(), 0) is not None
+        }
+        return [
+            receipt
+            for receipt in self.current_receipts
+            if monthly_batch_candidate_key(receipt) in keys
+        ]
+
     def _selected_receipt(self):
-        row = self.patients.currentRow()
-        if row < 0 or not self.current_batch_id:
-            return None
-        entry_key = self.patients.item(row, 0).text()
-        return next(
-            (
-                receipt
-                for receipt in self.current_receipts
-                if (
-                    (f"R:{int(receipt['recibo_id'])}" if receipt.get("recibo_id") else
-                     f"A:{receipt.get('admission_source_instance_id') or 'LEGACY'}:"
-                     f"{int(receipt.get('admission_attention_id') or 0)}")
-                    == entry_key
-                )
-            ),
-            None,
-        )
+        selected = self._selected_receipts()
+        return selected[0] if len(selected) == 1 else None
 
     def edit_selected_patient(self, _index=None):
+        if not self._is_current_batch_editable() or self._patients_loading:
+            return
         receipt = self._selected_receipt()
         if not receipt:
             FloatingToast("Selecciona un paciente", self, is_error=True).show()
@@ -24422,20 +26822,37 @@ class MonthlyBillingListsPage(QWidget):
                 **dialog.values(),
             )
             self.load_selected_batch()
+            refresh_admission = getattr(
+                self.window(), "_refresh_admission_billing_views", None
+            )
+            if callable(refresh_admission):
+                refresh_admission()
             FloatingToast("Corrección guardada en el expediente", self).show()
         except Exception as exc:
             QMessageBox.critical(self, "Corregir datos", str(exc))
 
     def remove_selected_receipt(self):
-        receipt = self._selected_receipt()
-        if not receipt:
+        receipts = self._selected_receipts()
+        if (
+            not receipts
+            or not self._is_current_batch_editable()
+            or self._patients_loading
+        ):
             return
+        count = len(receipts)
         reason, accepted = QInputDialog.getText(
             self,
-            "Retirar del expediente",
-            "Motivo del retiro (quedará registrado):",
+            f"Retirar {count} paciente(s) del expediente",
+            "Solo se retirarán del listado de esta ARS; los recibos y datos "
+            "del historial se conservarán.\nMotivo del retiro (quedará registrado):",
         )
         if not accepted:
+            return
+        reason = reason.strip()
+        if not reason:
+            QMessageBox.warning(
+                self, "Retirar pacientes", "Indica el motivo del retiro."
+            )
             return
         try:
             date_from, date_to = self._candidate_date_bounds()
@@ -24443,24 +26860,14 @@ class MonthlyBillingListsPage(QWidget):
             QMessageBox.warning(self, "Filtro de fechas", str(exc))
             return
         batch_id = int(self.current_batch_id)
-        receipt_id = int(receipt["recibo_id"]) if receipt.get("recibo_id") else None
         self._batch_load_token += 1
         token = self._batch_load_token
-        self._set_patients_loading(True, "Retirando paciente…")
+        self._set_patients_loading(True, f"Retirando {count} paciente(s)…")
 
         def operation():
-            if receipt_id is not None:
-                remove_receipt_from_monthly_batch(
-                    batch_id, receipt_id, self.current_user, reason
-                )
-            else:
-                remove_admission_candidate_from_monthly_batch(
-                    batch_id,
-                    receipt.get("admission_source_instance_id") or "LEGACY",
-                    int(receipt.get("admission_attention_id") or 0),
-                    self.current_user,
-                    reason,
-                )
+            remove_selected_entries_from_monthly_batch(
+                batch_id, receipts, self.current_user, reason
+            )
             return load_monthly_batch_workspace(
                 batch_id, date_from=date_from, date_to=date_to
             )
@@ -24468,12 +26875,14 @@ class MonthlyBillingListsPage(QWidget):
         def completed(workspace):
             if token == self._batch_load_token and batch_id == self.current_batch_id:
                 self._apply_batch_workspace(workspace)
-                FloatingToast("Paciente retirado del expediente", self).show()
+                FloatingToast(
+                    f"{count} paciente(s) retirado(s) del expediente", self
+                ).show()
 
         def failed(message):
             if token == self._batch_load_token:
                 self._set_patients_loading(False)
-            QMessageBox.critical(self, "Retirar paciente", message)
+                QMessageBox.critical(self, "Retirar pacientes", message)
 
         self._start_monthly_worker(operation, completed, failed)
 
@@ -24558,7 +26967,11 @@ class MonthlyBillingListsPage(QWidget):
             ).show()
             return
         dialog = MonthlyBatchCandidateSelectionDialog(self.available_receipts, self)
-        if dialog.exec() != QDialog.Accepted:
+        result = dialog.exec()
+        for candidate in self.available_receipts:
+            if candidate.get("recibo_id") in dialog.confirmed_receipt_ids:
+                candidate["estado_facturacion"] = BILLING_INVOICED
+        if result != QDialog.Accepted:
             return
         try:
             candidate_keys = dialog.selected_keys_in_source_order()
@@ -24771,6 +27184,9 @@ class MonthlyBillingListsPage(QWidget):
             f"Total: RD$ {total:,.2f}\n\n"
             f"NCF: {batch.get('ncf') or 'PENDIENTE'}\n"
             f"Número de factura: {batch.get('invoice_number') or 'PENDIENTE'}\n\n"
+            "Puedes confirmar aunque hayas editado el Excel generado.\n"
+            "Los cambios hechos en Excel no se importan al sistema. Se marcarán "
+            "como enviados los pacientes y los importes de este expediente.\n\n"
             "Esta confirmación congela la cantidad, el total y los datos fiscales.\n"
             "Al confirmar, el expediente quedará bloqueado y no podrá "
             "editarse, eliminarse, añadir ni retirar recibos desde esta pantalla.",
@@ -25282,6 +27698,7 @@ class ReceiptHistoryDialog(QDialog):
         row.setContentsMargins(10, 8, 10, 8)
         self.btn_open_receipt = QPushButton("Abrir PDF")
         self.btn_edit_receipt = QPushButton("Editar recibo")
+        self.btn_authorization = QPushButton("Autorización")
         self.btn_validate_receipt = QPushButton("Confirmar facturado")
         self.btn_not_invoiced = QPushButton("No facturado")
         self.btn_reopen_receipt = QPushButton("Reabrir")
@@ -25309,10 +27726,15 @@ class ReceiptHistoryDialog(QDialog):
             "Ver validación"
         )
         self.action_assign_audit = self.more_actions_menu.addAction("Asignarme")
+        self.action_link_attention = self.more_actions_menu.addAction(
+            "Vincular a atención de Admisión…"
+        )
+        self.action_link_attention.triggered.connect(self.link_selected_attention)
         self.btn_more_actions.setMenu(self.more_actions_menu)
 
         row.addWidget(self.btn_open_receipt)
         row.addWidget(self.btn_edit_receipt)
+        row.addWidget(self.btn_authorization)
         row.addWidget(self.btn_delete_receipt)
         row.addWidget(self.btn_select_visible)
         row.addWidget(self.btn_bulk_invoice)
@@ -25324,6 +27746,7 @@ class ReceiptHistoryDialog(QDialog):
 
         self.btn_open_receipt.clicked.connect(self.open_selected_receipt)
         self.btn_edit_receipt.clicked.connect(self.edit_selected_receipt)
+        self.btn_authorization.clicked.connect(self.edit_selected_authorization)
         self.btn_validate_receipt.clicked.connect(lambda: self.change_selected_status(BILLING_INVOICED))
         self.btn_not_invoiced.clicked.connect(lambda: self.change_selected_status(BILLING_NOT_INVOICED))
         self.btn_reopen_receipt.clicked.connect(lambda: self.change_selected_status(BILLING_PENDING))
@@ -25360,6 +27783,7 @@ class ReceiptHistoryDialog(QDialog):
 
         set_button_role(self.btn_open_receipt, 'info')
         set_button_role(self.btn_edit_receipt, 'info')
+        set_button_role(self.btn_authorization, 'info')
         set_button_role(self.btn_validate_receipt, 'success')
         set_button_role(self.btn_not_invoiced, 'danger')
         set_button_role(self.btn_reopen_receipt, 'warning')
@@ -25375,10 +27799,23 @@ class ReceiptHistoryDialog(QDialog):
 
         if hasattr(self.main_window, "theme_toggled"):
             self.main_window.theme_toggled.connect(self.apply_history_theme)
+        from receipt_history_design import ReceiptHistoryWorkspace
+        self.history_workspace = ReceiptHistoryWorkspace(self, sys.modules[__name__])
         self.apply_history_theme(
             bool(getattr(self.main_window, "is_dark_mode", False))
         )
         self.refresh_session_context(force=True)
+
+    def link_selected_attention(self):
+        from receipt_attention_link_dialog import open_receipt_link
+
+        open_receipt_link(self, sys.modules[__name__])
+
+    def _update_link_action(self, user, receipt):
+        self.action_link_attention.setVisible(is_administrator(user))
+        self.action_link_attention.setEnabled(
+            bool(is_administrator(user) and receipt and not receipt.get("admission_atencion_id"))
+        )
 
     def open_trash(self):
         if not user_has_permission(
@@ -25500,6 +27937,9 @@ class ReceiptHistoryDialog(QDialog):
             """
         )
         self._refresh_history_row_colors(bool(is_dark))
+        from receipt_history_design import apply_history_design_theme
+
+        apply_history_design_theme(self, is_dark)
 
     def _refresh_history_row_colors(self, is_dark):
         for row in range(self.table.rowCount()):
@@ -25623,6 +28063,8 @@ class ReceiptHistoryDialog(QDialog):
             self.load_rows(reset=True)
 
     def clear_filters(self, reload=True):
+        if hasattr(self, "history_workspace"):
+            self.history_workspace.flow = "all"
         self._loading_filters = True
         try:
             self.search_edit.clear()
@@ -25659,50 +28101,86 @@ class ReceiptHistoryDialog(QDialog):
             return None
 
     def _update_action_state(self):
+        from receipt_authorization_dialog import can_edit_authorization
+
+        self.btn_authorization.setEnabled(
+            can_edit_authorization(
+                self._selected_receipt(),
+                self.main_window.current_user,
+                sys.modules[__name__],
+            )
+        )
         receipt = self._selected_receipt()
         status = str((receipt or {}).get("estado_facturacion") or BILLING_UNCLASSIFIED)
-        document_state = str((receipt or {}).get("estado_documento") or DOCUMENT_PRELIMINARY)
+        document_state = str(
+            (receipt or {}).get("estado_documento") or DOCUMENT_PRELIMINARY
+        )
         user = self.main_window.current_user
         editable = status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
         self.btn_edit_receipt.setEnabled(
-            bool(receipt and editable and user_has_permission(user, PERMISSION_EDIT_PENDING))
+            bool(
+                receipt
+                and editable
+                and user_has_permission(user, PERMISSION_EDIT_PENDING)
+            )
         )
         self.btn_validate_receipt.setEnabled(
-            bool(receipt and status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
-                 and document_state == DOCUMENT_READY
-                 and user_has_permission(user, PERMISSION_VALIDATE_RECEIPT))
+            bool(
+                receipt
+                and status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
+                and document_state == DOCUMENT_READY
+                and user_has_permission(user, PERMISSION_VALIDATE_RECEIPT)
+            )
         )
         self.btn_validate_receipt.setToolTip(
             "Requiere documento listo para auditoría y número de autorización."
-            if document_state != DOCUMENT_READY else
-            "Revisar la lista de auditoría y confirmar la facturación."
+            if document_state != DOCUMENT_READY
+            else "Revisar la lista de auditoría y confirmar la facturación."
         )
         self.btn_not_invoiced.setEnabled(
-            bool(receipt and status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
-                 and user_has_permission(user, PERMISSION_MARK_NOT_INVOICED))
+            bool(
+                receipt
+                and status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
+                and user_has_permission(user, PERMISSION_MARK_NOT_INVOICED)
+            )
         )
         self.btn_reopen_receipt.setEnabled(
-            bool(receipt and status in (BILLING_INVOICED, BILLING_NOT_INVOICED)
-                 and user_has_permission(user, PERMISSION_REOPEN_RECEIPT))
+            bool(
+                receipt
+                and status in (BILLING_INVOICED, BILLING_NOT_INVOICED)
+                and user_has_permission(user, PERMISSION_REOPEN_RECEIPT)
+            )
         )
         self.btn_billing_history.setEnabled(
             bool(receipt and user_has_permission(user, PERMISSION_VIEW_BILLING_AUDIT))
         )
         assignee = str((receipt or {}).get("auditoria_asignada_a") or "")
-        can_release = bool(assignee and (assignee == user.get("username") or is_administrator(user)))
+        can_release = bool(
+            assignee and (assignee == user.get("username") or is_administrator(user))
+        )
         self.btn_assign_audit.setText("Liberar" if assignee else "Asignarme")
         self.btn_assign_audit.setEnabled(
-            bool(receipt and editable and user_has_permission(user, PERMISSION_VIEW_BILLING_AUDIT)
-                 and document_state == DOCUMENT_READY
-                 and (not assignee or can_release))
+            bool(
+                receipt
+                and editable
+                and user_has_permission(user, PERMISSION_VIEW_BILLING_AUDIT)
+                and document_state == DOCUMENT_READY
+                and (not assignee or can_release)
+            )
         )
         self.btn_delete_receipt.setEnabled(
-            bool(receipt and not self._deletion_in_progress
-                 and user_has_permission(user, PERMISSION_DELETE_PENDING))
+            bool(
+                receipt
+                and not self._deletion_in_progress
+                and user_has_permission(user, PERMISSION_DELETE_PENDING)
+            )
         )
         self.btn_delete_selected.setEnabled(
-            bool(not self._deletion_in_progress and self.table.selectionModel().selectedRows()
-                 and user_has_permission(user, PERMISSION_DELETE_PENDING))
+            bool(
+                not self._deletion_in_progress
+                and self.table.selectionModel().selectedRows()
+                and user_has_permission(user, PERMISSION_DELETE_PENDING)
+            )
         )
         self.btn_bulk_invoice.setEnabled(
             bool(
@@ -25712,22 +28190,13 @@ class ReceiptHistoryDialog(QDialog):
             )
         )
         self.btn_open_receipt.setEnabled(bool(receipt))
-        self.action_validate_receipt.setEnabled(
-            self.btn_validate_receipt.isEnabled()
-        )
-        self.action_not_invoiced.setEnabled(
-            self.btn_not_invoiced.isEnabled()
-        )
-        self.action_reopen_receipt.setEnabled(
-            self.btn_reopen_receipt.isEnabled()
-        )
-        self.action_billing_history.setEnabled(
-            self.btn_billing_history.isEnabled()
-        )
+        self.action_validate_receipt.setEnabled(self.btn_validate_receipt.isEnabled())
+        self.action_not_invoiced.setEnabled(self.btn_not_invoiced.isEnabled())
+        self.action_reopen_receipt.setEnabled(self.btn_reopen_receipt.isEnabled())
+        self.action_billing_history.setEnabled(self.btn_billing_history.isEnabled())
         self.action_assign_audit.setText(self.btn_assign_audit.text())
-        self.action_assign_audit.setEnabled(
-            self.btn_assign_audit.isEnabled()
-        )
+        self.action_assign_audit.setEnabled(self.btn_assign_audit.isEnabled())
+        self._update_link_action(user, receipt)
         self.btn_more_actions.setEnabled(
             self._is_high_history_role()
             and any(
@@ -25738,9 +28207,12 @@ class ReceiptHistoryDialog(QDialog):
                     self.action_reopen_receipt,
                     self.action_billing_history,
                     self.action_assign_audit,
+                    self.action_link_attention,
                 )
             )
         )
+        if hasattr(self, "history_workspace"):
+            self.history_workspace.update_details()
 
     def mark_selected_as_invoiced(self):
         user = self.main_window.current_user
@@ -25858,23 +28330,11 @@ class ReceiptHistoryDialog(QDialog):
         if not receipt:
             FloatingToast("Selecciona un recibo", self, is_error=True).show()
             return
-        try:
-            dialog = BillingStatusDialog(
-                receipt,
-                target_status,
-                actor=self.main_window.current_user,
-                parent=self,
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Prevalidación de auditoría", str(exc))
-            return
-        if dialog.exec() != QDialog.Accepted:
+        if not run_billing_status_dialog(
+            self, receipt, target_status, self.main_window.current_user
+        ):
             return
         try:
-            change_receipt_billing_status(
-                int(receipt["id"]), target_status, self.main_window.current_user,
-                **dialog.values(),
-            )
             self.load_rows()
             if target_status == BILLING_PENDING:
                 if self.main_window.open_receipt_in_billing(int(receipt["id"])):
@@ -25919,16 +28379,17 @@ class ReceiptHistoryDialog(QDialog):
 
     def show_context_menu(self, pos):
         row = self.table.rowAt(pos.y())
-        if row < 0: return
+        if row < 0:
+            return
         self.table.selectRow(row)
-        
+
         menu = QMenu(self)
         a_open = QAction("📄 Abrir PDF", self)
         a_edit = QAction("✏️ Editar Recibo", self)
-        
+
         a_open.triggered.connect(self.open_selected_receipt)
         a_edit.triggered.connect(self.edit_selected_receipt)
-        
+
         menu.addAction(a_open)
         receipt = self._selected_receipt() or {}
         status = receipt.get("estado_facturacion") or BILLING_UNCLASSIFIED
@@ -25937,21 +28398,41 @@ class ReceiptHistoryDialog(QDialog):
             self.main_window.current_user, PERMISSION_EDIT_PENDING
         ):
             menu.addAction(a_edit)
+        if self.btn_authorization.isEnabled():
+            menu.addAction("Registrar autorización…", self.edit_selected_authorization)
         menu.addSeparator()
         transitions = [
-            ("Confirmar como facturado", BILLING_INVOICED, PERMISSION_VALIDATE_RECEIPT,
-             status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
-             and document_state == DOCUMENT_READY),
-            ("Marcar como no facturado", BILLING_NOT_INVOICED, PERMISSION_MARK_NOT_INVOICED,
-             status in (BILLING_PENDING, BILLING_UNCLASSIFIED)),
-            ("Reabrir para corrección", BILLING_PENDING, PERMISSION_REOPEN_RECEIPT,
-             status in (BILLING_INVOICED, BILLING_NOT_INVOICED)),
+            (
+                "Confirmar como facturado",
+                BILLING_INVOICED,
+                PERMISSION_VALIDATE_RECEIPT,
+                status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
+                and document_state == DOCUMENT_READY,
+            ),
+            (
+                "Marcar como no facturado",
+                BILLING_NOT_INVOICED,
+                PERMISSION_MARK_NOT_INVOICED,
+                status in (BILLING_PENDING, BILLING_UNCLASSIFIED),
+            ),
+            (
+                "Reabrir para corrección",
+                BILLING_PENDING,
+                PERMISSION_REOPEN_RECEIPT,
+                status in (BILLING_INVOICED, BILLING_NOT_INVOICED),
+            ),
         ]
         for label, target, permission, valid in transitions:
             if valid and user_has_permission(self.main_window.current_user, permission):
                 action = menu.addAction(label)
-                action.triggered.connect(lambda _checked=False, value=target: self.change_selected_status(value))
-        if user_has_permission(self.main_window.current_user, PERMISSION_VIEW_BILLING_AUDIT):
+                action.triggered.connect(
+                    lambda _checked=False, value=target: self.change_selected_status(
+                        value
+                    )
+                )
+        if user_has_permission(
+            self.main_window.current_user, PERMISSION_VIEW_BILLING_AUDIT
+        ):
             history_action = menu.addAction("Ver historial de validación")
             history_action.triggered.connect(self.show_billing_history)
             if (
@@ -25960,8 +28441,10 @@ class ReceiptHistoryDialog(QDialog):
             ):
                 assignee = str(receipt.get("auditoria_asignada_a") or "")
                 current_username = self.main_window.current_user.get("username", "")
-                if not assignee or assignee == current_username or is_administrator(
-                    self.main_window.current_user
+                if (
+                    not assignee
+                    or assignee == current_username
+                    or is_administrator(self.main_window.current_user)
                 ):
                     assign_action = menu.addAction(
                         "Liberar de mi cola" if assignee else "Asignarme para revisión"
@@ -25978,7 +28461,7 @@ class ReceiptHistoryDialog(QDialog):
             menu.addSeparator()
             menu.addAction(a_del)
             menu.addAction(a_del_sel)
-            
+
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def delete_selected_receipts(self):
@@ -26077,16 +28560,27 @@ class ReceiptHistoryDialog(QDialog):
         pdf_filename = row_data.get("pdf_filename") or ""
         pdf_path = os.path.join(PDFS_DIR, pdf_filename) if pdf_filename else ""
         is_backdated = row_data.get("is_backdated", 0)
-        display_ars = "SIN SEGURO" if row_data.get("tipo_cobertura") == "NO_ASEGURADO" else row_data.get("ars", "")
+        display_ars = (
+            "SIN SEGURO"
+            if row_data.get("tipo_cobertura") == "NO_ASEGURADO"
+            else row_data.get("ars", "")
+        )
         values = [
-            row_data.get("id", ""), row_data.get("numero", ""), row_data.get("nombre", ""),
-            row_data.get("fecha", ""), "⏱️ Alterno" if is_backdated else "✅ Principal",
-            row_data.get("created_at", ""), display_ars,
-            f"RD$ {float(row_data.get('total', 0.0)):,.2f}", row_data.get("username", ""),
-            billing_status_label(status), row_data.get("auditoria_asignada_a") or "",
+            row_data.get("id", ""),
+            row_data.get("numero", ""),
+            row_data.get("nombre", ""),
+            row_data.get("fecha", ""),
+            "⏱️ Alterno" if is_backdated else "✅ Principal",
+            row_data.get("created_at", ""),
+            display_ars,
+            f"RD$ {float(row_data.get('total', 0.0)):,.2f}",
+            row_data.get("username", ""),
+            billing_status_label(status),
+            row_data.get("auditoria_asignada_a") or "",
             f"{int(row_data.get('auditoria_antiguedad_dias') or 0)} días",
             f"{audit_risk_label(row_data.get('auditoria_riesgo', 0))} ({int(row_data.get('auditoria_riesgo') or 0)})",
-            row_data.get("estado_facturacion_por") or "", row_data.get("estado_facturacion_at") or "",
+            row_data.get("estado_facturacion_por") or "",
+            row_data.get("estado_facturacion_at") or "",
             row_data.get("referencia_facturacion") or "",
             (
                 "Sin vínculo a atención · "
@@ -26100,22 +28594,30 @@ class ReceiptHistoryDialog(QDialog):
                 if row_data.get("review_status") == AUTH_REVIEW_PENDING
                 else ""
             ),
-            row_data.get("numero_autorizacion") or "", pdf_path,
+            row_data.get("numero_autorizacion") or "",
+            pdf_path,
         ]
         foreground, background = receipt_history_palette(
-            status, row_data.get("estado_documento"), bool(getattr(self.main_window, "is_dark_mode", False)),
+            status,
+            row_data.get("estado_documento"),
+            bool(getattr(self.main_window, "is_dark_mode", False)),
         )
         for column, value in enumerate(values):
             item = QTableWidgetItem(str(value))
             item.setToolTip(str(value))
-            item.setForeground(QColor(foreground)); item.setBackground(QColor(background))
+            item.setForeground(QColor(foreground))
+            item.setBackground(QColor(background))
             if column in (9, 16, 12):
-                font = item.font(); font.setBold(True); item.setFont(font)
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
             if column == 7:
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             elif column in (0, 1, 3, 4, 5, 11, 14):
                 item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, column, item)
+        if hasattr(self, "history_workspace"):
+            self.history_workspace.row_added(row)
 
     def _history_filter_values(self):
         document_value = self.document_edit.text()
@@ -26127,6 +28629,12 @@ class ReceiptHistoryDialog(QDialog):
         if ars.casefold() == "todas las ars":
             ars = ""
         return {
+            "sort_order": self.history_workspace.sort
+            if hasattr(self, "history_workspace")
+            else "recent",
+            "flow_filter": self.history_workspace.flow
+            if hasattr(self, "history_workspace")
+            else "all",
             "patient_or_receipt": self.search_edit.text(),
             "nss": document_value if document_type == "nss" else "",
             "cedula": document_value if document_type == "cedula" else "",
@@ -26174,16 +28682,12 @@ class ReceiptHistoryDialog(QDialog):
         if self._is_high_history_role():
             if errors.get("metrics"):
                 self.billing_summary.setText("VALIDACIÓN\nNo disponible")
-                self.billing_totals_summary.setText(
-                    "FACTURACIÓN\nNo disponible"
-                )
+                self.billing_totals_summary.setText("FACTURACIÓN\nNo disponible")
                 self.historical_summary.setText("HISTÓRICO\nNo disponible")
                 self.audit_queue_summary.setText(
                     "No se pudo actualizar la cola de auditoría."
                 )
-                write_runtime_log(
-                    "Historial de recibos: métricas no disponibles"
-                )
+                write_runtime_log("Historial de recibos: métricas no disponibles")
             else:
                 summary = payload.get("summary") or {}
                 pending = summary.get(BILLING_PENDING, {})
@@ -26216,7 +28720,11 @@ class ReceiptHistoryDialog(QDialog):
                 )
         options = payload.get("filters")
         if options:
-            selected_ars = self.ars_combo.currentText() if self.ars_combo.currentIndex() > 0 else ""
+            selected_ars = (
+                self.ars_combo.currentText()
+                if self.ars_combo.currentIndex() > 0
+                else ""
+            )
             self._loading_filters = True
             try:
                 self.user_filter.set_values(
@@ -26233,9 +28741,9 @@ class ReceiptHistoryDialog(QDialog):
                 self._loading_filters = False
             self._update_filter_summary()
         elif errors.get("filters"):
-            write_runtime_log(
-                "Historial de recibos: filtros no disponibles"
-            )
+            write_runtime_log("Historial de recibos: filtros no disponibles")
+        if hasattr(self, "history_workspace"):
+            self.history_workspace.metrics_loaded(payload)
 
     def _on_history_metrics_failed(self, generation, message):
         if generation == self._query_generation:
@@ -26366,6 +28874,11 @@ class ReceiptHistoryDialog(QDialog):
         self._receipt_document_worker = None
         if worker is not None:
             worker.deleteLater()
+
+    def edit_selected_authorization(self):
+        from receipt_authorization_dialog import open_receipt_authorization
+
+        open_receipt_authorization(self, sys.modules[__name__])
 
     def edit_selected_receipt(self):
         row = self.table.currentRow()
@@ -26663,9 +29176,25 @@ class LegacyReportsDialog(QDialog):
         )
         return source_table, source_key_value, os.path.basename(stored_path)
 
+    @Slot(str)
     def _report_document_open_ready(self, path: str):
-        if not open_file_path(path):
-            QMessageBox.warning(self, "Reportes", "Windows no pudo abrir el documento.")
+        try:
+            preview = ComparisonPdfDialog(
+                path,
+                self,
+                dialog_title="Reporte histórico",
+                detail_text="Reporte guardado. Puede revisarlo, imprimirlo o guardar una copia.",
+            )
+            self._report_preview_dialog = preview
+            preview.setAttribute(Qt.WA_DeleteOnClose)
+            preview.setWindowModality(Qt.WindowModal)
+            preview.show()
+            preview.raise_()
+            preview.activateWindow()
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Reportes", f"No se pudo abrir el reporte:\n{exc}"
+            )
 
     def _report_document_open_failed(self, message: str):
         QMessageBox.warning(self, "Reportes", str(message))
@@ -26770,6 +29299,14 @@ class LegacyReportsDialog(QDialog):
             QMessageBox.warning(self, "Reportes", "No se pudo identificar el reporte seleccionado.")
             return
 
+        if not is_administrator(self.current_user):
+            QMessageBox.information(
+                self,
+                "Reportes",
+                "Solo un administrador puede eliminar reportes del historial.",
+            )
+            return
+
         confirm = QMessageBox.question(
             self,
             "Eliminar reporte",
@@ -26781,7 +29318,9 @@ class LegacyReportsDialog(QDialog):
             return
 
         try:
-            delete_report_record(source_table, record_id, filepath)
+            delete_report_record(
+                source_table, record_id, filepath, actor=self.current_user
+            )
             log_action(self.current_user["username"], "Eliminar reporte", f"{report_type} | {os.path.basename(filepath)}")
             FloatingToast("✅ Reporte eliminado", self).show()
             self.load_rows()
@@ -26884,53 +29423,33 @@ class ReportsDialog(LegacyReportsDialog):
         QDialog.__init__(self, parent)
         self.setObjectName("ReportsDialog")
         self.current_user = current_user
+        self._report_document_worker = None
+        self._report_document_export_worker = None
         self.panel_access = is_administrator(current_user)
         self.dashboard_data = None
         self._dashboard_snapshot_record_id = None
         self._dashboard_worker = None
         self._dashboard_export_worker = None
         self._report_generation_in_progress = False
-        self._reports_tab_pages = []
         self._reports_hint_labels = []
         self._dashboard_state_kind = "info"
         self.setWindowTitle("Centro de Reportes y Estadísticas")
-        self.setMinimumSize(860, 680)
-        self.resize(1320, 880)
+        fit_admin_dialog(self, (1370, 860))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(12)
 
-        header = QWidget()
-        header.setObjectName("ReportsHeaderCard")
-        self.reports_header = header
-        header.setStyleSheet(
-            "QWidget { background: #123F83; border-radius: 12px; } "
-            "QLabel { color: white; background: transparent; }"
-        )
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(22, 15, 22, 15)
-        header_icon = QLabel()
-        header_icon.setObjectName("ModernHeaderIcon")
-        header_icon.setAlignment(Qt.AlignCenter)
-        header_icon.setPixmap(
-            self.style().standardIcon(QStyle.SP_FileDialogDetailedView).pixmap(27, 27)
-        )
-        header_text = QVBoxLayout()
-        title = QLabel("CENTRO DE REPORTES Y ESTADÍSTICAS")
-        title.setObjectName("ReportsHeaderTitle")
-        subtitle = QLabel("Análisis por fecha real de generación del recibo")
-        subtitle.setObjectName("ReportsHeaderSubtitle")
-        header_text.addWidget(title)
-        header_text.addWidget(subtitle)
-        header_layout.addWidget(header_icon)
-        header_layout.addLayout(header_text, 1)
         self.btn_logout = None
         close_top = QPushButton("Cerrar")
         close_top.clicked.connect(self.close)
         set_button_role(close_top, "neutral")
-        header_layout.addWidget(close_top)
-        root.addWidget(header)
+        self.reports_header = admin_heading(
+            "Centro de reportes y estadísticas",
+            "Analiza un período, genera un PDF o recupera un reporte guardado.",
+            close_top,
+        )
+        root.addWidget(self.reports_header)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("ReportsMainTabs")
@@ -26981,27 +29500,19 @@ class ReportsDialog(LegacyReportsDialog):
         )
         self.setStyleSheet(
             get_stylesheet(bool(is_dark)) + modern_module_stylesheet(bool(is_dark))
+            + admin_styles(bool(is_dark))
         )
         self.tabs.setStyleSheet(
             f"QTabWidget#ReportsMainTabs::pane {{ background: {surface}; "
             f"border: 1px solid {border}; border-radius: 7px; }} "
-            f"QTabWidget#ReportsMainTabs QTabBar::tab {{ min-width: 190px; "
-            f"padding: 11px 18px; font-weight: 800; color: {text}; "
+            f"QTabWidget#ReportsMainTabs QTabBar::tab {{ min-width: 112px; "
+            f"padding: 9px 14px; font-weight: 800; color: {text}; "
             f"background: {alt}; border: 1px solid {border}; }} "
             f"QTabWidget#ReportsMainTabs QTabBar::tab:hover {{ background: {theme['sel_bg']}; "
             f"color: {theme['sel_text']}; }} "
             f"QTabWidget#ReportsMainTabs QTabBar::tab:selected {{ background: {surface}; "
             f"color: {title}; border-bottom: 3px solid {title}; }}"
         )
-        self.reports_header.setStyleSheet(
-            f"QWidget#ReportsHeaderCard {{ background: {surface}; border: 1px solid {border}; "
-            "border-radius: 11px; } "
-            f"QLabel#ReportsHeaderTitle {{ color: {title}; font-size: 18pt; font-weight: 900; "
-            "background: transparent; } "
-            f"QLabel#ReportsHeaderSubtitle {{ color: {muted}; font-size: 10.5pt; background: transparent; }}"
-        )
-        for page in self._reports_tab_pages:
-            page.setStyleSheet(f"background: {surface}; color: {text};")
         if hasattr(self, "dashboard_scroll"):
             self.dashboard_scroll.setStyleSheet(
                 f"QScrollArea {{ background: {surface}; border: none; }} "
@@ -27101,7 +29612,6 @@ class ReportsDialog(LegacyReportsDialog):
         if not self._ensure_panel_access(show_message=False):
             return
         tab = QWidget()
-        self._reports_tab_pages.append(tab)
         outer = QVBoxLayout(tab)
         outer.setContentsMargins(4, 10, 4, 4)
 
@@ -27119,14 +29629,14 @@ class ReportsDialog(LegacyReportsDialog):
 
         self._updating_dashboard_dates = False
 
-        self.dashboard_period_box = QGroupBox("1. Seleccione el período")
+        self.dashboard_period_box = QGroupBox("Período de consulta")
         self.dashboard_period_box.setObjectName("ModernCard")
         self.dashboard_period_layout = QGridLayout(self.dashboard_period_box)
         self.dashboard_period_selector = PeriodSelectorWidget()
         self.dashboard_period_layout.addWidget(self.dashboard_period_selector, 0, 0)
         self.dashboard_period_fields = []
 
-        self.dashboard_main_box = QGroupBox("2. ¿Qué información desea analizar?")
+        self.dashboard_main_box = QGroupBox("Criterios de análisis")
         self.dashboard_main_box.setObjectName("ModernCard")
         self.dashboard_main_layout = QGridLayout(self.dashboard_main_box)
         self.dashboard_ars = MultiSelectFilter(
@@ -27249,17 +29759,33 @@ class ReportsDialog(LegacyReportsDialog):
                 field.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
                 field.setMinimumContentsLength(12)
         self._arrange_dashboard_filters(False)
-        layout.addWidget(self.dashboard_period_box)
-        layout.addWidget(self.dashboard_main_box)
-        layout.addWidget(self.dashboard_advanced_box)
-
         self.dashboard_filter_summary = QLabel()
         self.dashboard_filter_summary.setWordWrap(True)
         self.dashboard_filter_summary.setStyleSheet(
             "background: #EDF4FD; color: #24415F; border: 1px solid #C4D7EF; "
             "border-radius: 9px; padding: 9px 13px; font-weight: 700;"
         )
-        layout.addWidget(self.dashboard_filter_summary)
+        self.btn_dashboard_filters = QPushButton("Editar filtros")
+        set_button_role(
+            self.btn_dashboard_filters,
+            "secondary",
+            is_dark=bool(getattr(self.parent(), "is_dark_mode", False)),
+        )
+        self.btn_dashboard_filters.setCheckable(True)
+        self.btn_dashboard_filters.setAutoDefault(False)
+        filter_bar = QHBoxLayout()
+        filter_bar.addWidget(self.dashboard_filter_summary, 1)
+        filter_bar.addWidget(self.btn_dashboard_filters)
+        layout.addLayout(filter_bar)
+        self.dashboard_filter_options = QWidget()
+        options = QVBoxLayout(self.dashboard_filter_options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.addWidget(self.dashboard_period_box)
+        options.addWidget(self.dashboard_main_box)
+        options.addWidget(self.dashboard_advanced_box)
+        self.dashboard_filter_options.hide()
+        self.btn_dashboard_filters.toggled.connect(self._show_dashboard_filters)
+        layout.addWidget(self.dashboard_filter_options)
         layout.addWidget(self.dashboard_actions_widget)
 
         self.dashboard_status = QLabel("Preparando estadísticas...")
@@ -27304,6 +29830,7 @@ class ReportsDialog(LegacyReportsDialog):
         self.dashboard_evolution_layout.setSpacing(8)
         self.dashboard_comparison_page_layout = QVBoxLayout(self.dashboard_comparison_page)
         self.dashboard_detail_layout = QVBoxLayout(self.dashboard_detail_page)
+        self._add_dashboard_section_titles()
         self.dashboard_summary_tab_index = self.dashboard_results_tabs.addTab(
             self.dashboard_summary_page, "Resumen"
         )
@@ -27347,7 +29874,7 @@ class ReportsDialog(LegacyReportsDialog):
         )
         shift_layout.addWidget(self.shift_summary_text)
         self.shift_summary_table = QTableWidget(0, 5)
-        self.shift_summary_table.setObjectName("ModernDataTable")
+        admin_table(self.shift_summary_table, {}, stretch=0)
         self.shift_summary_table.setHorizontalHeaderLabels(
             ["ARS", "Admitidos", "Facturados", "Pendientes", "Requieren corrección"]
         )
@@ -27374,7 +29901,7 @@ class ReportsDialog(LegacyReportsDialog):
         comparison_panel_layout.addWidget(self.dashboard_comparison_periods)
 
         self.dashboard_comparison_table = QTableWidget(0, 5)
-        self.dashboard_comparison_table.setObjectName("ModernDataTable")
+        admin_table(self.dashboard_comparison_table, {}, stretch=0)
         self.dashboard_comparison_table.setHorizontalHeaderLabels(
             ["Indicador", "Actual", "Anterior", "Diferencia", "Variación"]
         )
@@ -27393,7 +29920,7 @@ class ReportsDialog(LegacyReportsDialog):
         self.dashboard_categories_comparison_box = categories_comparison_box
         categories_comparison_layout = QVBoxLayout(categories_comparison_box)
         self.dashboard_categories_comparison = QTableWidget(0, 2)
-        self.dashboard_categories_comparison.setObjectName("ModernDataTable")
+        admin_table(self.dashboard_categories_comparison, {}, stretch=0)
         self.dashboard_categories_comparison.setHorizontalHeaderLabels(["Categoría", "Variación"])
         self.dashboard_categories_comparison.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.dashboard_categories_comparison.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -27491,11 +30018,11 @@ class ReportsDialog(LegacyReportsDialog):
         self.dashboard_distribution_layout.addLayout(charts)
         self.dashboard_evolution_layout.addWidget(line_box, 1)
 
-        table_box = QGroupBox("Tabla resumen de los datos mostrados")
+        table_box = QGroupBox("Resultados por ARS")
         self.dashboard_table_box = table_box
         table_layout = QVBoxLayout(table_box)
         self.dashboard_table = QTableWidget(0, 6)
-        self.dashboard_table.setObjectName("ModernDataTable")
+        admin_table(self.dashboard_table, {0: 190, 1: 130, 2: 75, 3: 98, 4: 98, 5: 130}, stretch=0)
         self.dashboard_table.setHorizontalHeaderLabels(
             ["ARS", "Total emitido", "Recibos", "% del dinero", "% de recibos", "Promedio / recibo"]
         )
@@ -27541,6 +30068,43 @@ class ReportsDialog(LegacyReportsDialog):
         self.btn_print_comparison.clicked.connect(self.print_dashboard_comparison)
         self.update_dashboard_period(refresh=False)
 
+    def _show_dashboard_filters(self, visible):
+        self.dashboard_filter_options.setVisible(visible)
+        self.btn_dashboard_filters.setText(
+            "Ocultar filtros" if visible else "Editar filtros"
+        )
+
+    def _add_dashboard_section_titles(self):
+        for section, heading, hint in (
+            (
+                self.dashboard_summary_layout,
+                "Indicadores del período",
+                "Totales de la consulta y seguimiento del turno.",
+            ),
+            (
+                self.dashboard_distribution_layout,
+                "Composición del total",
+                "Consulta la participación por categoría, ARS y cobertura.",
+            ),
+            (
+                self.dashboard_evolution_layout,
+                "Tendencia del período",
+                "Cambia el indicador para explorar la serie.",
+            ),
+            (
+                self.dashboard_comparison_page_layout,
+                "Variación entre períodos",
+                "Revisa el cambio por indicador y por categoría.",
+            ),
+            (
+                self.dashboard_detail_layout,
+                "Detalle por aseguradora",
+                "Consulta montos, cantidad de recibos y participación.",
+            ),
+        ):
+            section.addWidget(admin_label(heading, "Section"))
+            section.addWidget(admin_label(hint))
+
     def _create_kpi_card(self, grid, column, title, initial, color):
         card = QWidget()
         card.setStyleSheet(
@@ -27570,17 +30134,20 @@ class ReportsDialog(LegacyReportsDialog):
         self.dashboard_actions_layout.removeWidget(self.dashboard_action_docs_label)
         for column in range(7):
             self.dashboard_actions_layout.setColumnStretch(column, 0)
+        self.dashboard_action_query_label.setVisible(not compact)
+        self.dashboard_action_docs_label.setVisible(not compact)
         if compact:
-            self.dashboard_actions_layout.addWidget(self.dashboard_action_query_label, 0, 0, 1, 2)
-            self.dashboard_actions_layout.addWidget(self.btn_dashboard_refresh, 1, 0)
-            self.dashboard_actions_layout.addWidget(self.btn_dashboard_compare, 1, 1)
-            self.dashboard_actions_layout.addWidget(self.btn_dashboard_clear, 2, 0, 1, 2)
-            self.dashboard_actions_layout.addWidget(self.dashboard_action_docs_label, 3, 0, 1, 2)
-            self.dashboard_actions_layout.addWidget(self.btn_print_comparison, 4, 0, 1, 2)
-            self.dashboard_actions_layout.addWidget(self.btn_dashboard_export, 5, 0, 1, 2)
-            self.dashboard_actions_layout.addWidget(self.dashboard_compare_summary, 6, 0, 1, 2)
-            self.dashboard_actions_layout.setColumnStretch(0, 1)
-            self.dashboard_actions_layout.setColumnStretch(1, 1)
+            self.dashboard_actions_layout.addWidget(self.btn_dashboard_refresh, 0, 0)
+            self.dashboard_actions_layout.addWidget(self.btn_dashboard_compare, 0, 1)
+            self.dashboard_actions_layout.addWidget(self.btn_dashboard_clear, 0, 2)
+            self.dashboard_actions_layout.addWidget(
+                self.btn_print_comparison, 1, 0, 1, 2, Qt.AlignLeft
+            )
+            self.dashboard_actions_layout.addWidget(self.btn_dashboard_export, 1, 2)
+            self.dashboard_actions_layout.addWidget(
+                self.dashboard_compare_summary, 2, 0, 1, 4
+            )
+            self.dashboard_actions_layout.setColumnStretch(3, 1)
         else:
             self.dashboard_actions_layout.addWidget(self.dashboard_action_query_label, 0, 0, 1, 3)
             self.dashboard_actions_layout.addWidget(self.dashboard_action_docs_label, 0, 4, 1, 3)
@@ -27630,19 +30197,16 @@ class ReportsDialog(LegacyReportsDialog):
 
     def _build_generation_tab(self):
         tab = QWidget()
-        self._reports_tab_pages.append(tab)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(10, 14, 10, 10)
-        intro = QLabel(
-            "Genera documentos oficiales con una base financiera explícita. Por defecto solo se "
-            "incluyen recibos confirmados como facturados y se usa su fecha de validación."
+        intro = admin_label(
+            "Elige el período y revisa el resumen antes de generar el documento.",
+            "Section",
         )
-        intro.setWordWrap(True)
         self.report_intro = intro
-        intro.setStyleSheet("background: #EDF4FD; padding: 13px; border-radius: 9px; color: #24415F;")
         layout.addWidget(intro)
 
-        config_box = QGroupBox("Configuración del reporte PDF")
+        config_box = QGroupBox("Período y alcance")
         config_box.setObjectName("ModernCard")
         cfg = QGridLayout(config_box)
         self.report_period_selector = PeriodSelectorWidget()
@@ -27661,8 +30225,8 @@ class ReportsDialog(LegacyReportsDialog):
         self.btn_generate.setMinimumHeight(44)
         set_button_role(self.btn_generate, "report")
         report_filter_hint = QLabel(
-            "Abre cada filtro para incluir o excluir varias opciones. Los cambios se confirmarán "
-            "solo al pulsar Aplicar filtro."
+            "Aplica la selección dentro de cada filtro de ARS o facturadores. "
+            "El análisis elegido determina qué recibos y fechas usa el PDF."
         )
         report_filter_hint.setWordWrap(True)
         self.report_filter_hint = report_filter_hint
@@ -27670,28 +30234,37 @@ class ReportsDialog(LegacyReportsDialog):
             "background: #F7FAFE; color: #52657A; border-radius: 7px; padding: 8px 10px;"
         )
 
-        cfg.addWidget(self.report_period_selector, 0, 0, 1, 4)
-        cfg.addWidget(QLabel("Tipo de análisis:"), 1, 0)
-        cfg.addWidget(self.report_analysis, 1, 1, 1, 3)
-        cfg.addWidget(QLabel("ARS:"), 2, 0)
-        cfg.addWidget(self.ars_filter, 2, 1)
-        cfg.addWidget(QLabel("Facturador:"), 2, 2)
-        cfg.addWidget(self.user_filter, 2, 3)
-        cfg.addWidget(QLabel("Cobertura:"), 3, 0)
-        cfg.addWidget(self.report_coverage, 3, 1, 1, 3)
-        cfg.addWidget(report_filter_hint, 4, 0, 1, 4)
-        cfg.addWidget(self.btn_generate, 5, 0, 1, 4)
-        layout.addWidget(config_box)
+        cfg.addWidget(self.report_period_selector, 0, 0, 1, 2)
+        for index, (caption, control) in enumerate(
+            (
+                ("Tipo de análisis", self.report_analysis),
+                ("Cobertura", self.report_coverage),
+                ("ARS", self.ars_filter),
+                ("Facturadores", self.user_filter),
+            )
+        ):
+            row, column = divmod(index, 2)
+            label = QLabel(caption)
+            label.setBuddy(control)
+            cfg.addWidget(label, 1 + row * 2, column)
+            cfg.addWidget(control, 2 + row * 2, column)
+            cfg.setColumnStretch(column, 1)
+        cfg.addWidget(report_filter_hint, 5, 0, 1, 2)
+        cfg.setRowStretch(6, 1)
 
         preview = QGroupBox("Resumen antes de generar")
         preview.setObjectName("ModernCard")
         preview_layout = QVBoxLayout(preview)
-        self.report_preview = QLabel()
-        self.report_preview.setWordWrap(True)
-        self.report_preview.setStyleSheet("font-size: 11pt; padding: 12px; color: #31475F;")
+        self.report_preview = admin_label()
         preview_layout.addWidget(self.report_preview)
-        layout.addWidget(preview)
-        layout.addStretch(1)
+        preview_layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setObjectName("AdminScroll")
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(AdminSplit(config_box, preview))
+        layout.addWidget(scroll, 1)
+        layout.addWidget(self.btn_generate, 0, Qt.AlignRight)
         self.tabs.addTab(tab, "Generar reporte PDF")
 
         self.report_period_selector.periodChanged.connect(self.update_report_preview)
@@ -27704,7 +30277,6 @@ class ReportsDialog(LegacyReportsDialog):
 
     def _build_history_tab(self):
         tab = QWidget()
-        self._reports_tab_pages.append(tab)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(10, 14, 10, 10)
         tools_card = QWidget()
@@ -27712,41 +30284,43 @@ class ReportsDialog(LegacyReportsDialog):
         tools = QHBoxLayout(tools_card)
         tools.setContentsMargins(12, 9, 12, 9)
         self.search_edit = QLineEdit()
-        self.search_edit.setObjectName("ModernSearch")
+        self.search_edit.setObjectName("AdminSearch")
         self.search_edit.setPlaceholderText("Buscar por tipo, fecha, usuario o archivo...")
-        self.history_count = QLabel("0 reportes")
-        self.history_count.setStyleSheet("font-weight: 800; color: #123F83;")
+        self.search_edit.setClearButtonEnabled(True)
+        search_label = QLabel("Buscar reporte")
+        search_label.setBuddy(self.search_edit)
+        self.history_count = admin_label("0 reportes", "Status")
         self.btn_history_refresh = QPushButton("Actualizar")
         set_button_role(self.btn_history_refresh, "neutral")
+        tools.addWidget(search_label)
         tools.addWidget(self.search_edit, 1)
         tools.addWidget(self.history_count)
         tools.addWidget(self.btn_history_refresh)
         layout.addWidget(tools_card)
 
         self.table = QTableWidget(0, 11)
-        self.table.setObjectName("ModernDataTable")
         self.table.setHorizontalHeaderLabels(
             ["Tipo", "Desde", "Hasta", "Generado el", "Por", "Archivo", "JSON", "ID", "Tabla",
              "Período actual", "Comparado con"]
         )
-        for column in (5, 6, 7, 8):
-            self.table.setColumnHidden(column, True)
+        admin_table(
+            self.table,
+            {0: 116, 3: 150, 4: 142, 9: 245},
+            stretch=9,
+            hidden=(1, 2, 5, 6, 7, 8, 10),
+        )
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Interactive)
         header.moveSection(header.visualIndex(9), 1)
-        header.moveSection(header.visualIndex(10), 2)
-        header.setSectionResizeMode(9, QHeaderView.Stretch)
-        header.setSectionResizeMode(10, QHeaderView.Stretch)
-        self.table.setColumnWidth(0, 125)
-        self.table.setColumnWidth(1, 100)
-        self.table.setColumnWidth(2, 100)
-        self.table.setColumnWidth(3, 135)
-        self.table.setColumnWidth(4, 130)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        layout.addWidget(self.table, 1)
+        self.report_inspector = RecordInspector(
+            self.table,
+            "Ficha del reporte",
+            "Selecciona un reporte para consultar su período.",
+            columns=(9, 10, 0, 1, 2, 3, 4),
+        )
+        layout.addWidget(AdminSplit(self.table, self.report_inspector), 1)
 
         buttons_card = QWidget()
         buttons_card.setObjectName("ModernActionBar")
@@ -27781,6 +30355,19 @@ class ReportsDialog(LegacyReportsDialog):
         self.table.itemDoubleClicked.connect(self.open_selected)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_context_menu)
+        self.table.itemSelectionChanged.connect(self._update_report_history_actions)
+        self._update_report_history_actions()
+
+    def _update_report_history_actions(self):
+        enabled = selected_table_row(self.table) is not None
+        for button in (
+            self.btn_open,
+            self.btn_history_save,
+            self.btn_history_xlsx,
+            self.btn_history_print,
+            self.btn_delete,
+        ):
+            button.setEnabled(enabled)
 
     def update_dashboard_period(self, _definition=None, refresh=True):
         self._update_dashboard_compare_summary()
@@ -28348,12 +30935,9 @@ class ReportsDialog(LegacyReportsDialog):
         self._arrange_dashboard_filters(compact)
         for card in self.dashboard_kpi_cards:
             self.dashboard_kpi_layout.removeWidget(card)
-        if compact:
-            for row, card in enumerate(self.dashboard_kpi_cards):
-                self.dashboard_kpi_layout.addWidget(card, row, 0)
-        else:
-            for column, card in enumerate(self.dashboard_kpi_cards):
-                self.dashboard_kpi_layout.addWidget(card, 0, column)
+        for index, card in enumerate(self.dashboard_kpi_cards):
+            row, column = divmod(index, 2 if compact else 4)
+            self.dashboard_kpi_layout.addWidget(card, row, column)
         self._arrange_dashboard_charts()
 
     def shutdown_for_logout(self):
@@ -28459,7 +31043,14 @@ class ReportsDialog(LegacyReportsDialog):
             self._report_generation_in_progress = False
 
     def load_rows(self):
-        super().load_rows()
+        try:
+            super().load_rows()
+        except Exception as exc:
+            self.history_count.setText(
+                "No se pudo cargar el historial. Pulsa Actualizar."
+            )
+            write_runtime_log(f"Historial de reportes error={type(exc).__name__}")
+            return
         for row in range(self.table.rowCount()):
             raw_type = self.table.item(row, 0).text() if self.table.item(row, 0) else "Reporte PDF"
             raw_json = self.table.item(row, 6).text() if self.table.item(row, 6) else "{}"
@@ -28484,8 +31075,7 @@ class ReportsDialog(LegacyReportsDialog):
             self.table.setItem(row, 9, current_item)
             self.table.setItem(row, 10, compared_item)
             self.table.setRowHeight(row, 34)
-        if hasattr(self, "history_count"):
-            self.history_count.setText(f"{self.table.rowCount():,} reportes")
+        self.filter_history(self.search_edit.text())
 
     def _selected_report_path(self, action="open"):
         row = self.table.currentRow()
@@ -28550,15 +31140,7 @@ class ReportsDialog(LegacyReportsDialog):
         )
 
     def _show_prepared_report_print(self, path: str):
-        ComparisonPdfDialog(
-            path,
-            self,
-            dialog_title="Reporte listo para revisar",
-            detail_text=(
-                "Verifica el documento antes de imprimir. También puedes guardar una copia "
-                "en otra ubicación."
-            ),
-        ).exec()
+        self._report_document_open_ready(path)
 
     def _render_selected_report_async(self, action: str, ready_handler):
         row = self.table.currentRow()
@@ -28601,7 +31183,13 @@ class ReportsDialog(LegacyReportsDialog):
     def filter_history(self, text):
         filter_table_widget(self.table, text)
         visible = sum(not self.table.isRowHidden(row) for row in range(self.table.rowCount()))
-        self.history_count.setText(f"{visible:,} de {self.table.rowCount():,} reportes")
+        self.history_count.setText(
+            f"{visible:,} de {self.table.rowCount():,} reportes"
+            if visible
+            else "No hay reportes que coincidan."
+        )
+        self.report_inspector.refresh()
+        self._update_report_history_actions()
 
     def export_dashboard_excel(self):
         if not self._ensure_panel_access() or not self.dashboard_data:
@@ -28822,48 +31410,6 @@ class HonorarioSelectorDialog(QDialog):
     def values(self):
         return [self.selected_item] if self.selected_item else []
 
-class MascarillaSelectorDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Seleccionar mascarilla para nebulizar")
-        self.setFixedSize(420, 300)
-        self.selected_name = None
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 18, 18, 18)
-        root.setSpacing(10)
-        lbl = QLabel("Se detectó \"nebulizar con\". Selecciona la mascarilla a agregar:")
-        lbl.setWordWrap(True)
-        lbl.setStyleSheet("font-weight: bold; font-size: 11pt;")
-        root.addWidget(lbl)
-        self.list_widget = QListWidget()
-        self.list_widget.setAlternatingRowColors(True)
-        self.list_widget.setStyleSheet("QListWidget::item { padding: 10px; } QListWidget::item:selected { background-color: #1565c0; color: #ffffff; }")
-        root.addWidget(self.list_widget, 1)
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.button(QDialogButtonBox.Ok).setText("Agregar")
-        btns.button(QDialogButtonBox.Cancel).setText("Omitir")
-        btns.accepted.connect(self._accept)
-        btns.rejected.connect(self.reject)
-        root.addWidget(btns)
-        for btn in btns.buttons():
-            set_button_role(btn, "success" if btn is btns.button(QDialogButtonBox.Ok) else "neutral")
-        self.list_widget.itemDoubleClicked.connect(self._accept)
-
-    def load_items(self, items: dict):
-        self.list_widget.clear()
-        for n, p in sorted(items.items(), key=lambda x: x[0]):
-            it = QListWidgetItem(f"{n}\n${p:,.2f}")
-            it.setData(Qt.UserRole, n)
-            font = it.font(); font.setPointSize(10); it.setFont(font)
-            self.list_widget.addItem(it)
-        if self.list_widget.count() > 0:
-            self.list_widget.setCurrentRow(0)
-
-    def _accept(self):
-        item = self.list_widget.currentItem()
-        if item:
-            self.selected_name = item.data(Qt.UserRole)
-        self.accept()
 
 class IdleEventFilter(QObject):
     activity = Signal()
@@ -29034,8 +31580,17 @@ def billing_readiness_presentation(
     authorization: str,
     privileged_unlinked: bool,
     low_height: bool = False,
+    editing: bool = False,
 ) -> tuple[str, bool, str]:
     """Fuente Ãºnica del estado visual de validaciÃ³n y auditorÃ­a."""
+    if editing:
+        has_authorization = bool(str(authorization or "").strip())
+        return (
+            "ready" if has_authorization else "validated",
+            has_authorization,
+            "EDICIÓN · Autorización registrada; sujeta a auditoría."
+            if has_authorization else "EDICIÓN · Sin autorización registrada.",
+        )
     ready_for_audit = billing_is_ready_for_audit(
         patient_validated=patient_validated,
         authorization=authorization,
@@ -29367,6 +31922,7 @@ class EmergencyWorkspacePage(QWidget):
     """Admisión V15 dentro de la aplicación y sesión principales."""
 
     attention_selected = Signal(object)
+    billing_requested = Signal(object)
     projection_changed = Signal(object)
     shift_changed = Signal(object)
     shift_closure_ready = Signal(str, int)
@@ -29416,6 +31972,7 @@ class EmergencyWorkspacePage(QWidget):
                 device_id=device_id,
                 device_name=device_name,
                 current_shift=bootstrap_shift,
+                prepare_central_schema=prepare_database_schema,
                 configuration={
                     "bootstrap_operational_snapshot": bootstrap_snapshot,
                     "central_schema_ready": not CENTRAL_OFFLINE_BOOT,
@@ -29434,6 +31991,9 @@ class EmergencyWorkspacePage(QWidget):
                 force_logout_callback=self._force_logout_from_hybrid,
             )
             self.admission_controller = None
+            self.admission_context.event_bus.billing_requested.connect(
+                self.billing_requested.emit
+            )
             self._v15_factory = AdmissionV15Factory(
                 self.admission_context,
                 # SessionHealthWorker owns the central heartbeat. V15 only
@@ -29502,6 +32062,11 @@ class EmergencyWorkspacePage(QWidget):
                 "CONSTRUCCION_OK AdmissionWidget V15 insertado en Emergencias"
             )
         layout.addWidget(self.full_page, 1)
+        self._closure_recovery_timer = QTimer(self)
+        self._closure_recovery_timer.timeout.connect(self._recover_committed_closures)
+        self._closure_recovery_timer.start(30000)
+        QTimer.singleShot(0, self._recover_committed_closures)
+
 
     def _prime_bridge_cursor(self):
         try:
@@ -29534,80 +32099,65 @@ class EmergencyWorkspacePage(QWidget):
         except Exception as exc:
             write_runtime_log(f"Admisión nativa · cierre de turno: {exc}")
 
+    def _recover_committed_closures(self):
+        from billing_closure_recovery import can_recover_closures
+
+        page = getattr(self, "full_page", None)
+        runtime = getattr(page, "_hybrid_runtime", None)
+        state = dict(runtime.state() if runtime is not None else {})
+        if (getattr(self, "_closure_recovery_busy", False)
+                or not can_recover_closures(state)):
+            return
+        coordinator = getattr(page, "_hybrid_coordinator", None)
+        if coordinator is None:
+            return
+        self._closure_recovery_busy = True
+        coordinator.submit_background(
+            self._prepare_committed_closures,
+            self._finish_committed_closures,
+            self._failed_committed_closures,
+        )
+
+    def _prepare_committed_closures(self):
+        from billing_closure_recovery import (
+            pending_central_closures,
+            closure_from_interval,
+            closed_turn_attentions,
+        )
+
+        with db_connect() as connection:
+            pending = pending_central_closures(connection)
+        results = []
+        for row in pending:
+            try:
+                event = closure_from_interval(dict(row))
+                snapshot_created = False
+                if row["needs_snapshot"]:
+                    with db_connect() as connection:
+                        attentions = closed_turn_attentions(connection, event)
+                    snapshot = capture_shift_closure_snapshot(event, attentions)
+                    snapshot_created = snapshot["snapshot_created"]
+                results.append((event.source_instance_id, event.turn_id, snapshot_created))
+            except Exception as exc:
+                write_runtime_log(
+                    f"Recuperación de cierre individual pendiente: {type(exc).__name__}"
+                )
+        return results
+
+    def _finish_committed_closures(self, results):
+        self._closure_recovery_busy = False
+        for source, turn, _snapshot_created in results:
+            self.shift_closure_ready.emit(source, turn)
+        if any(snapshot_created for _, _, snapshot_created in results):
+            self.projection_changed.emit({"event_type": "closures_recovered"})
+
+    def _failed_committed_closures(self, code):
+        self._closure_recovery_busy = False
+        write_runtime_log(f"Recuperación del cierre pendiente: {code}")
+
     @Slot(str, int)
     def _handle_v15_shift_closed(self, source_instance_id: str, turn_id: int):
-        """Encola el snapshot post-commit sin bloquear el hilo de la interfaz."""
-        state = dict(
-            (self.admission_context.configuration or {}).get("admission_hybrid")
-            or {}
-        )
-        if not state:
-            runtime = getattr(self.full_page, "_hybrid_runtime", None)
-            state = dict(runtime.state() if runtime is not None else {})
-        if (
-            str(state.get("role") or "").upper() != "PRIMARY"
-            or str(state.get("local_device_id") or "")
-            != str(state.get("primary_device_id") or "")
-        ):
-            return
-        coordinator = getattr(self.full_page, "_hybrid_coordinator", None)
-        if coordinator is None:
-            write_runtime_log(
-                "Cierre V15 post-commit pendiente: coordinador background no disponible"
-            )
-            return
-        coordinator.submit_background(
-            lambda: self._prepare_v15_shift_closure(source_instance_id, turn_id),
-            self._finish_v15_shift_closure,
-            lambda code: write_runtime_log(
-                f"Contrato Admisión V15 · cierre {turn_id}: {code}"
-            ),
-        )
-
-    def _prepare_v15_shift_closure(self, source_instance_id: str, turn_id: int):
-        try:
-            closure = self.bridge_repository.get_shift_closure_by_identity(
-                source_instance_id,
-                int(turn_id),
-            )
-            if closure is None:
-                raise LookupError("No se encontró el cierre durable emitido por V15.")
-            if str(closure.session_id or "") != self.current_session_id:
-                return {"status": "IGNORED_SESSION"}
-            existing = get_shift_closure(
-                closure.source_instance_id,
-                int(closure.turn_id),
-            )
-            if existing and existing.get("snapshot_created_at"):
-                return {"status": "ALREADY_CAPTURED"}
-            attentions = self.bridge_repository.list_turn_attentions(
-                int(closure.turn_id)
-            )
-            sync_admission_projection(attentions)
-            snapshot = capture_shift_closure_snapshot(closure, attentions)
-            return {
-                "status": "CAPTURED" if snapshot.get("snapshot_created") else "UNCHANGED",
-                "source_instance_id": closure.source_instance_id,
-                "turn_id": int(closure.turn_id),
-            }
-        except Exception as exc:
-            raise RuntimeError(
-                f"No se pudo materializar el cierre {int(turn_id)}: {exc}"
-            ) from exc
-
-    @Slot(object)
-    def _finish_v15_shift_closure(self, result):
-        data = dict(result or {})
-        if data.get("status") != "CAPTURED":
-            return
-        source_instance_id = str(data.get("source_instance_id") or "")
-        turn_id = int(data.get("turn_id") or 0)
-        self.shift_closure_ready.emit(source_instance_id, turn_id)
-        self.shift_changed.emit({
-            "source_instance_id": source_instance_id,
-            "turn_id": turn_id,
-            "event_type": "shift_closed",
-        })
+        self._recover_committed_closures()
 
     def refresh_current(self):
         """Schedules non-visual work after the destination page has painted."""
@@ -29797,6 +32347,89 @@ class EmergencyWorkspacePage(QWidget):
         )
 
 
+class HistoricalAdmissionCancellationWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, runtime, global_id, reason, parent=None):
+        super().__init__(parent)
+        self.runtime = runtime
+        self.global_id = global_id
+        self.reason = reason
+
+    def run(self):
+        from billing_historical_cancellation import cancel_pending_inheritance
+
+        try:
+            result = cancel_pending_inheritance(self.runtime, self.global_id, self.reason)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        try:
+            event = dict(result.get("event") or {})
+            if event and self.runtime.store is not None:
+                self.runtime.store.hydrate_remote_events([event])
+        except Exception:
+            result["replica_refresh_pending"] = True
+        self.completed.emit(result)
+
+
+def _historical_cancellation_context(dialog):
+    owner = dialog
+    while owner is not None:
+        workspace = getattr(owner, "emergency_workspace", None)
+        runtime = getattr(getattr(workspace, "full_page", None), "_hybrid_runtime", None)
+        if runtime is not None:
+            return workspace, runtime
+        owner = owner.parent()
+    return None, None
+
+
+def _cancel_historical_admission_from_dialog(dialog, attention, refresh):
+    if not is_administrator(dialog.current_user) or attention is None:
+        return
+    if getattr(dialog, "_cancellation_worker", None) is not None:
+        return
+    global_id = (
+        attention.global_attention_id if isinstance(attention, AdmissionAttention)
+        else attention.get("global_attention_id")
+    )
+    workspace, runtime = _historical_cancellation_context(dialog)
+    if runtime is None or not global_id:
+        QMessageBox.warning(dialog, "Anular heredada", "No hay sesión central o identidad de atención disponible. Actualice Admisión.")
+        return
+    reason, accepted = QInputDialog.getText(dialog, "Anular heredada pendiente", "Motivo de anulación (mínimo 8 caracteres):")
+    if not accepted:
+        return
+    if len(reason.strip()) < 8:
+        QMessageBox.warning(dialog, "Motivo requerido", "Escriba al menos 8 caracteres.")
+        return
+    if QMessageBox.question(
+        dialog, "Confirmar anulación",
+        "Se anulará la atención en Admisión y dejará de estar pendiente en Facturación. "
+        "Se conservará su historial y el motivo. Solo se permite si no tiene recibos ni reservas activas. ¿Continuar?",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+    ) != QMessageBox.Yes:
+        return
+    worker = HistoricalAdmissionCancellationWorker(runtime, str(global_id), reason, dialog)
+    dialog._cancellation_worker = worker
+
+    def completed(result):
+        invalidate_admission_validation_cache()
+        workspace.admission_context.event_bus.history_refresh_requested.emit()
+        refresh()
+        text = "Atención anulada y retirada de pendientes."
+        if result.get("replica_refresh_pending"):
+            text += " La réplica local se actualizará en la siguiente sincronización."
+        QMessageBox.information(dialog, "Anulación confirmada", text)
+
+    worker.completed.connect(completed)
+    worker.failed.connect(lambda message: QMessageBox.warning(dialog, "No se pudo anular", message))
+    worker.finished.connect(lambda: setattr(dialog, "_cancellation_worker", None))
+    worker.finished.connect(worker.deleteLater)
+    worker.start()
+
+
 class AdmissionValidationLoadWorker(QThread):
     loaded = Signal(object)
     failed = Signal(str)
@@ -29907,6 +32540,10 @@ class AdmissionValidationClaimWorker(QThread):
 
 
 class AdmissionValidationDialog(QDialog):
+    def done(self, result):
+        if getattr(self, "_cancellation_worker", None) is None:
+            super().done(result)
+
     """Búsqueda central: la información solo se aplica al confirmar."""
 
     def __init__(self, current_user=None, session_id="", parent=None):
@@ -30025,7 +32662,16 @@ class AdmissionValidationDialog(QDialog):
         )
         self.dismiss_button.setEnabled(False)
         set_button_role(self.dismiss_button, "danger")
-        buttons.addWidget(self.dismiss_button)
+        self.cancel_inherited_button = QPushButton("Anular heredada pendiente")
+        self.cancel_inherited_button.setVisible(is_administrator(self.current_user))
+        set_button_role(self.cancel_inherited_button, "danger")
+        self.cancel_inherited_button.clicked.connect(
+            lambda: _cancel_historical_admission_from_dialog(self, self.selected_attention(), self.refresh)
+        )
+        # Destructive actions sit on the far left, apart from navigation.
+        buttons.insertWidget(0, self.cancel_inherited_button)
+        buttons.insertWidget(1, self.dismiss_button)
+        buttons.insertSpacing(2, 24)
         buttons.addStretch(1)
         cancel = QPushButton("Cancelar")
         self.confirm_button = QPushButton("Confirmar paciente")
@@ -30131,6 +32777,8 @@ class AdmissionValidationDialog(QDialog):
         worker.start()
 
     def _apply_attentions(self, attentions):
+        from billing_history_handoff import exclude_current_draft
+
         self.table.setRowCount(0)
         loaded = list(attentions or [])
         worker = self._load_worker
@@ -30140,7 +32788,10 @@ class AdmissionValidationDialog(QDialog):
             f"fase=cola ms={elapsed_ms:.1f} filas={len(loaded)} consultas=1"
         )
         self._has_next_page = len(loaded) > self._page_size
-        self.attentions = loaded[:self._page_size]
+        self.attentions = exclude_current_draft(
+            loaded[:self._page_size],
+            getattr(self.parent(), "current_admission_attention", None) or {},
+        )
         self.page_label.setText(f"Página {self._page + 1}")
         self.previous_page_button.setEnabled(self._page > 0)
         self.next_page_button.setEnabled(self._has_next_page)
@@ -30374,6 +33025,9 @@ class AdmissionValidationDialog(QDialog):
         }
 
     def closeEvent(self, event):
+        if getattr(self, "_cancellation_worker", None) is not None:
+            event.ignore()
+            return
         self._closing = True
         self._pending_identifier = None
         self.refresh_timer.stop()
@@ -30431,30 +33085,58 @@ class AdmissionHistoryLoadWorker(QThread):
             })
 
 
+def _admission_projection_repair_callback(owner):
+    """Locate the integrated Admission runtime without coupling worker to widgets."""
+    parent = owner.parentWidget() if hasattr(owner, "parentWidget") else None
+    for candidate in (owner, parent):
+        workspace = getattr(candidate, "emergency_workspace", None)
+        runtime = getattr(
+            getattr(workspace, "full_page", None), "_hybrid_runtime", None
+        )
+        repair = getattr(runtime, "repair_admission_attention_projection", None)
+        if callable(repair):
+            return repair
+    return None
+
+
 class AdmissionHistoryEligibilityWorker(QThread):
     resolved = Signal(object, float)
     failed = Signal(str, float)
 
-    def __init__(self, row_data, current_user, session_id="", parent=None):
+    def __init__(
+        self,
+        row_data,
+        current_user,
+        session_id="",
+        parent=None,
+        *,
+        projection_repair=None,
+    ):
         super().__init__(parent)
         self.row_data = dict(row_data or {})
         self.current_user = dict(current_user or {})
         self.session_id = str(session_id or "")
+        self.projection_repair = projection_repair
+
+    def _evaluate_selection(self, global_attention_id):
+        return evaluate_attention_billing_eligibility(
+            int(self.row_data.get("attention_id") or 0),
+            self.current_user,
+            source_instance_id=str(self.row_data.get("source_instance_id") or "LEGACY"),
+            global_attention_id=global_attention_id,
+            session_id=self.session_id,
+        )
 
     def run(self):
         started = perf_counter()
         try:
-            result = evaluate_attention_billing_eligibility(
-                int(self.row_data.get("attention_id") or 0),
-                self.current_user,
-                source_instance_id=str(
-                    self.row_data.get("source_instance_id") or "LEGACY"
-                ),
-                global_attention_id=str(
-                    self.row_data.get("global_attention_id") or ""
-                ),
-                session_id=self.session_id,
-            )
+            global_attention_id = str(
+                self.row_data.get("global_attention_id") or ""
+            ).strip()
+            result = self._evaluate_selection(global_attention_id)
+            if not result.get("_projection") and global_attention_id and callable(self.projection_repair):
+                if self.projection_repair(global_attention_id):
+                    result = self._evaluate_selection(global_attention_id)
             self.resolved.emit(result, (perf_counter() - started) * 1000.0)
         except Exception as exc:
             elapsed_ms = (perf_counter() - started) * 1000.0
@@ -30485,7 +33167,11 @@ class AdmissionHistoryDialog(QDialog):
         "Estado facturación", "Origen",
     )
 
-    def __init__(self, current_user=None, parent=None):
+    def done(self, result):
+        if getattr(self, "_cancellation_worker", None) is None:
+            super().done(result)
+
+    def __init__(self, current_user=None, parent=None, *, initial_search=True):
         requested_user = dict(current_user or {})
         if not can_access_billing_admission_history(requested_user):
             raise PermissionError(
@@ -30493,7 +33179,7 @@ class AdmissionHistoryDialog(QDialog):
             )
         super().__init__(parent)
         self.current_user = requested_user
-        self._full_history = _is_privileged_billing_role(self.current_user)
+        self._full_history = can_bill_older_attention(self.current_user)
         self._page_size = 50
         self._cursor = None
         self._has_more = True
@@ -30519,9 +33205,9 @@ class AdmissionHistoryDialog(QDialog):
         subtitle = QLabel(
             "Consulta progresiva de atenciones y su vínculo documental. "
             + (
-                "Tu rol puede consultar el historial completo."
+                "Tus permisos permiten consultar el historial completo."
                 if self._full_history
-                else "Tu rol ve el turno actual y las atenciones heredadas."
+                else "Tus permisos permiten enviar emergencias de los últimos 2 días."
             )
         )
         subtitle.setWordWrap(True)
@@ -30549,7 +33235,7 @@ class AdmissionHistoryDialog(QDialog):
         if self._full_history:
             self.turn_combo.addItem("Todo el historial", "TODOS")
         else:
-            self.turn_combo.addItem("Turno actual + heredadas", "TODOS")
+            self.turn_combo.addItem("Últimos 2 días + turno vigente", "TODOS")
         self.turn_combo.addItem("Turno actual", "ACTUAL")
         self.turn_combo.addItem("Atenciones heredadas", "HEREDADO")
         self.ars_edit = QLineEdit()
@@ -30566,16 +33252,15 @@ class AdmissionHistoryDialog(QDialog):
         self.status_combo.addItem("Todos los estados", "TODOS")
         for value in BILLING_STATUSES:
             self.status_combo.addItem(billing_status_label(value), value)
-        self.coverage_combo = QComboBox()
-        if self._full_history:
+        allow_uninsured = can_view_uninsured_patients(self.current_user)
+        self.coverage_combo = QComboBox(filters_card)
+        if allow_uninsured:
             self.coverage_combo.addItem("Todos", "TODOS")
             self.coverage_combo.addItem("Asegurados", "ASEGURADOS")
             self.coverage_combo.addItem("Sin seguro", "SIN_SEGURO")
         else:
             self.coverage_combo.addItem("Asegurados", "ASEGURADOS")
-        self.coverage_combo.setVisible(
-            can_view_uninsured_patients(self.current_user)
-        )
+        self.coverage_combo.setVisible(allow_uninsured)
         self.search_button = QPushButton("Buscar")
         self.clear_button = QPushButton("Limpiar")
         set_button_role(self.search_button, "info")
@@ -30593,7 +33278,7 @@ class AdmissionHistoryDialog(QDialog):
         filters.addWidget(self.sheet_combo, 1, 4)
         filters.addWidget(self.receipt_combo, 1, 5)
         filters.addWidget(self.status_combo, 1, 6)
-        if self.coverage_combo.isVisible():
+        if allow_uninsured:
             filters.addWidget(QLabel("Cobertura:"), 2, 0)
             filters.addWidget(self.coverage_combo, 2, 1)
         filters.addWidget(self.search_button, 2, 5)
@@ -30629,6 +33314,12 @@ class AdmissionHistoryDialog(QDialog):
         self.open_receipt_button = QPushButton("Abrir recibo")
         self.refresh_button = QPushButton("Actualizar")
         self.close_button = QPushButton("Cerrar")
+        self.cancel_inherited_button = QPushButton("Anular heredada pendiente")
+        self.cancel_inherited_button.setVisible(is_administrator(self.current_user))
+        set_button_role(self.cancel_inherited_button, "danger")
+        self.cancel_inherited_button.clicked.connect(
+            lambda: _cancel_historical_admission_from_dialog(self, self._selected_row_data(), self.search)
+        )
         set_button_role(self.use_button, "success")
         set_button_role(self.open_sheet_button, "info")
         set_button_role(self.open_receipt_button, "info")
@@ -30640,9 +33331,15 @@ class AdmissionHistoryDialog(QDialog):
         self.refresh_button.setProperty("semanticIcon", "refresh")
         self.close_button.setProperty("semanticIcon", "cancel")
         self.close_button.setAutoDefault(False)
-        footer.addWidget(self.total_label)
-        footer.addSpacing(12)
-        footer.addWidget(self.loading_label)
+        # Status on its own line so the action row keeps every label whole,
+        # and the destructive action sits apart from the safe ones.
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.total_label)
+        status_row.addSpacing(12)
+        status_row.addWidget(self.loading_label)
+        status_row.addStretch(1)
+        root.addLayout(status_row)
+        footer.addWidget(self.cancel_inherited_button)
         footer.addStretch(1)
         footer.addWidget(self.use_button)
         footer.addWidget(self.open_sheet_button)
@@ -30686,7 +33383,11 @@ class AdmissionHistoryDialog(QDialog):
         self._update_date_enabled(False)
         self._update_action_state()
         APP_ICONS.register_scope(self)
-        QTimer.singleShot(0, self.search)
+        self._schedule_initial_search(initial_search)
+
+    def _schedule_initial_search(self, enabled):
+        if enabled:
+            QTimer.singleShot(0, self.search)
 
     def _update_date_enabled(self, enabled):
         self.date_from.setEnabled(bool(enabled))
@@ -30846,6 +33547,7 @@ class AdmissionHistoryDialog(QDialog):
             item = QTableWidgetItem(str(value or ""))
             if column == 0:
                 item.setData(Qt.UserRole, dict(data or {}))
+                item.setToolTip(f"Estado de Admisión: {data.get('source_status') or 'ACTIVA'}")
             if column in (1, 8, 12):
                 item.setToolTip(str(value or ""))
             if column == 11:
@@ -30938,9 +33640,13 @@ class AdmissionHistoryDialog(QDialog):
         self.use_button.setEnabled(False)
         self.loading_label.setText("Validando atención…")
         parent = self.parentWidget()
-        session_id = str(getattr(parent, "session_id", "") or "")
+        session_id = str(getattr(self, "session_id", "") or getattr(parent, "session_id", "") or "")
         worker = AdmissionHistoryEligibilityWorker(
-            data, self.current_user, session_id, self
+            data,
+            self.current_user,
+            session_id,
+            self,
+            projection_repair=_admission_projection_repair_callback(self),
         )
         self._eligibility_worker = worker
         worker.resolved.connect(self._eligibility_resolved)
@@ -31153,6 +33859,9 @@ class AdmissionHistoryDialog(QDialog):
         self.search()
 
     def closeEvent(self, event):
+        if getattr(self, "_cancellation_worker", None) is not None:
+            event.ignore()
+            return
         self._closing = True
         for worker in tuple(self._workers):
             if worker.isRunning():
@@ -31447,13 +34156,113 @@ class ShiftClosureReportWorker(QThread):
         self.username = str(username or "Sistema")
         self.open_and_print = open_and_print
 
+    def _complete_generated_report(self, closure: dict, path: str) -> None:
+        try:
+            self.open_and_print(closure, path)
+        except Exception as open_error:
+            mark_shift_report_opened(closure, str(open_error))
+            write_runtime_log(
+                "Reporte automático de cierre generado; apertura o impresión pendiente: "
+                f"{type(open_error).__name__}"
+            )
+            self.completed.emit(
+                {
+                    "status": "GENERATED_OPEN_FAILED",
+                    "closure": closure,
+                    "path": path,
+                    "error_type": type(open_error).__name__,
+                }
+            )
+            return
+        mark_shift_report_opened(closure)
+        log_action(
+            self.username,
+            "Reporte automático de cierre de Facturación",
+            f"Turno {closure['turn_id']} · {os.path.basename(path)}",
+        )
+        self.completed.emit({"status": "GENERATED", "closure": closure, "path": path})
+
+    def _generate_report(self, closure: dict, data: dict) -> str:
+        source_tag = re.sub(
+            r"[^A-Za-z0-9_-]+", "", str(closure["source_instance_id"])
+        )[:10]
+        filename = (
+            f"cierre_turno_{closure['operational_date']}_"
+            f"{source_tag}_{int(closure['turn_id'])}.pdf"
+        )
+        generated_at = now_str()
+        quantitative = int(data.get("classification_version") or 1) >= 3
+        document_context = {
+            "mode": "shift_closure",
+            "title": shift_closure_report_type(closure),
+            "subtitle": "Resumen de recibos y pendientes" if quantitative else "Control de autorizaciones de Emergencias por turno",
+            "generated_by": str(
+                closure.get("closed_by")
+                or closure.get("actor")
+                or closure.get("representative")
+                or self.username
+            ),
+            "generated_at": generated_at,
+            "data": data,
+            "landscape": not quantitative,
+        }
+        save_shift_report_snapshot(
+            closure, data, document_context, generated_at
+        )
+        source_key_value = (
+            f"{closure['source_instance_id']}|{int(closure['turn_id'])}"
+        )
+        path = resolve_report_document(
+            "billing_shift_closures",
+            source_key_value,
+            "generate",
+            filename,
+            logo_path=LOGO_PATH,
+        )
+        mark_shift_report_generated(
+            closure,
+            filename,
+            data,
+            document_context,
+            generated_at,
+        )
+        return path
+
+    @staticmethod
+    def _record_generation_failure(
+        closure: dict | None, generated: bool, exc: Exception
+    ) -> None:
+        if not closure:
+            return
+        try:
+            if generated:
+                mark_shift_report_opened(closure, str(exc))
+            else:
+                mark_shift_report_error(closure, str(exc))
+        except Exception:
+            pass
+
     def run(self):
         closure = None
         generated = False
         try:
             existing = get_shift_closure(self.source_instance_id, self.turn_id)
             if existing and existing.get("report_filename"):
-                self.completed.emit({"status": "ALREADY_GENERATED", "closure": existing})
+                if not existing.get("print_requested_at"):
+                    closure = existing
+                    generated = True
+                    path = resolve_report_document(
+                        "billing_shift_closures",
+                        f"{self.source_instance_id}|{self.turn_id}",
+                        "open",
+                        existing["report_filename"],
+                        logo_path=LOGO_PATH,
+                    )
+                    self._complete_generated_report(closure, path)
+                    return
+                self.completed.emit(
+                    {"status": "ALREADY_GENERATED", "closure": existing}
+                )
                 return
             closure = claim_shift_closure(
                 self.username,
@@ -31464,70 +34273,11 @@ class ShiftClosureReportWorker(QThread):
                 self.completed.emit({"status": "ALREADY_CLAIMED"})
                 return
             data = build_shift_closure_report_data(closure)
-            if not (data.get("details") or []):
-                mark_shift_report_skipped_empty(closure)
-                self.completed.emit({"status": "SKIPPED_EMPTY", "closure": closure})
-                return
-            source_tag = re.sub(
-                r"[^A-Za-z0-9_-]+", "", str(closure["source_instance_id"])
-            )[:10]
-            filename = (
-                f"cierre_turno_{closure['operational_date']}_"
-                f"{source_tag}_{int(closure['turn_id'])}.pdf"
-            )
-            generated_at = now_str()
-            document_context = {
-                "mode": "shift_closure",
-                "title": shift_closure_report_type(closure),
-                "subtitle": "Control de autorizaciones de Emergencias por turno",
-                "generated_by": str(
-                    closure.get("closed_by")
-                    or closure.get("actor")
-                    or closure.get("representative")
-                    or self.username
-                ),
-                "generated_at": generated_at,
-                "data": data,
-                "landscape": True,
-            }
-            save_shift_report_snapshot(
-                closure, data, document_context, generated_at
-            )
-            source_key_value = f"{closure['source_instance_id']}|{int(closure['turn_id'])}"
-            path = resolve_report_document(
-                "billing_shift_closures",
-                source_key_value,
-                "generate",
-                filename,
-                logo_path=LOGO_PATH,
-            )
-            mark_shift_report_generated(
-                closure,
-                filename,
-                data,
-                document_context,
-                generated_at,
-            )
+            path = self._generate_report(closure, data)
             generated = True
-            self.open_and_print(closure, path)
-            mark_shift_report_opened(closure)
-            log_action(
-                self.username,
-                "Reporte automático de cierre de Facturación",
-                f"Turno {closure['turn_id']} · {filename}",
-            )
-            self.completed.emit(
-                {"status": "GENERATED", "closure": closure, "path": path}
-            )
+            self._complete_generated_report(closure, path)
         except Exception as exc:
-            if closure:
-                try:
-                    if generated:
-                        mark_shift_report_opened(closure, str(exc))
-                    else:
-                        mark_shift_report_error(closure, str(exc))
-                except Exception:
-                    pass
+            self._record_generation_failure(closure, generated, exc)
             write_runtime_log(f"Reporte automático de cierre: {exc}")
             self.failed.emit(str(exc))
 
@@ -31965,7 +34715,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.current_user = current_user
         startup_data = dict(startup_data or {})
+        self._pending_ars_correction: dict[str, str] | None = None
         self.offline_login = bool(current_user.get("_offline_login"))
+        self._local_tariff_names = prepare_local_billing_catalog(startup_data, current_user)
         self.setWindowTitle(APP_TITLE)
         self.setMinimumSize(800, 600) 
         self.current_ars = ""
@@ -31989,12 +34741,12 @@ class MainWindow(QMainWindow):
         # The application stylesheet and the embedded Admission context must
         # agree before either one creates a visual child.
         self.is_dark_mode = resolve_startup_theme_is_dark(startup_data)
-        self.bajante_added_for_solucion = False
         self._reverting_ars_change = False
         self._honorarium_prompted_ars = set()
         self._current_ars_id = 0
         self._current_honorarium_prompt_suppressed = False
-        self.mascarilla_prompt_done = False
+        self._current_honorarium_specialties: dict = {}
+        self._editing_specialty_snapshot = ""
         self.session_started_at = now_str()
         self.session_id = str(session_id or make_session_id())
         self._last_generate_time = 0.0
@@ -32032,8 +34784,8 @@ class MainWindow(QMainWindow):
         self.preferences.setdefault(
             "theme", "oscuro" if self.is_dark_mode else "claro"
         )
-        self.catalog_favorites = set(
-            startup_data.get("catalog_favorites") or set()
+        self.catalog_favorites = normalize_catalog_favorites(
+            startup_data.get("catalog_favorites")
         )
         device_id, _device_name = _local_device_identity()
         self.display_layout = DisplayLayoutManager(self, device_id, self)
@@ -32043,6 +34795,10 @@ class MainWindow(QMainWindow):
         if application is not None:
             application.setStyleSheet(get_stylesheet(self.is_dark_mode))
         self._build_ui()
+        self._initialize_material_rules(startup_data)
+        from diagnosis_recommendation_ui import RecommendationController
+
+        self.recommendation_controller = RecommendationController(self, sys.modules[__name__])
         self._setup_hotkeys()
         self._build_timers()
         app = QApplication.instance()
@@ -32062,6 +34818,9 @@ class MainWindow(QMainWindow):
         self.on_ars_changed(self.ars_combo.currentText())
         self.refresh_picker()
         self.display_layout.start()
+        self._configure_offline_modules()
+
+    def _configure_offline_modules(self):
         if self.offline_login:
             for index in range(self.module_tabs.count()):
                 self.module_tabs.setTabEnabled(
@@ -32069,6 +34828,8 @@ class MainWindow(QMainWindow):
                     self.emergency_module_index is not None
                     and index == self.emergency_module_index,
                 )
+            if self.billing_module_index is not None and can_bypass_patient_verification(self.current_user) and self._local_tariff_names:
+                self.module_tabs.setTabEnabled(self.billing_module_index, True)
             if self.emergency_module_index is not None:
                 self.module_tabs.setCurrentIndex(self.emergency_module_index)
 
@@ -32077,7 +34838,11 @@ class MainWindow(QMainWindow):
         if self._deferred_services_started:
             return
         self._deferred_services_started = True
+        controller = getattr(self, "recommendation_controller", None)
+        if controller is not None:
+            controller.start()
         if self.offline_login:
+            self._start_pdf_services()
             return
         self._start_pdf_services()
         worker = StartupMaintenanceWorker(
@@ -32101,13 +34866,25 @@ class MainWindow(QMainWindow):
         )
 
     def _start_pdf_services(self):
-        """Precarga Chromium y mantiene una cola separada para la nube."""
+        """Inicia las colas de recibos y sincronización de PDF."""
         self.pdf_sync_worker = PDFStorageSyncWorker(self)
         self.pdf_sync_worker.start()
 
-        self.pdf_worker = PDFDatabaseWorker()
+        offline_fingerprint = (
+            str(self.current_user.get("_credential_fingerprint") or "")
+            if self.current_user.get("_offline_login")
+            else None
+        )
+        self.pdf_worker = PDFDatabaseWorker(
+            self.current_user.get("username", ""), self.session_id,
+            offline_fingerprint=offline_fingerprint,
+        )
+        self.pdf_worker.signals.offline_credential_revoked.connect(
+            self._on_offline_credential_revoked
+        )
         self.pdf_worker.signals.finished_signal.connect(self.on_pdf_generated)
         self.pdf_worker.signals.sync_requested.connect(self.pdf_sync_worker.enqueue)
+        self.pdf_worker.signals.print_failed.connect(self._show_receipt_print_failure)
         self.pdf_worker.start()
 
     def _build_ui(self):
@@ -32180,8 +34957,10 @@ class MainWindow(QMainWindow):
         self.btn_preferences.setToolTip("Preferencias")
         self.btn_preferences.clicked.connect(self.open_preferences_dialog)
         top_right_h.addWidget(self.btn_preferences)
+        self.update_control = UpdateCheckControl(self)
+        top_right_h.addWidget(self.update_control.button)
         self.btn_advanced = None
-        if user_can_manage_sessions(self.current_user) or user_is_admin(self.current_user):
+        if user_can_manage_sessions(self.current_user) or user_has_permission(self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS):
             self.btn_advanced = QToolButton()
             self.btn_advanced.setText("Opciones avanzadas")
             self.btn_advanced.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -32207,11 +34986,8 @@ class MainWindow(QMainWindow):
             capacity_action = advanced_menu.addAction(
                 "Capacidad de base de datos"
             )
-            admission_import_action = None
-            if user_is_admin(self.current_user):
-                admission_import_action = advanced_menu.addAction(
-                    "Actualizar base de datos de Admisión"
-                )
+            local_receipts_action = advanced_menu.addAction("Recibos locales pendientes")
+            local_receipts_action.triggered.connect(self.open_local_receipts_dialog)
             honorarium_settings_action = advanced_menu.addAction(
                 "Honorarios por ARS"
             )
@@ -32220,13 +34996,12 @@ class MainWindow(QMainWindow):
             capacity_action.triggered.connect(
                 self.open_database_capacity_dialog
             )
-            if admission_import_action is not None:
-                admission_import_action.triggered.connect(
-                    self.open_admission_database_import
-                )
             honorarium_settings_action.triggered.connect(
                 self.open_ars_honorarium_settings
             )
+            from diagnosis_recommendation_ui import install_recommendation_action
+
+            install_recommendation_action(advanced_menu,self,sys.modules[__name__])
             self.btn_advanced.setMenu(advanced_menu)
             self.btn_advanced.setToolTip("Administración y auditoría del sistema")
             self.btn_advanced.setProperty("preserveOriginalIcons", True)
@@ -32282,6 +35057,9 @@ class MainWindow(QMainWindow):
         )
         self.btn_view_history = None
         self.btn_receipts_history = QPushButton("Recibos Guardados")
+        self.btn_self_pay_history = QPushButton("Cobros directos")
+        self.btn_self_pay_history.setToolTip("Historial de extranjeros y no asegurados: pagados y exonerados")
+        self.btn_self_pay_history.setProperty("semanticIcon", "billing_receipts")
         self.btn_audit_workspace = (
             QPushButton("Auditoría Médica")
             if user_has_permission(self.current_user, PERMISSION_VIEW_BILLING_AUDIT)
@@ -32308,6 +35086,7 @@ class MainWindow(QMainWindow):
             self.btn_add_catalog_item,
             self.btn_view_history,
             self.btn_receipts_history,
+            self.btn_self_pay_history,
             self.btn_audit_workspace,
             self.btn_view_reports,
             self.btn_ars_mgmt,
@@ -32411,13 +35190,22 @@ class MainWindow(QMainWindow):
         self.dx_edit = QLineEdit(); self.dx_edit.setPlaceholderText("Diagnóstico (DX)")
 
         self.ars_combo = QComboBox(); self.ars_combo.addItems(
-            [] if self.offline_login else ars_list()
+            self._local_tariff_names if self.offline_login else ars_list()
         )
         self.coverage_combo = QComboBox()
-        self.coverage_combo.addItems(["Asegurado", "No asegurado"])
+        self.coverage_combo.addItems(list(COVERAGE_LABELS.values()))
+        self.payment_combo = QComboBox()
+        self.payment_combo.addItem("Pagado", "PAGADO")
+        self.exemption_reason_edit = QLineEdit()
+        self.exemption_reason_edit.setPlaceholderText("Motivo de exoneración")
+        self.payment_combo.hide()
+        self.exemption_reason_edit.hide()
         self.sala_spin = configure_decimal_spinbox(QDoubleSpinBox()); self.sala_spin.setRange(0, 1_000_000); self.sala_spin.setDecimals(2); self.sala_spin.setSingleStep(SALA_STEP)
         self.sala_spin.valueChanged.connect(lambda v: self.update_totals())
         self.authorization_edit = QLineEdit()
+        from authorization_validation import install_authorization_validator
+
+        install_authorization_validator(self.authorization_edit)
         self.authorization_edit.setPlaceholderText(
             "Obligatorio para completar la facturación."
         )
@@ -32447,7 +35235,7 @@ class MainWindow(QMainWindow):
         )
         self.document_flow_hint.setMinimumHeight(40)
 
-        self.btn_validate_admission = QPushButton("VERIFICAR PACIENTE PARA FACTURAR")
+        self.btn_validate_admission = QPushButton(VERIFY_PATIENT_LABEL)
         self.btn_validate_admission.setProperty("semanticIcon", "verify")
         self.btn_validate_admission.setMinimumHeight(46)
         self.btn_validate_admission.setSizePolicy(
@@ -32468,6 +35256,8 @@ class MainWindow(QMainWindow):
         billing_lay.addRow("ARS:", self.ars_combo)
         billing_lay.addRow("Cobertura:", self.coverage_combo)
         billing_lay.addRow("Autorización:", self.authorization_edit)
+        billing_lay.addRow(self.payment_combo)
+        billing_lay.addRow(self.exemption_reason_edit)
         patient_group_layout.addLayout(billing_lay)
         patient_group_layout.addWidget(self.document_flow_hint)
         patient_group_layout.addWidget(self.btn_validate_admission)
@@ -32588,10 +35378,12 @@ class MainWindow(QMainWindow):
         btn_qty_down.setFixedSize(30, 30)
         btn_qty_down.clicked.connect(lambda: self.qty.setValue(max(1, self.qty.value() - 1)))
 
+        self.qty.setFixedHeight(btn_qty_up.height())
         qty_container = QWidget()
         qty_lay = QHBoxLayout(qty_container)
         qty_lay.setContentsMargins(0, 0, 0, 0)
         qty_lay.setSpacing(2)
+        qty_lay.addWidget(QLabel("Cant:"))
         qty_lay.addWidget(self.qty)
         qty_lay.addWidget(btn_qty_up)
         qty_lay.addWidget(btn_qty_down)
@@ -32599,7 +35391,6 @@ class MainWindow(QMainWindow):
         self.btn_add = QPushButton("➡️ Añadir al Recibo (Enter)")
         self.btn_add.setAutoDefault(False)
         self.btn_add.setDefault(False)
-        qty_row.addWidget(QLabel("Cant:"))
         qty_row.addWidget(qty_container)
         qty_row.addStretch(1)
         qty_row.addWidget(self.btn_add)
@@ -32702,26 +35493,7 @@ class MainWindow(QMainWindow):
         self.admission_page = None
         self.full_admission_page = None
         if self.emergency_module_index is not None:
-            self.emergency_workspace = EmergencyWorkspacePage(
-                self.current_user, self.session_id, self
-            )
-            self.admission_page = self.emergency_workspace.queue_page
-            self.full_admission_page = self.emergency_workspace.full_page
-            self.emergency_workspace.attention_selected.connect(
-                self._use_admission_attention_from_module
-            )
-            self.emergency_workspace.shift_closure_ready.connect(
-                self.process_shift_closure_report
-            )
-            self.emergency_workspace.projection_changed.connect(
-                self._refresh_admission_billing_views
-            )
-            self.emergency_workspace.shift_changed.connect(
-                self._refresh_admission_billing_views
-            )
-            self.theme_toggled.connect(self.emergency_workspace.apply_theme)
-            self.emergency_workspace.apply_theme(self.is_dark_mode)
-            self.main_module_stack.addWidget(self.emergency_workspace)
+            self._ensure_emergency_workspace()
 
         self.monthly_lists_page = None
         if self.monthly_lists_module_index is not None and not self.offline_login:
@@ -32747,6 +35519,7 @@ class MainWindow(QMainWindow):
         
         self.ars_combo.currentTextChanged.connect(self.on_ars_changed)
         self.coverage_combo.currentTextChanged.connect(self.on_coverage_changed)
+        self.payment_combo.currentIndexChanged.connect(self._update_document_flow_ui)
         self.authorization_edit.textChanged.connect(self._update_document_flow_ui)
         self.btn_add_catalog_item.clicked.connect(self.add_catalog_item_inline)
         self.btn_ars_mgmt.clicked.connect(self.open_ars_manager)
@@ -32761,6 +35534,7 @@ class MainWindow(QMainWindow):
             self.btn_admin_catalog.clicked.connect(self.open_universal_catalog_admin)
         self.btn_validate_admission.clicked.connect(self.validate_admission_patient)
         self.btn_receipts_history.clicked.connect(self.open_receipts_history_dialog)
+        self.btn_self_pay_history.clicked.connect(self.open_self_pay_history)
         if self.btn_audit_workspace:
             self.btn_audit_workspace.clicked.connect(self.open_audit_workspace)
         if self.btn_view_history: self.btn_view_history.clicked.connect(self.open_history_dialog)
@@ -32772,6 +35546,8 @@ class MainWindow(QMainWindow):
             
         self.cart_table.itemDoubleClicked.connect(self.remove_current_cart_selection)
         QTimer.singleShot(0, self._update_responsive_ui)
+        from billing_workspace_design import install_billing_design
+        install_billing_design(self, sys.modules[__name__])
         self._update_document_flow_ui()
 
     def resizeEvent(self, event):
@@ -32830,10 +35606,7 @@ class MainWindow(QMainWindow):
                 )
             )
         else:
-            self.btn_validate_admission.setText(
-                "VERIFICAR PACIENTE" if dense
-                else "VERIFICAR PACIENTE PARA FACTURAR"
-            )
+            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
         self.btn_import_meds.setText("Importar" if dense else "Importar Word")
         if self.btn_admin_catalog:
             self.btn_admin_catalog.setText("CATÁLOGO")
@@ -32868,6 +35641,7 @@ class MainWindow(QMainWindow):
         nav_buttons = [
             self.btn_view_history,
             self.btn_receipts_history,
+            getattr(self, "btn_self_pay_history", None),
             self.btn_audit_workspace,
             self.btn_view_reports,
             self.btn_ars_mgmt,
@@ -33008,11 +35782,7 @@ class MainWindow(QMainWindow):
                 )
             )
         else:
-            self.btn_validate_admission.setText(
-                "VERIFICAR PACIENTE"
-                if dense
-                else "VERIFICAR PACIENTE PARA FACTURAR"
-            )
+            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
 
         outer_margin = 5 if very_compact else 8 if dense else 14 if profile == PROFILE_STANDARD else 20
         vertical_margin = 2 if very_compact else 4 if low_height else 10
@@ -33061,6 +35831,7 @@ class MainWindow(QMainWindow):
             self.btn_add_catalog_item,
             self.btn_view_history,
             self.btn_receipts_history,
+            getattr(self, "btn_self_pay_history", None),
             self.btn_audit_workspace,
             self.btn_view_reports,
             self.btn_ars_mgmt,
@@ -33214,6 +35985,9 @@ class MainWindow(QMainWindow):
             )
             self._active_layout_profile = profile
 
+        from billing_workspace_design import fit_billing_design
+        fit_billing_design(self)
+
         if self.monthly_lists_page is not None:
             self.monthly_lists_page.apply_layout_profile(snapshot)
         if self.emergency_workspace is not None:
@@ -33236,15 +36010,23 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Backspace"), self.cart_table).activated.connect(self.remove_current_cart_selection)
 
     def toggle_theme(self):
-        self.is_dark_mode = not self.is_dark_mode
-        store_boot_theme_preference(self.is_dark_mode)
-        QApplication.instance().setStyleSheet(get_stylesheet(self.is_dark_mode))
-        self.apply_button_colors()
-        self._restore_billing_original_icons()
-        if hasattr(self, "date_edit"):
-            self.date_edit.apply_theme(self.is_dark_mode)
-        self._refresh_cart_action_icons()
-        self.theme_toggled.emit(self.is_dark_mode)
+        with APP_ICONS.batch_refresh(self):
+            self._apply_theme_transition()
+
+    def _apply_theme_transition(self):
+        self.setUpdatesEnabled(False)
+        try:
+            self.is_dark_mode = not self.is_dark_mode
+            store_boot_theme_preference(self.is_dark_mode)
+            self.setStyleSheet(get_stylesheet(self.is_dark_mode))
+            self.apply_button_colors()
+            self._restore_billing_original_icons()
+            if hasattr(self, "date_edit"):
+                self.date_edit.apply_theme(self.is_dark_mode)
+            self._refresh_cart_action_icons()
+            self.theme_toggled.emit(self.is_dark_mode)
+        finally:
+            self.setUpdatesEnabled(True)
 
     def _restore_billing_original_icons(self):
         """Restaura los controles propios de Facturación sin mezclarlos con V15."""
@@ -33409,7 +36191,7 @@ class MainWindow(QMainWindow):
         elif self.current_verification_bypass:
             self.btn_validate_admission.setText("Sin vínculo a atención")
         else:
-            self.btn_validate_admission.setText("VERIFICAR PACIENTE PARA FACTURAR")
+            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
 
     def _on_admission_claim_failed(self, message: str, elapsed_ms: float):
         self._validation_claim_worker = None
@@ -33433,7 +36215,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "Atención no disponible",
-                    "Esta atención ya fue facturada o está siendo procesada por otra estación.",
+                    "No se pudo reservar esta atención. Actualiza el selector o "
+                    "consulta su estado y recibo en Historial de Admisión.",
                 )
                 return
             self._complete_verified_admission(verified)
@@ -33448,6 +36231,19 @@ class MainWindow(QMainWindow):
             self._restore_validation_button()
 
     def _complete_verified_admission(self, verified):
+        from billing_admission_edit import can_refresh_patient_in_draft
+
+        refreshed = verified.snapshot()
+        if can_refresh_patient_in_draft(
+            dict(self.current_admission_attention or {}), refreshed
+        ):
+            self.current_admission_attention = refreshed
+            self.name_edit.setText(verified.name)
+            FloatingToast(
+                "Datos del paciente revalidados. Cargos y autorización conservados.",
+                self,
+            ).show()
+            return
         if self.editing_recibo_id is not None:
             answer = QMessageBox.question(
                 self,
@@ -33458,6 +36254,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No,
             )
             if answer != QMessageBox.Yes:
+                schedule_admission_claim_release(verified, session_id=self.session_id)
                 return
             self._apply_admission_attention(verified)
             FloatingToast(
@@ -33479,6 +36276,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No,
             )
             if answer != QMessageBox.Yes:
+                schedule_admission_claim_release(verified, session_id=self.session_id)
                 return
 
         if verified.uninsured:
@@ -33497,6 +36295,7 @@ class MainWindow(QMainWindow):
                     session_id=self.session_id,
                 )
             except Exception as exc:
+                schedule_admission_claim_release(verified, session_id=self.session_id)
                 QMessageBox.critical(
                     self,
                     "Recibo de no asegurado",
@@ -33515,7 +36314,7 @@ class MainWindow(QMainWindow):
                 ).show()
             return
 
-        self.reset_all()
+        self.reset_all(preserve_claim=verified)
         self._apply_admission_attention(verified)
         FloatingToast(
             f"Paciente validado · Atención #{verified.attention_id}", self
@@ -33535,12 +36334,16 @@ class MainWindow(QMainWindow):
             or ""
         )
         if admission_ars and not medication_ars_is_selectable(admission_ars):
+            schedule_admission_claim_release(data, session_id=self.session_id)
             QMessageBox.information(
                 self,
                 "Facturación de medicamentos",
                 "SENASA SUBSIDIADO no se factura en este módulo.",
             )
             return False
+        schedule_replaced_admission_claim_release(
+            self.current_admission_attention, data, session_id=self.session_id,
+        )
         self.current_admission_attention = data
         self.current_verification_bypass = None
         service_type = str(data.get("attention_type") or data.get("service_type") or "EMERGENCIA").upper()
@@ -33646,9 +36449,15 @@ class MainWindow(QMainWindow):
 
     def process_shift_closure_report(self, source_instance_id="", turn_id=0):
         """Solicita el efecto post-commit solo desde la estación PRIMARY."""
+        if self.cierre_facturacion_en_progreso:
+            pending = getattr(self, "_pending_closure_reports", [])
+            identity = (str(source_instance_id), int(turn_id or 0))
+            if identity not in pending:
+                pending.append(identity)
+            self._pending_closure_reports = pending
+            return
         if (
-            self.cierre_facturacion_en_progreso
-            or normalize_role(self.current_user.get("role")) == ROLE_AUDIT
+            normalize_role(self.current_user.get("role")) == ROLE_AUDIT
             or not source_instance_id
             or not int(turn_id or 0)
             or not self._is_primary_admission_station()
@@ -33671,11 +36480,11 @@ class MainWindow(QMainWindow):
     def _is_primary_admission_station(self) -> bool:
         context = getattr(self.emergency_workspace, "admission_context", None)
         configuration = getattr(context, "configuration", {}) or {}
-        state = dict(configuration.get("admission_hybrid") or {})
+        page = getattr(self.emergency_workspace, "full_page", None)
+        runtime = getattr(page, "_hybrid_runtime", None)
+        state = dict(runtime.state() if runtime is not None else {})
         if not state:
-            page = getattr(self.emergency_workspace, "full_page", None)
-            runtime = getattr(page, "_hybrid_runtime", None)
-            state = dict(runtime.state() if runtime is not None else {})
+            state = dict(configuration.get("admission_hybrid") or {})
         local_device = str(state.get("local_device_id") or "")
         primary_device = str(state.get("primary_device_id") or "")
         return bool(
@@ -33691,7 +36500,13 @@ class MainWindow(QMainWindow):
         data = dict(result or {})
         status = str(data.get("status") or "")
         if status == "GENERATED":
-            FloatingToast("Reporte del turno abierto e impresión solicitada", self).show()
+            FloatingToast(
+                "Reporte del turno abierto e impresión solicitada", self
+            ).show()
+        elif status == "GENERATED_OPEN_FAILED":
+            FloatingToast(
+                "Reporte de Facturación generado; apertura o impresión pendiente.", self
+            ).show()
         elif status == "SKIPPED_EMPTY":
             FloatingToast(
                 "Turno cerrado; no se generó reporte porque no contiene pacientes.",
@@ -33714,13 +36529,25 @@ class MainWindow(QMainWindow):
         self._shift_report_worker = None
         if worker is not None:
             worker.deleteLater()
+        pending = getattr(self, "_pending_closure_reports", [])
+        if pending:
+            source, turn = pending.pop(0)
+            QTimer.singleShot(0, lambda: self.process_shift_closure_report(source, turn))
 
     def _open_and_print_shift_report(self, closure: dict, pdf_path: str) -> None:
         """Abre siempre el cierre y solicita una sola impresión por SumatraPDF."""
-        if not os.path.isfile(pdf_path) or not open_file_path(pdf_path):
-            raise OSError("El PDF fue generado, pero Windows no pudo abrirlo.")
+        if not os.path.isfile(pdf_path):
+            raise OSError("El archivo del reporte no está disponible.")
+        opening_error = None
+        try:
+            if not open_file_path(pdf_path):
+                opening_error = OSError("Windows no pudo abrir el reporte.")
+        except Exception as exc:
+            opening_error = exc
         print_reserved = claim_shift_print_once(closure)
         if not print_reserved:
+            if opening_error:
+                raise opening_error
             return
         try:
             printed = self.emergency_workspace.print_pdf_with_v15(pdf_path, copies=1)
@@ -33734,17 +36561,21 @@ class MainWindow(QMainWindow):
                 "Cierre Facturación · PDF abierto · intento de impresión no completado "
                 f"| turno={closure.get('turn_id')} | error={type(exc).__name__}"
             )
+            raise
         else:
             finish_shift_print(closure)
             write_runtime_log(
                 f"Cierre Facturación · turno {closure.get('turn_id')} · impresión solicitada"
             )
+        if opening_error:
+            raise opening_error
 
     def _print_shift_pdf_once(self, pdf_path: str):
         printer_info = QPrinterInfo.defaultPrinter()
         if printer_info.isNull():
             raise RuntimeError("No hay una impresora predeterminada disponible.")
         printer = QPrinter(printer_info, QPrinter.HighResolution)
+        printer.setPageSize(QPageSize(QPageSize.PageSizeId.Letter))
         printer.setCopyCount(1)
         printer.setPageOrientation(QPageLayout.Landscape)
         document = QPdfDocument(self)
@@ -33785,6 +36616,9 @@ class MainWindow(QMainWindow):
         set_button_role(self.btn_generate, 'report', is_dark=is_dark)
         set_button_role(self.btn_reset, 'neutral', is_dark=is_dark)
         set_button_role(self.btn_cancel_edit, 'info', is_dark=is_dark)
+        from billing_workspace_design import apply_billing_action_accents
+
+        apply_billing_action_accents(self, is_dark)
 
     def mark_activity(self):
         self.last_activity = datetime.now(); self.warned_idle = False
@@ -33863,12 +36697,19 @@ class MainWindow(QMainWindow):
                     button.setIconSize(QSize(max(12, arrow_width - 12), max(12, arrow_height - 5)))
 
     def _install_cart_quantity_editor(self, row: int, quantity: int):
+        from billing_item_rules import MAX_MATERIAL_QUANTITY, MAX_MEDICATION_QUANTITY
+
+        category_item = self.cart_table.item(row, 0)
+        material = category_item is not None and category_item.text().endswith(
+            "Materiales"
+        )
+        maximum = MAX_MATERIAL_QUANTITY if material else MAX_MEDICATION_QUANTITY
         item = self.cart_table.item(row, 2)
         if item is None:
             item = QTableWidgetItem()
             item.setTextAlignment(Qt.AlignCenter)
             self.cart_table.setItem(row, 2, item)
-        quantity = max(1, min(300, int(quantity or 1)))
+        quantity = max(1, min(maximum, int(quantity or 1)))
         item.setText(str(quantity))
         holder = QWidget(self.cart_table)
         holder.setObjectName("CartQuantityHolder")
@@ -33881,7 +36722,9 @@ class MainWindow(QMainWindow):
         holder_layout.addStretch(1)
         editor = QSpinBox(holder)
         editor.setObjectName("CartQuantitySpin")
-        editor.setRange(1, 300)
+        editor.setRange(1, maximum)
+        if material:
+            editor_width = max(editor_width, editor.fontMetrics().horizontalAdvance(str(MAX_MATERIAL_QUANTITY)) + 10)
         editor.setSingleStep(1)
         editor.setButtonSymbols(QAbstractSpinBox.NoButtons)
         editor.setAlignment(Qt.AlignCenter)
@@ -33973,6 +36816,7 @@ class MainWindow(QMainWindow):
         if row < 0:
             return
         quantity = max(1, int(quantity))
+        row, quantity = _adjust_linked_material_quantity(self, row, quantity)
         qty_item = self.cart_table.item(row, 2)
         if qty_item is not None:
             qty_item.setText(str(quantity))
@@ -33983,7 +36827,9 @@ class MainWindow(QMainWindow):
         price = price_item.data(Qt.UserRole)
         if price is None:
             price = float(price_item.text().replace("$", "").replace(",", ""))
-        subtotal = float(price) * quantity
+        from billing_money import line_total
+
+        subtotal = float(line_total(price, quantity))
         subtotal_item.setText(f"${subtotal:,.2f}")
         subtotal_item.setData(Qt.UserRole, subtotal)
         if recalculate:
@@ -34066,12 +36912,19 @@ class MainWindow(QMainWindow):
             self._remove_cart_row(row)
 
     def insert_or_increment_cart_item(self, category: str, name: str, price: float, qty: int = 1) -> str:
+        if category == "Honorarios" and not receipt_honorarium_allowed(self):
+            FloatingToast(
+                "Esta ARS no cobra honorarios para esta especialidad.",
+                self,
+                is_error=True,
+            ).show()
+            return "blocked"
         qty = int(qty or 1)
         price = float(price or 0.0)
 
         # Buscar si el item ya existe en el carrito
         for r in range(self.cart_table.rowCount()):
-            if self.cart_table.item(r, 1).text() == name:
+            if self.cart_table.item(r, 1).text() == name and self.cart_table.item(r, 0).text().endswith(category):
                 # Sumar cantidad al item existente
                 existing_qty = self._cart_quantity_value(r)
                 new_qty = existing_qty + qty
@@ -34097,14 +36950,20 @@ class MainWindow(QMainWindow):
 
         cat_item = QTableWidgetItem(f"{CAT_EMOJIS.get(category, '')} {category}")
         cat_item.setForeground(QColor(CAT_COLORS.get(category, "#333")))
+        if category == "Medicamentos":
+            # The markup this price was computed with; the server rejects a stale one.
+            cat_item.setData(CART_MARKUP_VERSION_ROLE, current_medication_markup_version())
 
         price_item = QTableWidgetItem(f"${price:,.2f}")
         price_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         price_item.setData(Qt.UserRole, price)
 
-        sub_item = QTableWidgetItem(f"${price * qty:,.2f}")
+        from billing_money import line_total
+
+        subtotal = float(line_total(price, qty))
+        sub_item = QTableWidgetItem(f"${subtotal:,.2f}")
         sub_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        sub_item.setData(Qt.UserRole, price * qty)
+        sub_item.setData(Qt.UserRole, subtotal)
 
         self.cart_table.setItem(r, 0, cat_item)
         self.cart_table.setItem(r, 1, QTableWidgetItem(name))
@@ -34157,42 +37016,23 @@ class MainWindow(QMainWindow):
         self.update_totals()
         FloatingToast("✅ Honorario agregado", self).show()
 
-    def maybe_prompt_mascarilla(self, trigger_category: str, trigger_name: str):
-        if trigger_category not in ["Medicamentos", "Materiales", "Laboratorios", "Imágenes", "Procedimientos", "Honorarios"]:
-            return
-        needle = "nebulizar con"
-        if needle not in (trigger_name or "").casefold():
-            return
-        if getattr(self, "mascarilla_prompt_done", False):
-            return
-        self.mascarilla_prompt_done = True
-        items = self.universal.get("Materiales", {})
-        candidates = {n: p for n, p in items.items() if ("mascarilla" in n.casefold() or "nebuliz" in n.casefold()) and "cpap" not in n.casefold()}
-        if not candidates:
-            return
-        dlg = MascarillaSelectorDialog(self)
-        dlg.load_items(candidates)
-        if dlg.exec() != QDialog.Accepted or not dlg.selected_name:
-            self.mascarilla_prompt_done = False
-            return
-        price = candidates[dlg.selected_name]
-        self.insert_or_increment_cart_item("Materiales", dlg.selected_name, price, 1)
-        self.update_totals()
-        FloatingToast("😷 Mascarilla agregada", self).show()
 
     def maybe_auto_add_guantes(self, trigger_category: str):
         if trigger_category != "Medicamentos":
             return
         if not self.preferences.get("auto_add_guantes", True):
             return
-        if getattr(self, "guantes_auto_added", False):
+        if any(
+            self.cart_table.item(row, 0).text().endswith("Materiales")
+            and "GUANTE" in normalize_key(self.cart_table.item(row, 1).text())
+            for row in range(self.cart_table.rowCount())
+        ):
             return
-
         guantes_name = "Guantes"
         materiales = self.universal.get("Materiales", {})
         if guantes_name not in materiales:
             for candidate in materiales:
-                if candidate.strip().casefold() == "guantes":
+                if normalize_key(candidate) == "GUANTES":
                     guantes_name = candidate
                     break
             else:
@@ -34200,60 +37040,17 @@ class MainWindow(QMainWindow):
 
         guantes_price = materiales[guantes_name]
         self.insert_or_increment_cart_item("Materiales", guantes_name, guantes_price, 1)
-        self.guantes_auto_added = True
         self.update_totals()
         FloatingToast("🧤 Guantes agregados automáticamente", self).show()
 
-    def _is_in_cart(self, name: str) -> bool:
-        for r in range(self.cart_table.rowCount()):
-            if self.cart_table.item(r, 1).text() == name:
-                return True
-        return False
 
-    def maybe_auto_add_bajante_cateter(self, trigger_name: str):
-        if not self.preferences.get("auto_add_bajante_cateter", True):
-            return
-        needle = trigger_name or ""
-        needle_clean = needle.replace(" ", "").casefold()
-        is_solucion = "sol." in needle.casefold() or "solucion" in needle.casefold() or "solución" in needle.casefold()
-        is_paracetamol_1gr = "paracetamol" in needle.casefold() and "1gr" in needle_clean
-        
-        if not is_solucion and not is_paracetamol_1gr:
-            return
-
-        materiales = self.universal.get("Materiales", {})
-        bajante_name = next((n for n in materiales if "bajante" in n.casefold() and ("suero" in n.casefold() or "sol." in n.casefold() or "solucion" in n.casefold() or "solución" in n.casefold())), None)
-        cateter_name = next((n for n in materiales if "cateter" in n.casefold() or "catéter" in n.casefold()), None)
-
-        added = 0
-        if is_paracetamol_1gr:
-            # Paracetamol 1gr: SIEMPRE agregar bajante, y catéter (si no está)
-            if bajante_name:
-                self.insert_or_increment_cart_item("Materiales", bajante_name, materiales[bajante_name], 1)
-                added += 1
-            if cateter_name and not self._is_in_cart(cateter_name):
-                self.insert_or_increment_cart_item("Materiales", cateter_name, materiales[cateter_name], 1)
-                added += 1
-        elif is_solucion and not self.bajante_added_for_solucion:
-            # Solución: Agregar bajante Y catéter la primera vez (si no están)
-            if bajante_name and not self._is_in_cart(bajante_name):
-                self.insert_or_increment_cart_item("Materiales", bajante_name, materiales[bajante_name], 1)
-                added += 1
-            if cateter_name and not self._is_in_cart(cateter_name):
-                self.insert_or_increment_cart_item("Materiales", cateter_name, materiales[cateter_name], 1)
-                added += 1
-            if added > 0:
-                self.bajante_added_for_solucion = True
-
-        if added:
-            self.bajante_cateter_auto_added = True
-            self.update_totals()
-            FloatingToast("🩺 Bajante de suero y catéter agregados automáticamente", self).show()
 
     def _fill_list(self, widget: QListWidget, items: dict, term: str) -> int:
         widget.clear()
         count = 0
-        category = next((cat for cat, lst in self.source_lists.items() if lst is widget), None)
+        category = next(
+            (cat for cat, lst in self.source_lists.items() if lst is widget), None
+        )
         term_norm = remove_accents(term)
         favorites = {
             item_name
@@ -34269,9 +37066,12 @@ class MainWindow(QMainWindow):
             ),
         )
         for name, price in ordered_items:
-            if term_norm and term_norm not in remove_accents(name): continue
-            effective_price = get_effective_price(category, price) if category else float(price)
-            
+            if term_norm and term_norm not in remove_accents(name):
+                continue
+            effective_price = (
+                get_effective_price(category, price) if category else float(price)
+            )
+
             it = QListWidgetItem(str(name))
             it.setData(Qt.UserRole, (name, effective_price))
             it.setData(CATALOG_CATEGORY_ROLE, category)
@@ -34282,15 +37082,17 @@ class MainWindow(QMainWindow):
                 if is_favorite
                 else "Pulsa la estrella para colocarlo entre los más usados."
             )
-            
+
             it.setToolTip(f"{name}\nRD$ {float(effective_price):,.2f}")
             font = it.font()
             font.setPointSize(self.catalog_font_size)
             font.setBold(True)
             it.setFont(font)
-            
+
             widget.addItem(it)
             count += 1
+        if hasattr(self, "catalog_workspace"):
+            self.catalog_workspace.filled(widget)
         return count
 
     def show_catalog_context_menu(self, pos, category):
@@ -34483,6 +37285,9 @@ class MainWindow(QMainWindow):
             FloatingToast(f"Ya existe '{name}' en {new_category}", self, is_error=True).show()
 
     def refresh_picker(self):
+        controller = getattr(self, "recommendation_controller", None)
+        if controller is not None:
+            controller.prepare_labels()
         term = (self.search.text() or "").strip()
         self._fill_list(self.source_lists["Medicamentos"], self.universal["Medicamentos"], term)
         self._fill_list(self.source_lists["Materiales"], self.universal["Materiales"], term)
@@ -34507,6 +37312,17 @@ class MainWindow(QMainWindow):
         self._last_ui_action = "cambiar ARS"
         proposed_ars = name or ""
         previous_ars = self.current_ars
+        if getattr(self, "_pending_ars_correction", None):
+            self.ars_combo.blockSignals(True)
+            self.ars_combo.setCurrentText(previous_ars)
+            self.ars_combo.blockSignals(False)
+            return
+        admin_correction = (
+            getattr(self, "editing_recibo_id", None) is not None
+            and user_has_permission(self.current_user, PERMISSION_CHANGE_RECEIPT_ARS)
+            and not is_self_pay(form_coverage(self))
+            and not getattr(self, "receipt_read_only", False)
+        )
 
         if proposed_ars and not medication_ars_is_selectable(proposed_ars):
             self.ars_combo.blockSignals(True)
@@ -34535,6 +37351,7 @@ class MainWindow(QMainWindow):
             self.locked_ars
             and proposed_ars != self.locked_ars
             and self.cart_has_ars_items()
+            and not admin_correction
             and not getattr(self, "_reverting_ars_change", False)
         ):
             FloatingToast(
@@ -34553,9 +37370,8 @@ class MainWindow(QMainWindow):
             return
 
         if proposed_ars != previous_ars:
-            self.mascarilla_prompt_done = False
-            self.bajante_cateter_auto_added = False
-            self.bajante_added_for_solucion = False
+            if admin_correction:
+                self._pending_ars_correction = {"previous": previous_ars, "target": proposed_ars}
 
         self.set_current_ars_from_cache(proposed_ars)
 
@@ -34563,6 +37379,7 @@ class MainWindow(QMainWindow):
         self.current_ars = str(ars_name or "").strip()
         self._current_ars_id = 0
         self._current_honorarium_prompt_suppressed = False
+        self._current_honorarium_specialties = {}
         if not self.current_ars:
             self.sala_spin.setValue(0.0)
             for category in ARS_CATEGORIES:
@@ -34577,7 +37394,8 @@ class MainWindow(QMainWindow):
                 "consulta_price" if self.service_type == "CONSULTA"
                 else "sala_emergencia"
             )
-            self.sala_spin.setValue(float(cached.get(price_key) or 0.0))
+            if not getattr(self, "_pending_ars_correction", None):
+                self.sala_spin.setValue(float(cached.get(price_key) or 0.0))
             QTimer.singleShot(
                 0,
                 lambda name=self.current_ars, value=cached:
@@ -34590,6 +37408,23 @@ class MainWindow(QMainWindow):
     def _apply_ars_runtime_data(self, ars_name: str, data: dict):
         if str(ars_name or "") != self.current_ars:
             return
+        pending = getattr(self, "_pending_ars_correction", None)
+        if pending and pending["target"] == ars_name:
+            try:
+                if not data.get("ars_id"):
+                    raise ValueError("La ARS no tiene una tarifa activa.")
+                from receipt_ars_correction import reprice_cart
+                reprice_cart(self, data, get_effective_price)
+            except ValueError as exc:
+                self._pending_ars_correction = None
+                self.ars_combo.blockSignals(True)
+                self.ars_combo.setCurrentText(pending["previous"])
+                self.ars_combo.blockSignals(False)
+                self.current_ars = pending["previous"]
+                QMessageBox.warning(self, "Cambio de ARS", str(exc))
+                return
+            self._pending_ars_correction = None
+            self.authorization_edit.clear()
         price_key = (
             "consulta_price" if self.service_type == "CONSULTA"
             else "sala_emergencia"
@@ -34599,6 +37434,7 @@ class MainWindow(QMainWindow):
         self._current_honorarium_prompt_suppressed = bool(
             data.get("suppress_honorarium_prompt")
         )
+        self._current_honorarium_specialties = honorarium_policy_snapshot(data)
         catalogs = dict(data.get("catalogs") or {})
         for category in ARS_CATEGORIES:
             self.ars_cache[category] = dict(catalogs.get(category) or {})
@@ -34624,6 +37460,11 @@ class MainWindow(QMainWindow):
     def _on_ars_runtime_loaded(self, ars_name: str, data, elapsed_ms: float):
         self._ars_runtime_worker = None
         ARS_RUNTIME_CACHE.put(ars_name, dict(data or {}))
+        from receipt_continuity import remember_tariff
+        try:
+            remember_tariff(ars_name, dict(data or {}))
+        except Exception as exc:
+            write_runtime_log(f"LOCAL_TARIFF_CACHE_FAILED error_type={type(exc).__name__}")
         if ars_name == self.current_ars:
             self._apply_ars_runtime_data(ars_name, dict(data or {}))
         write_runtime_log(
@@ -34636,6 +37477,14 @@ class MainWindow(QMainWindow):
         self, ars_name: str, error_type: str, elapsed_ms: float
     ):
         self._ars_runtime_worker = None
+        pending = getattr(self, "_pending_ars_correction", None)
+        if pending and pending["target"] == ars_name:
+            self._pending_ars_correction = None
+            self.ars_combo.blockSignals(True)
+            self.ars_combo.setCurrentText(pending["previous"])
+            self.ars_combo.blockSignals(False)
+            self.current_ars = pending["previous"]
+            QMessageBox.warning(self, "Cambio de ARS", "No fue posible cargar la tarifa. El cambio no se aplicó.")
         write_runtime_log(
             f"ARSRuntimeCache ars={ars_name} error={error_type} "
             f"background_ms={elapsed_ms:.1f}"
@@ -34654,11 +37503,11 @@ class MainWindow(QMainWindow):
         self._last_ui_action = "abrir Gestión ARS"
         dialog = ARSManagerDialog(self.current_user, self)
         dialog.exec()
+        if getattr(dialog, "universal_catalog_changed", False):
+            self.universal = {category: get_universal(category) for category in UNIVERSAL_CATEGORIES}
         ARS_RUNTIME_CACHE.invalidate()
         names = list(dialog._ars_names or [])
-        self.ars_combo.clear(); self.ars_combo.addItems(names)
-        if self.current_ars not in names and names: self.ars_combo.setCurrentIndex(0)
-        self.on_ars_changed(self.ars_combo.currentText())
+        self._apply_shared_ars_names(names)
 
     def open_universal_catalog_admin(self):
         self.mark_activity()
@@ -34674,9 +37523,13 @@ class MainWindow(QMainWindow):
         if dialog.catalog_changed:
             self.universal = dialog.active_catalogs()
             self.refresh_picker()
+            self._request_material_rules()
 
     def save_sala(self):
         self.mark_activity()
+        if not is_administrator(self.current_user):
+            QMessageBox.warning(self, "Precio de sala", "Sólo ADMIN puede modificar el precio de sala.")
+            return
         if not self.current_ars:
             FloatingToast("Seleccione una ARS primero", self, is_error=True).show()
             return
@@ -34757,31 +37610,124 @@ class MainWindow(QMainWindow):
 
         self.search_and_maybe_switch_tab()
 
+    def _apply_billing_field_policy(self):
+        from billing_field_policy import editable_billing_fields
+        policy = editable_billing_fields(
+            admin=is_administrator(self.current_user),
+            auxiliary=normalize_role(self.current_user.get("role")) == ROLE_AUX,
+            validated=bool(self.current_admission_attention),
+            read_only=bool(getattr(self, "receipt_read_only", False)),
+            editing=getattr(self, "editing_recibo_id", None) is not None,
+            self_pay=is_self_pay(form_coverage(self)),
+        )
+        if (
+            getattr(self, "service_type", "EMERGENCIA") == "CONSULTA"
+            and not (is_administrator(self.current_user) and getattr(self, "editing_recibo_id", None) is not None)
+        ):
+            policy["sala_spin"] = False
+        for name, editable in policy.items():
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(editable)
+        MainWindow._apply_receipt_edit_permissions(self)
+
+    def _apply_receipt_edit_permissions(self):
+        if getattr(self, "editing_recibo_id", None) is None:
+            return
+        editable = user_has_permission(self.current_user, PERMISSION_EDIT_PENDING)
+        insurance_control = getattr(self, "ars_combo", None)
+        if insurance_control is not None:
+            insurance_control.setEnabled(
+                editable
+                and user_has_permission(
+                    self.current_user, PERMISSION_CHANGE_RECEIPT_ARS
+                )
+                and not is_self_pay(form_coverage(self))
+                and not getattr(self, "receipt_read_only", False)
+            )
+        MainWindow._update_receipt_edit_controls(self, editable)
+
+    def _update_receipt_edit_controls(self, editable):
+        for name in ("btn_generate", "authorization_edit", "btn_add"):
+            control = getattr(self, name, None)
+            if control is None:
+                continue
+            previous = control.property("permissionPriorEnabled")
+            if not editable:
+                if previous is None:
+                    control.setProperty("permissionPriorEnabled", control.isEnabled())
+                control.setEnabled(False)
+            elif previous is not None:
+                control.setEnabled(
+                    bool(previous) and not getattr(self, "receipt_read_only", False)
+                )
+                control.setProperty("permissionPriorEnabled", None)
+
     def _update_document_flow_ui(self):
+        from billing_workspace_design import update_billing_summary
+
+        update_billing_summary(self)
+        MainWindow._apply_billing_field_policy(self)
         low_height = bool(getattr(self, "_low_height_mode", False))
         patient_validated = bool(self.current_admission_attention)
-        privileged_unlinked = (
-            not patient_validated
-            and can_bypass_patient_verification(self.current_user)
+        privileged_unlinked = not patient_validated and can_bypass_patient_verification(
+            self.current_user
         )
         state, ready, hint = billing_readiness_presentation(
             patient_validated=patient_validated,
             authorization=self.authorization_edit.text(),
             privileged_unlinked=privileged_unlinked,
             low_height=low_height,
+            editing=getattr(self, "editing_recibo_id", None) is not None,
         )
+        if is_self_pay(form_coverage(self)):
+            state, ready, hint = (
+                "ready",
+                True,
+                "COBRO DIRECTO · Tarifa SENASA Contributivo. No requiere autorización ni verificación.",
+            )
         self.document_flow_hint.setProperty("state", state)
         self.document_flow_hint.setText(hint)
         self.document_flow_hint.style().unpolish(self.document_flow_hint)
         self.document_flow_hint.style().polish(self.document_flow_hint)
+        if is_self_pay(form_coverage(self)):
+            self.btn_validate_admission.hide()
+            self.authorization_edit.setEnabled(False)
+            self.exemption_reason_edit.setVisible(
+                self.payment_combo.currentData() == "EXONERADO"
+            )
+            if not self.editing_recibo_id:
+                self.btn_generate.setText("GUARDAR RECIBO DE COBRO (F5)")
+            if getattr(self, "offline_login", False):
+                self.document_flow_hint.setText("SIN CONEXIÓN · Recibo local pendiente de validación central.")
+                self.btn_generate.setText("GUARDAR RECIBO LOCAL (F5)")
+            return
+        if hasattr(self, "btn_validate_admission"):
+            self.btn_validate_admission.show()
         if not self.editing_recibo_id:
             self.btn_generate.setText(
-                "GUARDAR PARA AUDITORÍA (F5)" if ready
+                "GUARDAR PARA AUDITORÍA (F5)"
+                if ready
                 else "GUARDAR E IMPRIMIR PRELIMINAR (F5)"
             )
+        if getattr(self, "offline_login", False):
+            self.document_flow_hint.setText("SIN CONEXIÓN · Los recibos se guardan localmente y quedan pendientes de validación central.")
+            self.btn_generate.setText("GUARDAR RECIBO LOCAL (F5)")
+
+    def _coverage_conflicts_with_cart(self, coverage):
+        if not hasattr(self, "current_ars"):
+            return False
+        target_ars = tariff_ars(coverage_code(coverage), self.current_ars)
+        return bool(target_ars and getattr(self, "locked_ars", None) and target_ars != self.locked_ars and self.cart_has_ars_items())
 
     def on_coverage_changed(self, coverage):
         """Separa la condición de cobertura de las aseguradoras reales."""
+        if MainWindow._coverage_conflicts_with_cart(self, coverage):
+            self.coverage_combo.blockSignals(True)
+            self.coverage_combo.setCurrentText(getattr(self, "_last_coverage", "Asegurado"))
+            self.coverage_combo.blockSignals(False)
+            FloatingToast("Quite los ítems con otra tarifa antes de cambiar la cobertura.", self, is_error=True).show()
+            return
         if self.current_admission_attention:
             expected_uninsured = bool(
                 self.current_admission_attention.get("uninsured")
@@ -34801,21 +37747,26 @@ class MainWindow(QMainWindow):
                     is_error=True,
                 ).show()
                 return
-        uninsured = coverage == "No asegurado"
-        self.ars_combo.setEnabled(not uninsured)
-        self.btn_ars_mgmt.setEnabled(not uninsured)
-        self.authorization_edit.setEnabled(not uninsured)
-        if uninsured:
+        self_pay = is_self_pay(coverage_code(coverage))
+        self._last_coverage = coverage
+        if hasattr(self, "payment_combo"):
+            from self_pay_billing import payment_states, PAYMENT_LABELS
+            self.payment_combo.blockSignals(True)
+            self.payment_combo.clear()
+            for state in payment_states(coverage_code(coverage)):
+                self.payment_combo.addItem(PAYMENT_LABELS[state], state)
+            self.payment_combo.blockSignals(False)
+            self.payment_combo.setVisible(self_pay)
+            self.exemption_reason_edit.setVisible(self_pay)
+        self.ars_combo.setEnabled(not self_pay)
+        self.btn_ars_mgmt.setEnabled(not self_pay)
+        self.authorization_edit.setEnabled(not self_pay)
+        if self_pay:
             self.authorization_edit.clear()
             self.ars_combo.blockSignals(True)
-            self.ars_combo.setCurrentIndex(-1)
+            self.ars_combo.setCurrentText(CONTRIBUTIVE_TARIFF)
             self.ars_combo.blockSignals(False)
-            self.current_ars = ""
-            self.locked_ars = None
-            for category in ARS_CATEGORIES:
-                self.ars_cache[category] = {}
-            self.refresh_picker()
-            self.sala_spin.setValue(0.0)
+            self.set_current_ars_from_cache(CONTRIBUTIVE_TARIFF)
         elif self.ars_combo.count() > 0:
             self.ars_combo.setCurrentIndex(0)
             self.on_ars_changed(self.ars_combo.currentText())
@@ -34849,10 +37800,24 @@ class MainWindow(QMainWindow):
             FloatingToast("Seleccione un ítem", self, is_error=True).show()
             return
 
+        MainWindow._add_catalog_selection(self, category, item)
+
+    def _add_catalog_selection(self, category, item):
         name, price = item.data(Qt.UserRole)
         qty = int(self.qty.value())
 
-        self.insert_or_increment_cart_item(category, name, price, qty)
+        configured_materials = False
+        if category == "Medicamentos":
+            try:
+                configured_materials = self.material_cart.prepare_add(name, qty)
+            except ValueError as error:
+                FloatingToast(str(error), self, is_error=True).show()
+                return
+
+        if self.insert_or_increment_cart_item(category, name, price, qty) == "blocked":
+            return
+        if configured_materials:
+            self.material_cart.finish_add(name)
 
         self.update_totals()
         self.search.clear()
@@ -34862,9 +37827,7 @@ class MainWindow(QMainWindow):
         FloatingToast("✅ Añadido al recibo", self).show()
 
         self.maybe_auto_add_guantes(category)
-        self.maybe_auto_add_bajante_cateter(name)
         self.maybe_prompt_honorario(category)
-        self.maybe_prompt_mascarilla(category, name)
 
     def show_cart_context_menu(self, pos):
         row = self.cart_table.rowAt(pos.y())
@@ -34907,6 +37870,9 @@ class MainWindow(QMainWindow):
     def _remove_cart_row(self, row):
         self.mark_activity()
         if 0 <= row < self.cart_table.rowCount():
+            name_item = self.cart_table.item(row, 1)
+            _material_cart_action(self, "removing", row)
+            row = self.cart_table.row(name_item)
             self.cart_table.removeRow(row)
             self.update_totals()
             if self.cart_table.rowCount() > 0:
@@ -34920,36 +37886,48 @@ class MainWindow(QMainWindow):
             FloatingToast("🗑️ Ítem removido", self).show()
 
     def update_totals(self):
-        total = 0.0
-        medicamentos_sub = 0.0
-        materiales_sub = 0.0
-        
+        from billing_money import money
+
+        total = money(0)
+        medicamentos_sub = money(0)
+        materiales_sub = money(0)
+
         for r in range(self.cart_table.rowCount()):
             cat = self.cart_table.item(r, 0).text()
-            sub = float(self.cart_table.item(r, 4).text().replace('$', '').replace(',', ''))
+            sub = money(
+                self.cart_table.item(r, 4).text().replace("$", "").replace(",", "")
+            )
             total += sub
             if "Medicamentos" in cat:
                 medicamentos_sub += sub
             elif "Materiales" in cat:
                 materiales_sub += sub
-        
-        total += self.sala_spin.value()
-        
+
+        total += money(self.sala_spin.value())
+
         txt = f"Total: RD$ {total:,.2f}"
         self.lbl_total.setText(txt)
         self.lbl_sub_medicamentos.setText(f"Medicamentos: RD$ {medicamentos_sub:,.2f}")
         self.lbl_sub_materiales.setText(f"Materiales: RD$ {materiales_sub:,.2f}")
+        from billing_workspace_design import update_billing_summary
 
-    def reset_all(self):
+        update_billing_summary(self)
+
+    def reset_all(self, *, preserve_claim=None):
+        self.receipt_identity_nss = ""
+        self._editing_specialty_snapshot = ""
+        _material_cart_action(self, "reset")
+        self._pending_ars_correction = None
+        schedule_replaced_admission_claim_release(
+            self.current_admission_attention,
+            preserve_claim,
+            session_id=self.session_id,
+        )
         self.mark_activity()
         self.search.clear()
         self.qty.setValue(1)
-        self.locked_ars = None # LIBERAR ARS AL LIMPIAR
+        self.locked_ars = None  # LIBERAR ARS AL LIMPIAR
         self._honorarium_prompted_ars.clear()
-        self.guantes_auto_added = False
-        self.bajante_cateter_auto_added = False
-        self.bajante_added_for_solucion = False
-        self.mascarilla_prompt_done = False
         self.editing_recibo_id = None
         self.editing_recibo_numero = None
         self.current_admission_attention = None
@@ -34966,7 +37944,7 @@ class MainWindow(QMainWindow):
         self.name_edit.clear()
         self.name_edit.setReadOnly(False)
         self.date_edit.setReadOnly(False)
-        self.btn_validate_admission.setText("VERIFICAR PACIENTE PARA FACTURAR")
+        self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
         self.btn_validate_admission.setToolTip(
             "Busca una atención pendiente del turno actual o anterior por NSS, "
             "cédula, nombre o número de atención."
@@ -34975,12 +37953,17 @@ class MainWindow(QMainWindow):
         self.dx_edit.clear()
         self.authorization_edit.clear()
         self.date_edit.setDate(QDate.currentDate())
+        if hasattr(self, "exemption_reason_edit"):
+            self.exemption_reason_edit.clear()
         self.sala_spin.setEnabled(True)
         self.coverage_combo.setCurrentText("Asegurado")
         self._set_receipt_read_only_mode(False)
         self._responsive_mode = None
         self._update_responsive_ui()
         self._update_document_flow_ui()
+        pending_ars = getattr(self, "_pending_shared_ars_names", None)
+        if pending_ars is not None:
+            self._apply_shared_ars_names(pending_ars)
 
     def cancel_edit(self):
         self.reset_all()
@@ -35009,6 +37992,7 @@ class MainWindow(QMainWindow):
                 editor = self.cart_table.cellWidget(row, column)
                 if editor is not None:
                     editor.setEnabled(editable)
+        MainWindow._apply_billing_field_policy(self)
 
     def open_receipt_in_billing(self, recibo_id: int):
         """Punto canónico para cargar un recibo existente en Facturación."""
@@ -35025,6 +38009,8 @@ class MainWindow(QMainWindow):
     ):
         try:
             data = get_recibo_data(recibo_id)
+            from receipt_edit_integrity import receipt_service_date
+            service_date = receipt_service_date(data.get("fecha"))
         except Exception as exc:
             QMessageBox.critical(self, "Editar recibo", f"No se pudo cargar el recibo:\n{exc}")
             return False
@@ -35036,7 +38022,8 @@ class MainWindow(QMainWindow):
             )
             return False
         status = str(data.get("estado_facturacion") or BILLING_UNCLASSIFIED)
-        read_only = status not in (BILLING_PENDING, BILLING_UNCLASSIFIED)
+        direct_receipt = data.get("receipt_origin") == "SELF_PAY"
+        read_only = status not in (BILLING_PENDING, BILLING_UNCLASSIFIED) and not direct_receipt
         if read_only and not allow_read_only:
             QMessageBox.warning(
                 self, "Edición bloqueada",
@@ -35075,6 +38062,7 @@ class MainWindow(QMainWindow):
         self.btn_cancel_edit.show()
         self.editing_recibo_id = recibo_id
         self.editing_recibo_numero = data["numero"]
+        self.service_type = str(data.get("service_type") or "EMERGENCIA").upper()
         if data.get("admission_atencion_id"):
             self._apply_admission_attention(
                 {
@@ -35082,6 +38070,7 @@ class MainWindow(QMainWindow):
                     "patient_id": data.get("admission_paciente_id"),
                     "name": data.get("nombre"),
                     "service_date": data.get("fecha"),
+                    "attention_type": self.service_type,
                     "nss_clean": data.get("admission_nss_snapshot"),
                     "cedula_clean": data.get("admission_cedula_snapshot"),
                     "ars": data.get("admission_ars_snapshot"),
@@ -35089,6 +38078,7 @@ class MainWindow(QMainWindow):
                     "source_instance_id": data.get(
                         "admission_source_instance_id"
                     ),
+                    "global_attention_id": data.get("admission_global_attention_id"),
                     "snapshot_hash": data.get("admission_snapshot_hash"),
                     "coverage_status": data.get(
                         "admission_coverage_status"
@@ -35115,27 +38105,32 @@ class MainWindow(QMainWindow):
             self.btn_validate_admission.setText("Sin vínculo a atención")
             set_button_role(self.btn_validate_admission, "warning")
 
+        from self_pay_billing import PAYMENT_LABELS
+        status_text = PAYMENT_LABELS.get(data.get("payment_status"), billing_status_label(status))
         self.lbl_edit_mode.setText(
-            f"EDICIÓN: RECIBO N° {data['numero']} · {billing_status_label(status)} · "
+            f"EDICIÓN: RECIBO N° {data['numero']} · {status_text} · "
             f"Versión {int(data.get('revision_version') or 0)}"
         )
         self.btn_generate.setText("GUARDAR CAMBIOS DEL RECIBO (F5)")
 
+        self.receipt_identity_nss = str(data.get("admission_nss_snapshot") or "")
+        self._editing_specialty_snapshot = data.get("specialty_snapshot")
         self.name_edit.setText(data["nombre"])
         self.dx_edit.setText(data["dx"])
         self.authorization_edit.setText(data.get("numero_autorizacion") or "")
-        try:
-            self.date_edit.setDate(QDate.fromString(data["fecha"], "yyyy-MM-dd"))
-        except Exception:
-            pass
+        self.date_edit.setDate(QDate.fromString(service_date, "yyyy-MM-dd"))
 
         coverage = data.get("tipo_cobertura") or ("NO_ASEGURADO" if not data.get("ars") else "ASEGURADO")
-        self.coverage_combo.setCurrentText("No asegurado" if coverage == "NO_ASEGURADO" else "Asegurado")
-        ars_name = data["ars"]
+        self.coverage_combo.setCurrentText(coverage_label(coverage))
+        if is_self_pay(coverage) and hasattr(self, "payment_combo"):
+            self.payment_combo.setCurrentIndex(self.payment_combo.findData(data.get("payment_status") or "PAGADO"))
+            self.exemption_reason_edit.setText(str(data.get("exemption_reason") or ""))
+        ars_name = tariff_ars(coverage, data["ars"])
         if ars_name in [self.ars_combo.itemText(i) for i in range(self.ars_combo.count())]:
             self.ars_combo.setCurrentText(ars_name)
         else:
-            self.ars_combo.setCurrentIndex(0)
+            self.ars_combo.addItem(ars_name)
+            self.ars_combo.setCurrentText(ars_name)
 
         self.sala_spin.setValue(float(data["sala"]))
 
@@ -35178,6 +38173,11 @@ class MainWindow(QMainWindow):
         return True
 
     def generate_pdf(self):
+        if getattr(self, "_receipt_save_in_progress", False) is True:
+            return
+        if getattr(self, "_pending_ars_correction", None):
+            QMessageBox.information(self, "Cambio de ARS", "Espere a que se cargue y recalcule la nueva tarifa.")
+            return
         self.mark_activity()
         if self.receipt_read_only:
             QMessageBox.information(
@@ -35186,10 +38186,20 @@ class MainWindow(QMainWindow):
                 "Este recibo está completo y se abrió en modo de solo consulta.",
             )
             return
+        self_pay = is_self_pay(form_coverage(self))
+        if self_pay:
+            from self_pay_billing import validate_payment
+            try:
+                validate_payment(form_coverage(self), self.payment_combo.currentData(), self.exemption_reason_edit.text())
+            except ValueError as exc:
+                FloatingToast(str(exc), self, is_error=True).show()
+                self.exemption_reason_edit.setFocus()
+                return
         if (
             self.editing_recibo_id is None
             and not self.current_admission_attention
             and can_bypass_patient_verification(self.current_user)
+            and not self_pay
         ):
             role = normalize_role(self.current_user.get("role"))
             self.current_verification_bypass = {
@@ -35198,7 +38208,7 @@ class MainWindow(QMainWindow):
                 "username": str(self.current_user.get("username") or ""),
                 "device": str(os.environ.get("COMPUTERNAME") or "ESTACION"),
             }
-        if self.editing_recibo_id is None and not self.current_admission_attention:
+        if self.editing_recibo_id is None and not self.current_admission_attention and not self_pay:
             if not (
                 self.current_verification_bypass
                 and can_bypass_patient_verification(self.current_user)
@@ -35209,50 +38219,6 @@ class MainWindow(QMainWindow):
                     is_error=True,
                 ).show()
                 self.btn_validate_admission.setFocus()
-                return
-        if self.current_admission_attention:
-            attention_id = (
-                self.current_admission_attention.get("attention_id")
-                or self.current_admission_attention.get("admission_atencion_id")
-            )
-            try:
-                live_attention = get_projected_billable_attention(
-                    int(attention_id),
-                    str(
-                        self.current_admission_attention.get("source_instance_id")
-                        or "LEGACY"
-                    ),
-                    current_user=self.current_user,
-                )
-            except Exception as exc:
-                QMessageBox.critical(
-                    self,
-                    "Verificar Admisión",
-                    "No se pudo verificar la atención central. "
-                    "El recibo permanece pendiente y no se guardó.",
-                )
-                write_runtime_log(f"Verificación central de Admisión: {exc}")
-                return
-            if not live_attention:
-                QMessageBox.warning(
-                    self,
-                    "Atención excluida",
-                    "La atención fue anulada, cambió a Urgencia o dejó de estar "
-                    "disponible. El recibo no se guardó.",
-                )
-                return
-            self.current_admission_attention = live_attention.snapshot()
-            live_ars = str(
-                self.current_admission_attention.get("canonical_ars")
-                or self.current_admission_attention.get("ars")
-                or ""
-            )
-            if live_ars and not medication_ars_is_selectable(live_ars):
-                QMessageBox.information(
-                    self,
-                    "Facturación de medicamentos",
-                    "SENASA SUBSIDIADO no se factura en este módulo.",
-                )
                 return
         patient = self.name_edit.text().strip()
         if not patient:
@@ -35265,22 +38231,17 @@ class MainWindow(QMainWindow):
             return
         self._last_generate_time = now
         date_str = self.date_edit.date().toString("yyyy-MM-dd")
-        dx_raw = self.dx_edit.text().strip()
+        try:
+            from diagnosis_recommendation_ui import normalize_receipt_diagnosis
 
-        today = QDate.currentDate()
-        selected_date = self.date_edit.date()
-        days_past = selected_date.daysTo(today)
-
-        if days_past < 0:
-            FloatingToast("❌ No puedes crear recibos con fechas futuras", self, is_error=True).show()
+            billing_authorization(self.authorization_edit.text())
+            require_preliminary_authorization_for_user(self.current_user, self.authorization_edit.text(), form_coverage(self))
+            normalize_receipt_diagnosis(self)
+            dx_raw = self.dx_edit.text().strip()
+            is_backdated = validate_receipt_date_for_user(date_str, self.current_user)
+        except (ValueError, PermissionError) as exc:
+            FloatingToast(str(exc), self, is_error=True).show()
             return
-
-        is_backdated = 0
-        if days_past > 2:
-            is_backdated = 1
-            if self.current_user.get('role') not in (ROLE_ADMIN, ROLE_AUDIT):
-                FloatingToast("❌ Fechas mayores a 48h requieren rol Administrador o Facturador de Auditoría", self, is_error=True).show()
-                return
 
         grouped_dict = {cat: [] for cat in ALL_CATEGORIES}
         for r in range(self.cart_table.rowCount()):
@@ -35295,9 +38256,11 @@ class MainWindow(QMainWindow):
             
         grouped = [(c, grouped_dict[c]) for c in ALL_CATEGORIES if grouped_dict[c]]
 
+        from billing_money import sum_money
+
         sala = self.sala_spin.value()
-        subtotales = {label: sum(sub for _, _, _, sub, _ in lst) for label, lst in grouped}
-        total_general = sum(subtotales.values()) + sala
+        subtotales = {label: float(sum_money(sub for _, _, _, sub, _ in lst)) for label, lst in grouped}
+        total_general = float(sum_money([*subtotales.values(), sala]))
 
         if (
             self.coverage_combo.currentText() == "Asegurado"
@@ -35314,6 +38277,7 @@ class MainWindow(QMainWindow):
             FloatingToast("No hay ítems para facturar", self, is_error=True).show()
             return
 
+        self._receipt_save_in_progress = True
         self.btn_generate.setEnabled(False)
         self.btn_generate.setText("⏳ Generando y guardando...")
 
@@ -35322,10 +38286,11 @@ class MainWindow(QMainWindow):
             "date_str": date_str,
             "dx_raw": dx_raw,
             "ars_name": self.current_ars,
-            "coverage": "NO_ASEGURADO" if self.coverage_combo.currentText() == "No asegurado" else "ASEGURADO",
+            "coverage": coverage_code(self.coverage_combo.currentText()),
             "sala": sala,
             "grouped": grouped,
             "total_general": total_general,
+            "medication_markup_version": cart_medication_markup_version(self.cart_table),
             "editing_id": self.editing_recibo_id,
             "editing_num": self.editing_recibo_numero,
             "current_user": dict(self.current_user),
@@ -35338,51 +38303,45 @@ class MainWindow(QMainWindow):
             "verification_bypass": copy.deepcopy(
                 self.current_verification_bypass
             ),
+            "payment_status": self.payment_combo.currentData() if self_pay else "",
+            "exemption_reason": self.exemption_reason_edit.text() if self_pay else "",
         })
 
-    def _send_ctrl_p(self):
-        try:
-            import time
-            time.sleep(0.6)
-            import ctypes
-            ctypes.windll.user32.keybd_event(0x11, 0, 0, 0)
-            ctypes.windll.user32.keybd_event(0x50, 0, 0, 0)
-            ctypes.windll.user32.keybd_event(0x50, 0, 2, 0)
-            ctypes.windll.user32.keybd_event(0x11, 0, 2, 0)
-        except Exception as e:
-            print(f"[PDF] Error al enviar Ctrl+P: {e}")
+    @Slot()
+    def _show_receipt_print_failure(self):
+        FloatingToast(
+            "Recibo guardado. Revisa la cola de impresión antes de imprimirlo manualmente.",
+            self,
+            is_error=True,
+        ).show()
 
     def _open_pdf_after_generation(self, pdf_path: str, auto_print: bool = False):
-        try:
-            if not os.path.exists(pdf_path):
-                print(f"[PDF] Archivo no encontrado: {pdf_path}")
-                return
-            if sys.platform == "win32":
-                try:
-                    os.startfile(pdf_path)
-                except Exception as e:
-                    print(f"[PDF] os.startfile falló: {e}")
-                    try:
-                        startupinfo = subprocess.STARTUPINFO()
-                        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                        subprocess.Popen(["cmd", "/c", "start", "", pdf_path], startupinfo=startupinfo)
-                    except Exception as e2:
-                        print(f"[PDF] Error al abrir PDF (fallback): {e2}")
-                        return
-                if auto_print:
-                    QTimer.singleShot(800, self._send_ctrl_p)
-                    FloatingToast("🖨️ Abriendo panel de impresión...", self).show()
+        if not os.path.isfile(pdf_path):
+            return
+        pool = QThreadPool.globalInstance()
+        if auto_print:
+            print_failed = self.pdf_worker.signals.print_failed
+            pool.start(lambda: _print_generated_receipt(pdf_path, print_failed.emit))
+        pool.start(lambda: _open_generated_receipt(pdf_path))
+
+    def _handle_local_receipt_reopen(self, message, pdf_path):
+        if str(message).startswith("__LOCAL_RECEIPT_REOPENED__:"):
+            if pdf_path:
+                self._open_pdf_after_generation(pdf_path)
             else:
-                open_file_path(pdf_path)
-        except Exception as e:
-            print(f"[PDF] Error al abrir/Imprimir PDF: {e}")
-            try:
-                import webbrowser
-                webbrowser.open(f"file:///{pdf_path}")
-            except Exception as e2:
-                print(f"[PDF] Error al abrir PDF (fallback): {e2}")
+                QMessageBox.warning(self, "Recibo local", "La copia PDF no pudo generarse; los datos se conservan.")
+            return True
+        return False
 
     def on_pdf_generated(self, success, message, pdf_path, recibo_number):
+        if self._handle_local_receipt_reopen(message, pdf_path):
+            return
+        self._receipt_save_in_progress = False
+        render_failed = str(message).startswith("__RECEIPT_SAVED_RENDER_ERROR__:")
+        if success and pdf_path and not render_failed:
+            self._open_pdf_after_generation(
+                pdf_path, auto_print=bool(self.preferences.get("auto_print"))
+            )
         selected_date_before_reset = self.date_edit.date()
 
         self.btn_generate.setEnabled(True)
@@ -35391,8 +38350,12 @@ class MainWindow(QMainWindow):
         if success:
             self.reset_all()
             self.date_edit.setDate(selected_date_before_reset)
-            FloatingToast(f"Recibo N° {recibo_number} guardado correctamente", self).show()
-            if str(message).startswith("__RECEIPT_SAVED_RENDER_ERROR__:"):
+            local_saved = str(message).startswith("__LOCAL_RECEIPT_SAVED__:")
+            saved_message = local_receipt_saved_message(message, recibo_number)
+            FloatingToast(saved_message, self).show()
+            if local_saved and not pdf_path:
+                QMessageBox.warning(self, "Recibo local guardado", "Los datos están guardados localmente, pero la copia PDF no pudo generarse. Puede recuperarla desde Recibos locales.")
+            if render_failed:
                 QMessageBox.warning(
                     self,
                     "Recibo guardado",
@@ -35400,9 +38363,6 @@ class MainWindow(QMainWindow):
                     "pero no fue posible generar la copia temporal:\n"
                     + str(message).split(":", 1)[1],
                 )
-            elif pdf_path:
-                auto_print = bool(self.preferences.get("auto_print"))
-                self._open_pdf_after_generation(pdf_path, auto_print=auto_print)
         else:
             if str(message).startswith("__ADMISSION_UNAVAILABLE__:"):
                 QMessageBox.warning(
@@ -35463,8 +38423,8 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Seleccionar archivo Word", "", "Word (*.docx)")
         if not path: return
         try:
-            if current_cat in UNIVERSAL_CATEGORIES:
-                summary = import_word_to_universal_catalog(path)
+            target, summary = import_word_catalog(path, current_cat, self.current_ars)
+            if target == "universal":
                 self.universal["Medicamentos"] = get_universal("Medicamentos")
                 self.universal["Materiales"] = get_universal("Materiales")
                 log_action(
@@ -35473,18 +38433,7 @@ class MainWindow(QMainWindow):
                     module="Facturación", entity_type="catálogo_universal",
                     entity_id=os.path.basename(path), ars_name="CATÁLOGO UNIVERSAL",
                 )
-                QMessageBox.information(
-                    self, "Importación completada",
-                    (f"Medicamentos — Actualizados: {summary['Medicamentos']['updated']} | Nuevos: {summary['Medicamentos']['inserted']}\n"
-                     f"Materiales   — Actualizados: {summary['Materiales']['updated']} | Nuevos: {summary['Materiales']['inserted']}\n\n"
-                     f"Regla aplicada: Medicamentos guardados a precio base y mostrados con "
-                     f"+{get_medication_markup_percent():.2f}% en Facturación.")
-                )
             else:
-                if not self.current_ars:
-                    FloatingToast("Selecciona una ARS primero", self, is_error=True).show()
-                    return
-                summary = import_word_to_ars_catalog(path, self.current_ars)
                 for cat in ARS_CATEGORIES:
                     self.ars_cache[cat] = get_ars_items(cat, self.current_ars)
                 log_action(
@@ -35493,14 +38442,11 @@ class MainWindow(QMainWindow):
                     module="Gestión ARS", entity_type="importación_ars",
                     entity_id=os.path.basename(path), ars_name=self.current_ars,
                 )
-                QMessageBox.information(
-                    self, "Importación completada",
-                    (f"ARS: {self.current_ars}\n\n"
-                     f"Laboratorios — Actualizados: {summary['Laboratorios']['updated']} | Nuevos: {summary['Laboratorios']['inserted']}\n"
-                     f"Imágenes     — Actualizados: {summary['Imágenes']['updated']} | Nuevos: {summary['Imágenes']['inserted']}\n"
-                     f"Procedimientos — Actualizados: {summary['Procedimientos']['updated']} | Nuevos: {summary['Procedimientos']['inserted']}\n"
-                     f"Honorarios     — Actualizados: {summary['Honorarios']['updated']} | Nuevos: {summary['Honorarios']['inserted']}")
-                )
+            QMessageBox.information(
+                self,
+                "Importación completada",
+                word_catalog_import_message(target, summary, self.current_ars),
+            )
             self.refresh_picker()
             self.search_and_maybe_switch_tab()
         except Exception as e:
@@ -35527,33 +38473,6 @@ class MainWindow(QMainWindow):
             return
         DatabaseCapacityDialog(self).exec()
 
-    def open_admission_database_import(self):
-        if not user_is_admin(self.current_user):
-            QMessageBox.warning(
-                self,
-                "Acceso denegado",
-                "Solo Administrador puede actualizar la base central de Admisión.",
-            )
-            return
-        manager = getattr(self, "_admission_import_task_manager", None)
-        if manager is None:
-            manager = AdmissionDatabaseImportTaskManager(
-                self.current_user,
-                getattr(self, "device_id", ""),
-                self,
-            )
-            self._admission_import_task_manager = manager
-        else:
-            manager.set_context(self.current_user, getattr(self, "device_id", ""))
-        manager.recover_durable_task()
-        dialog = AdmissionDatabaseImportDialog(
-            self.current_user,
-            getattr(self, "device_id", ""),
-            self,
-            task_manager=manager,
-        )
-        dialog.exec()
-
     def open_ars_honorarium_settings(self):
         self.mark_activity()
         ARSHonorariumSettingsDialog(self.current_user, self).exec()
@@ -35577,9 +38496,107 @@ class MainWindow(QMainWindow):
         self._reports_dialog = dialog
         dialog.show()
 
+    def open_self_pay_history(self):
+        from self_pay_history_dialog import SelfPayHistoryDialog
+        dialog = SelfPayHistoryDialog(
+            db_connect,
+            actor=str(self.current_user.get("full_name") or self.current_user["username"]),
+            logo=LOGO_PATH,
+            open_receipt=resolve_receipt_document_path,
+            edit_receipt=self.open_receipt_in_billing,
+            preview=self._preview_self_pay_report,
+            new_receipt=self.start_self_pay_receipt,
+            parent=self,
+        )
+        dialog.exec()
+
+    def start_self_pay_receipt(self, code):
+        if self.cart_table.rowCount() or self.name_edit.text().strip():
+            if QMessageBox.question(self, "Nuevo cobro", "¿Descartar el borrador actual e iniciar un nuevo cobro?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+        self.reset_all()
+        self.coverage_combo.setCurrentText(coverage_label(code))
+        self.name_edit.setFocus()
+
+    def _preview_self_pay_report(self, path):
+        preview = ComparisonPdfDialog(str(path), self, dialog_title="Cobros directos", detail_text="Puede imprimir o guardar una copia de este documento.")
+        preview.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        preview.setWindowModality(Qt.WindowModality.WindowModal)
+        self._self_pay_preview = preview
+        preview.show()
+
     def open_receipts_history_dialog(self):
         self.mark_activity()
+        if self.offline_login:
+            self.open_local_receipts_dialog()
+            return
         ReceiptHistoryDialog(main_window=self, parent=self).exec()
+
+    def open_local_receipts_dialog(self):
+        from local_receipts_dialog import LocalReceiptsDialog
+        LocalReceiptsDialog(self).exec()
+
+    def _ensure_emergency_workspace(self):
+        if self.emergency_workspace is not None:
+            return
+        self.emergency_workspace = EmergencyWorkspacePage(
+            self.current_user, self.session_id, self
+        )
+        self.admission_page = self.emergency_workspace.queue_page
+        self.full_admission_page = self.emergency_workspace.full_page
+        self.emergency_workspace.billing_requested.connect(
+            self._send_emergency_history_to_billing
+        )
+        self.emergency_workspace.attention_selected.connect(
+            self._use_admission_attention_from_module
+        )
+        self.emergency_workspace.shift_closure_ready.connect(
+            self.process_shift_closure_report
+        )
+        self.emergency_workspace.projection_changed.connect(
+            self._refresh_admission_billing_views
+        )
+        self.emergency_workspace.shift_changed.connect(
+            self._refresh_admission_billing_views
+        )
+        self.theme_toggled.connect(self.emergency_workspace.apply_theme)
+        self.emergency_workspace.apply_theme(self.is_dark_mode)
+        self.main_module_stack.addWidget(self.emergency_workspace)
+
+    def _reset_permission_tabs(self, labels):
+        self.module_tabs.blockSignals(True)
+        while self.module_tabs.count():
+            self.module_tabs.removeTab(0)
+        for label in labels:
+            self.module_tabs.addTab(label)
+
+    def _refresh_permission_modules(self):
+        labels = main_module_labels_for_user(self.current_user)
+        current = tuple(
+            self.module_tabs.tabText(i) for i in range(self.module_tabs.count())
+        )
+        if labels == current:
+            return
+        MainWindow._reset_permission_tabs(self, labels)
+        self.emergency_module_index = (
+            labels.index("Emergencias") if "Emergencias" in labels else None
+        )
+        self.billing_module_index = labels.index("Facturación")
+        self.monthly_lists_module_index = (
+            labels.index("Listados de ARS") if "Listados de ARS" in labels else None
+        )
+        if self.emergency_module_index is not None:
+            self._ensure_emergency_workspace()
+        if (
+            self.monthly_lists_module_index is not None
+            and self.monthly_lists_page is None
+            and not self.offline_login
+        ):
+            self.monthly_lists_page = MonthlyBillingListsPage(self.current_user, self)
+            self.main_module_stack.addWidget(self.monthly_lists_page)
+        self.module_tabs.setCurrentIndex(self.billing_module_index)
+        self.module_tabs.blockSignals(False)
+        self._switch_main_module(self.billing_module_index)
 
     def _switch_main_module(self, index: int):
         switch_started = perf_counter()
@@ -35669,7 +38686,7 @@ class MainWindow(QMainWindow):
         if quick_list is not None and hasattr(quick_list, "refresh_data"):
             quick_list.refresh_data()
 
-    def _use_admission_attention_from_module(self, attention):
+    def _use_admission_attention_from_module(self, attention, *, from_history=False):
         """Revalida la atención antes de usarla y evita recibos duplicados."""
         self.mark_activity()
         attention_ars = str(
@@ -35702,10 +38719,79 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self._validation_claim_worker = worker
-        worker.completed.connect(self._on_admission_claim_completed)
+        worker.completed.connect(
+            self._on_history_billing_claim_completed
+            if from_history else self._on_admission_claim_completed
+        )
         worker.failed.connect(self._on_admission_claim_failed)
         worker.finished.connect(worker.deleteLater)
         worker.start()
+
+    def _send_emergency_history_to_billing(self, identity):
+        if isinstance(identity, dict) and identity.get("receipt_id"):
+            if self.open_receipt_in_billing(int(identity["receipt_id"])):
+                self.module_tabs.setCurrentIndex(self.billing_module_index)
+            return
+        if not can_access_billing_admission_history(self.current_user):
+            QMessageBox.warning(
+                self, "Facturación", "Tu rol no permite esta operación."
+            )
+            return
+        if self._validation_claim_worker is not None:
+            return
+        self._validation_flow_started_at = perf_counter()
+        self.btn_validate_admission.setEnabled(False)
+        self.btn_validate_admission.setText("Consultando atención…")
+        worker = AdmissionHistoryEligibilityWorker(
+            identity,
+            self.current_user,
+            self.session_id,
+            self,
+            projection_repair=_admission_projection_repair_callback(self),
+        )
+        self._validation_claim_worker = worker
+        worker.resolved.connect(self._on_history_billing_resolved)
+        worker.failed.connect(self._on_admission_claim_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_history_billing_resolved(self, result, _elapsed_ms):
+        from billing_history_handoff import billing_destination
+
+        self._validation_claim_worker = None
+        self._restore_validation_button()
+        destination = billing_destination(result)
+        if destination == "claim":
+            self._use_admission_attention_from_module(
+                _attention_from_projection(result["_projection"]), from_history=True
+            )
+        elif destination == "receipt":
+            if self.cart_table.rowCount() or self.name_edit.text().strip() or self.editing_recibo_id is not None:
+                answer = QMessageBox.question(
+                    self, "Abrir facturación existente",
+                    "Se abrirá el recibo vinculado y se reemplazará el borrador visible. "
+                    "¿Deseas continuar?", QMessageBox.Yes | QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    return
+            if self.open_receipt_in_billing(int(result["receipt_id"])):
+                self._show_billing_from_history()
+        else:
+            QMessageBox.information(
+                self, "Atención no disponible",
+                result.get("reason") or "Actualiza el Historial para consultar su estado central.",
+            )
+
+    def _show_billing_from_history(self):
+        if self.billing_module_index is not None:
+            self.module_tabs.setCurrentIndex(self.billing_module_index)
+        self._refresh_admission_billing_views()
+
+    def _on_history_billing_claim_completed(self, verified, elapsed_ms):
+        self._on_admission_claim_completed(verified, elapsed_ms)
+        current = self.current_admission_attention or {}
+        if verified and current.get("global_attention_id") == verified.global_attention_id:
+            self._show_billing_from_history()
 
     def open_audit_workspace(self):
         self.mark_activity()
@@ -35742,7 +38828,7 @@ class MainWindow(QMainWindow):
 
     def open_users_admin(self):
         self.mark_activity()
-        if not user_can_manage_sessions(self.current_user):
+        if not (user_can_manage_sessions(self.current_user) or user_has_permission(self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS)):
             FloatingToast("No tienes permisos para esta sección", self, is_error=True).show()
             return
         UsersAdminDialog(self.current_user, self).exec()
@@ -35785,12 +38871,29 @@ class MainWindow(QMainWindow):
     @Slot(object, float)
     def _on_session_health_completed(self, result, elapsed_ms: float):
         data = dict(result or {})
+        if data.get("permission_context") is not None and data.get("alive"):
+            self.current_user.update(data["permission_context"])
+            device_id, _device_name = _local_device_identity()
+            _OFFLINE_AUTH_CACHE.refresh_permissions(
+                self.current_user["username"], device_id, self.current_user
+            )
+            self._refresh_permission_modules()
+            self._apply_billing_field_policy()
         self._operational_context = dict(data.get("operational_context") or {})
         update_medication_markup_cache(
             data.get("medication_markup_percent", DEFAULT_MEDICATION_MARKUP_PERCENT),
             data.get("medication_markup_version", 0),
         )
+        from receipt_continuity import local_receipt_store
+        try:
+            local_receipt_store().cache("medication_markup", {
+                "percent": get_medication_markup_percent(),
+                "version": int(data.get("medication_markup_version") or 0),
+            })
+        except Exception as exc:
+            write_runtime_log(f"LOCAL_PRICING_CACHE_FAILED error_type={type(exc).__name__}")
         HONORARIUM_PROMPT_SETTINGS.update(data.get("honorarium_settings") or [])
+        MainWindow._update_billing_item_rules_cache(self, data)
         write_runtime_log(f"SessionHealth background_ms={elapsed_ms:.1f}")
         if not data.get("alive") and not self._logout_finalizing:
             self._handle_inactive_login_session(
@@ -35806,12 +38909,118 @@ class MainWindow(QMainWindow):
             f"SessionHealth error={error_type} background_ms={elapsed_ms:.1f}"
         )
 
+    def _update_billing_item_rules_cache(self, data):
+        if not hasattr(self, "material_cart"):
+            return
+        from receipt_continuity import local_receipt_store
+
+        try:
+            local_receipt_store().cache(
+                "honorarium_settings", HONORARIUM_PROMPT_SETTINGS.rows()
+            )
+        except Exception as exc:
+            write_runtime_log(
+                f"LOCAL_HONORARIUM_CACHE_FAILED error_type={type(exc).__name__}"
+            )
+        if (
+            int(data.get("medication_markup_version") or 0)
+            != self._material_rules_version
+        ):
+            self._request_material_rules()
+
+    def _initialize_material_rules(self, startup_data):
+        from billing_material_cart import MedicationMaterialCart
+
+        self.material_cart = MedicationMaterialCart(
+            self, lambda message: FloatingToast(message, self, is_error=True).show()
+        )
+        material_rules = dict(startup_data.get("material_rules") or {})
+        self.material_cart.rules = dict(material_rules.get("links") or {})
+        self._material_rules_version = int(material_rules.get("version") or 0)
+        self._material_rules_worker = None
+        from network_retry import NetworkRetryGate
+
+        self._material_rules_retry = NetworkRetryGate()
+        if "honorarium_settings" in startup_data:
+            HONORARIUM_PROMPT_SETTINGS.update(startup_data["honorarium_settings"])
+
+    def _request_material_rules(self):
+        if (
+            self.offline_login
+            or self._material_rules_worker is not None
+            or not self._material_rules_retry.ready
+        ):
+            return
+        worker = HonorariumSettingsWorker(refresh_billing_material_catalog, self)
+        self._material_rules_worker = worker
+        worker.completed.connect(self._material_rules_loaded)
+        worker.failed.connect(self._material_rules_failed)
+        worker.finished.connect(self._material_rules_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    @Slot(object)
+    def _material_rules_loaded(self, data):
+        self.material_cart.rules = dict(data["links"])
+        self._material_rules_version = int(data["version"])
+        self.universal = dict(data["universal"])
+        self._material_rules_retry.succeeded()
+        self.refresh_picker()
+        if "ars_names" in data:
+            self._apply_shared_ars_names(data["ars_names"])
+        from receipt_continuity import local_receipt_store
+
+        try:
+            store = local_receipt_store()
+            store.cache(
+                "material_rules", {"links": data["links"], "version": data["version"]}
+            )
+            store.cache("universal", self.universal)
+        except Exception as exc:
+            write_runtime_log(
+                f"LOCAL_MATERIAL_RULES_CACHE_FAILED error_type={type(exc).__name__}"
+            )
+
+    def _apply_shared_ars_names(self, names):
+        names = list(names)
+        self._local_tariff_names = names
+        if self.cart_table.rowCount() or self.editing_recibo_id is not None:
+            self._pending_shared_ars_names = names
+            return
+        current = self.ars_combo.currentText()
+        canonical = canonicalize_ars(current)
+        selected = current if current in names else canonical
+        with QSignalBlocker(self.ars_combo):
+            self.ars_combo.clear()
+            self.ars_combo.addItems(names)
+            if selected in names:
+                self.ars_combo.setCurrentText(selected)
+        self._pending_shared_ars_names = None
+        self.on_ars_changed(self.ars_combo.currentText())
+
+    @Slot(str)
+    def _material_rules_failed(self, message):
+        self._material_rules_retry.failed(RuntimeError(message))
+        write_runtime_log("MATERIAL_RULES_REFRESH_FAILED")
+
+    @Slot()
+    def _material_rules_finished(self):
+        self._material_rules_worker = None
+
     @Slot()
     def _session_health_finished(self):
         self._session_health_worker = None
         if self._session_health_requested_again and not self._logout_finalizing:
             self._session_health_requested_again = False
             QTimer.singleShot(0, self._request_session_health)
+
+    @Slot()
+    def _on_offline_credential_revoked(self):
+        """The server no longer accepts this offline login; local receipts stay queued."""
+        self._handle_inactive_login_session(
+            "Credenciales cambiadas o usuario inactivo en el servidor",
+            "Revalidación de sesión sin conexión",
+        )
 
     def _handle_inactive_login_session(
         self, fallback_reason, source_module, *, status=None
@@ -35876,6 +39085,9 @@ class MainWindow(QMainWindow):
             )
 
     def _stop_secondary_workers(self):
+        from diagnosis_recommendation_ui import stop_recommendations
+
+        stop_recommendations(self)
         monthly_page = getattr(self, "monthly_lists_page", None)
         for worker in list(getattr(monthly_page, "_monthly_workers", set()) or set()):
             try:
@@ -35919,6 +39131,8 @@ class MainWindow(QMainWindow):
             "_startup_maintenance_worker",
             "pdf_sync_worker",
             "_session_health_worker",
+            "_material_rules_worker",
+            "_recommendation_worker",
         ):
             worker = getattr(self, worker_name, None)
             request_interruption = getattr(worker, "requestInterruption", None)
@@ -36001,6 +39215,9 @@ class MainWindow(QMainWindow):
             write_runtime_log(f"LOGOUT_REMOTE_MS={elapsed_ms:.1f}")
 
     def _clear_sensitive_session_references(self):
+        schedule_admission_claim_release(
+            self.current_admission_attention, session_id=self.session_id,
+        )
         for name in ("patient", "dx", "authorization_edit", "search"):
             widget = getattr(self, name, None)
             if widget is not None and hasattr(widget, "clear"):
@@ -36070,14 +39287,17 @@ class MainWindow(QMainWindow):
         
     def closeEvent(self, event):
         current_session_id = getattr(self, "session_id", "")
-        current_username = (
-            self.current_user.get("username", "")
-            if isinstance(self.current_user, dict) else ""
+        if _defer_material_query_close(self, event):
+            return
+        from diagnosis_recommendation_ui import stop_recommendations
+
+        stop_recommendations(self)
+        schedule_admission_claim_release(
+            self.current_admission_attention, session_id=current_session_id,
         )
-        current_role = (
-            self.current_user.get("role", "")
-            if isinstance(self.current_user, dict) else ""
-        )
+        closing_user = _closing_user_data(self)
+        current_username = closing_user.get("username", "")
+        current_role = closing_user.get("role", "")
         current_device_id, _current_device_name = _local_device_identity()
         if hasattr(self, 'shift_report_timer'):
             self.shift_report_timer.stop()
@@ -36362,6 +39582,7 @@ class ApplicationBootstrapWorker(QObject):
                     details="central_state_first;mirror_after_login",
                 ),
             )
+            self._check_cancelled()
             self.completed.emit(
                 ApplicationBootstrapResult(
                     central_online=True,
@@ -36372,13 +39593,21 @@ class ApplicationBootstrapWorker(QObject):
                 )
             )
         except Exception as exc:
-            code = (
-                "DB-PROD-CANCELLED"
-                if isinstance(exc, BootstrapCancelled)
-                else "DB-PROD-001"
-                if self._current_stage in {"DB_CONFIG_RESOLVED", "DB_NETWORK_PROBE"}
-                else "DB-PROD-002"
+            from startup_connection_recovery import bootstrap_failure_details
+
+            failure = bootstrap_failure_details(
+                exc, self._current_stage,
+                cancelled=isinstance(exc, BootstrapCancelled) or QThread.currentThread().isInterruptionRequested(),
             )
+            code = str(failure["code"])
+            if failure["retryable"]:
+                try:
+                    reset_database_pool()
+                except Exception as reset_error:
+                    write_main_app_log(
+                        "BOOT_POOL_RESET_FAILED", stage=self._current_stage,
+                        success=False, exception=reset_error,
+                    )
             write_main_app_log(
                 code,
                 stage=self._current_stage,
@@ -36387,7 +39616,7 @@ class ApplicationBootstrapWorker(QObject):
             )
             self.failed.emit(
                 {
-                    "code": code,
+                    **failure,
                     "stage": self._current_stage,
                     "exception_type": type(exc).__name__,
                     "exception_message": _sanitize_boot_log(exc),
@@ -36556,7 +39785,6 @@ class AppController(QObject):
     def _on_theme_toggled(self, is_dark):
         self._is_dark = bool(is_dark)
         store_boot_theme_preference(self._is_dark)
-        self.app.setStyleSheet(get_stylesheet(is_dark))
 
     def _on_activity(self):
         window = self.main_window
@@ -36666,17 +39894,11 @@ class PreferencesDialog(QDialog):
         note_guantes.setWordWrap(True)
         note_guantes.setObjectName("PreferenceNote")
 
-        self.chk_auto_print = QCheckBox("Intentar imprimir automáticamente al generar el PDF")
+        self.chk_auto_print = QCheckBox("Imprimir el recibo automáticamente")
         self.chk_auto_print.setChecked(bool(current_prefs.get("auto_print", False)))
-        note_print = QLabel("Nota: abre el diálogo de impresión, solo presiona Enter para confirmar.")
+        note_print = QLabel("Envía una copia a la impresora predeterminada y abre el PDF.")
         note_print.setWordWrap(True)
         note_print.setObjectName("PreferenceNote")
-
-        self.chk_bajante_cateter = QCheckBox("Autoagregar bajante y catéter al agregar soluciones")
-        self.chk_bajante_cateter.setChecked(bool(current_prefs.get("auto_add_bajante_cateter", True)))
-        note_bc = QLabel("Nota: al agregar ítems con 'sol.' o 'solución', se agregan bajante y catéter de Materiales.")
-        note_bc.setWordWrap(True)
-        note_bc.setObjectName("PreferenceNote")
 
         self.chk_theme_dark = QCheckBox("Usar tema oscuro")
         self.chk_theme_dark.setChecked(bool(current_prefs.get("theme") == "oscuro"))
@@ -36707,8 +39929,6 @@ class PreferencesDialog(QDialog):
         add_preference_option(self.chk_guantes, note_guantes)
         add_separator()
         add_preference_option(self.chk_auto_print, note_print)
-        add_separator()
-        add_preference_option(self.chk_bajante_cateter, note_bc)
         add_separator()
         add_preference_option(self.chk_theme_dark)
         add_separator()
@@ -36821,7 +40041,7 @@ class PreferencesDialog(QDialog):
         return {
             "auto_add_guantes": self.chk_guantes.isChecked(),
             "auto_print": self.chk_auto_print.isChecked(),
-            "auto_add_bajante_cateter": self.chk_bajante_cateter.isChecked(),
+            "auto_add_bajante_cateter": False,
             "theme": "oscuro" if self.chk_theme_dark.isChecked() else "claro",
             "layout_profile": self.layout_profile_combo.currentData(),
             "layout_density": self.layout_density_combo.currentData(),
@@ -36912,6 +40132,31 @@ def run_pdf_self_test(output_path: str) -> int:
         return 0
     except Exception as exc:
         write_runtime_log(f"Autodiagnóstico PDF falló: {exc}")
+        return 1
+
+
+def run_report_viewer_self_test(pdf_path: str) -> int:
+    """Comprueba que el visor histórico empaquetado conserva y muestra el PDF."""
+    try:
+        qt_app = QApplication.instance() or QApplication([])
+        preview = ComparisonPdfDialog(
+            os.path.abspath(pdf_path),
+            dialog_title="Reporte histórico",
+            detail_text="Autodiagnóstico del visor integrado.",
+        )
+        preview.setAttribute(Qt.WA_DontShowOnScreen)
+        preview.show()
+        qt_app.processEvents()
+        valid = (
+            preview.isVisible()
+            and preview._pdf_document.pageCount() > 0
+            and preview._pdf_view.document() is preview._pdf_document
+        )
+        preview.close()
+        qt_app.processEvents()
+        return 0 if valid else 2
+    except Exception as exc:
+        write_runtime_log(f"Autodiagnóstico del visor de reportes falló: {exc}")
         return 1
 
 
@@ -37042,6 +40287,18 @@ def run_report_exports_self_test(output_dir: str) -> int:
             "Autodiagnóstico",
             LOGO_PATH,
         )
+        from self_pay_billing import payment_summary
+        from self_pay_history_dialog import report_context, export_summary
+        direct_summary = payment_summary([
+            {"coverage": "EXTRANJERO", "payment_status": "PAGADO", "total": "560.00"},
+            {"coverage": "NO_ASEGURADO", "payment_status": "EXONERADO", "total": "460.00"},
+        ])
+        direct_filters = {"start": "2026-10-01", "end": "2026-10-03"}
+        renderer.render_pdf(
+            report_context(direct_summary, direct_filters, "Autodiagnóstico", LOGO_PATH),
+            os.path.join(output_dir, "cobros_directos.pdf"),
+        )
+        export_summary(os.path.join(output_dir, "cobros_directos.xlsx"), direct_summary, direct_filters)
         return 0
     except Exception as exc:
         write_runtime_log(f"Autodiagnóstico de reportes falló: {exc}")
@@ -37078,7 +40335,7 @@ def run_database_connection_check() -> int:
 def run_v15_packaging_check(output_path: str) -> int:
     """Verify the actual V15 module selected by source or a frozen build."""
     try:
-        from PySide6.QtCore import QEventLoop
+        from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QThreadPool
         from admission_v15_adapter import (
             _EXPECTED_V15_SOURCE_BUILD_ID,
             AdmissionV15EventBus,
@@ -37156,6 +40413,9 @@ def run_v15_packaging_check(output_path: str) -> int:
                 finally:
                     widget.shutdown()
                     widget.deleteLater()
+                    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+                    if not QThreadPool.globalInstance().waitForDone(10_000):
+                        raise TimeoutError("Admisión conserva tareas activas al cerrar la prueba.")
         finally:
             if original_data_dir is None:
                 os.environ.pop("EMERGENCIAS_DATA_DIR", None)
@@ -37342,21 +40602,53 @@ def run_config_users_ui_check(output_path: str) -> int:
             os.environ["EMERGENCIAS_DATA_DIR"] = original_data_dir
 
 
-def request_database_retry(parent, error_code="DB-PROD-001") -> bool:
+def request_database_retry(
+    parent, error_code="DB-PROD-001", *, failure=None, retry_after_ms=None
+) -> bool:
+    from startup_connection_recovery import connection_failure_message
+
+    failure = dict(failure or {})
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Critical)
     box.setWindowTitle("Base de datos central")
-    box.setText(
-        "No fue posible conectar con la base de datos central de producción."
+    box.setText(connection_failure_message(failure))
+    information = "Puedes reintentar sin cerrar SIGEH."
+    if retry_after_ms is not None:
+        information += f" Reintentaremos automáticamente en {retry_after_ms / 1000:g} segundos."
+    box.setInformativeText(information)
+    box.setDetailedText(
+        f"Código técnico: {error_code}\nEtapa: {failure.get('stage', 'UNKNOWN')}\n"
+        f"Tipo: {failure.get('exception_type', 'Error')}\nRegistro: {MAIN_APP_LOG_PATH}"
     )
-    box.setInformativeText(
-        "Verifica la conexión a internet o red e inténtalo nuevamente.\n\n"
-        f"Código técnico: {error_code}"
-    )
-    retry_button = box.addButton("Reintentar", QMessageBox.AcceptRole)
+    retry_button = QPushButton("Reintentar", box)
+    box.addButton(retry_button, QMessageBox.AcceptRole)
     box.addButton("Cerrar", QMessageBox.RejectRole)
-    box.exec()
+    timer = QTimer(box)
+    timer.setSingleShot(True)
+    timer.timeout.connect(retry_button.click)
+    if retry_after_ms is not None:
+        timer.start(retry_after_ms)
+    try:
+        box.exec()
+    finally:
+        timer.stop()
     return box.clickedButton() is retry_button
+
+
+def _bootstrap_recovery_action(failure, attempt):
+    from startup_connection_recovery import connection_retry_delay
+
+    error_code = str(failure.get("code") or "DB-PROD-002")
+    if error_code == "DB-PROD-001":
+        device_id, _device_name = _local_device_identity()
+        if _OFFLINE_AUTH_CACHE.list_valid_usernames(device_id):
+            write_runtime_log("OFFLINE_MODE_ENTERED login cache disponible")
+            return "offline"
+    retry = request_database_retry(
+        None, error_code, failure=failure,
+        retry_after_ms=connection_retry_delay(failure, attempt),
+    )
+    return "retry" if retry else "close"
 
 
 def main():
@@ -37380,6 +40672,7 @@ def main():
         )
         return 1
 
+    connection_failures = 0
     while True:
         startup_action["value"] = "bootstrap central"
         result, failure = run_application_bootstrap()
@@ -37394,26 +40687,13 @@ def main():
         error_code = str(failure.get("code") or "DB-PROD-002")
         if error_code == "DB-PROD-CANCELLED":
             return 0
-        if error_code == "DB-PROD-001":
-            device_id, _device_name = _local_device_identity()
-            if _OFFLINE_AUTH_CACHE.list_valid_usernames(device_id):
-                CENTRAL_OFFLINE_BOOT = True
-                write_runtime_log("OFFLINE_MODE_ENTERED login cache disponible")
-                break
-            if not request_database_retry(None, error_code):
-                return 1
+        connection_failures += int(bool(failure.get("retryable")))
+        recovery = _bootstrap_recovery_action(failure, connection_failures)
+        if recovery == "offline":
+            CENTRAL_OFFLINE_BOOT = True
+            break
+        if recovery == "retry":
             continue
-        stage = str(failure.get("stage") or "UNKNOWN")
-        exception_type = str(failure.get("exception_type") or "Error")
-        QMessageBox.critical(
-            None,
-            "Base de datos central",
-            "La conexión fue establecida, pero no fue posible inicializar "
-            "los servicios de datos.\n\n"
-            f"Etapa: {stage}\nTipo: {exception_type}\n"
-            "Código técnico: DB-PROD-002\n\n"
-            f"Detalle completo: {MAIN_APP_LOG_PATH}",
-        )
         return 1
 
     startup_action["value"] = "login"
@@ -37429,6 +40709,10 @@ def main():
     return int(controller.run())
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--export-transfer-usage":
+        from transfer_usage import main as export_transfer_usage
+
+        raise SystemExit(export_transfer_usage(["--output", sys.argv[2]]))
     if len(sys.argv) == 3 and sys.argv[1] == "--validate-responsive-ui":
         from responsive_validation import run as run_responsive_validation
         try:
@@ -37454,6 +40738,8 @@ if __name__ == "__main__":
         raise SystemExit(run_config_users_ui_check(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test-pdf":
         raise SystemExit(run_pdf_self_test(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test-report-viewer":
+        raise SystemExit(run_report_viewer_self_test(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test-reports":
         raise SystemExit(run_report_exports_self_test(sys.argv[2]))
     raise SystemExit(main())

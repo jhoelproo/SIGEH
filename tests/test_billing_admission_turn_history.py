@@ -36,6 +36,8 @@ class _Connection:
                 f"SQL expected {compact.count('%s')} params; got {len(params)}"
             )
         self.calls.append((compact, params))
+        if "AS snapshot_fingerprint" in compact:
+            return _Cursor([{"snapshot_fingerprint": str(self.rows)}])
         return _Cursor(self.rows)
 
 
@@ -105,7 +107,7 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
         with patch.object(app, "db_connect", return_value=connection):
             service.get_operational_candidates(turn_filter="TODOS")
         sql, params = connection.calls[-1]
-        self.assertEqual(params[0:3], ("TODOS", "TODOS", "TODOS"))
+        self.assertEqual(params[0:3], ("TODOS", "TODOS", app.READINESS_READY))
         self.assertIn("FROM admission_operational_sessions", sql)
         self.assertIn("JOIN sigeh_product_state product", sql)
         self.assertIn("product.production_epoch_id=session.production_epoch_id", sql)
@@ -201,9 +203,11 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
             )
         sql, params = connection.calls[-1]
         self.assertNotIn("OR (%s AND p.turn_id<>cs.turn_id)", sql)
-        self.assertIn("p.turn_id=cs.turn_id OR inheritance.attention_id IS NOT NULL", sql)
+        self.assertIn("PRIMARY_USER_HANDOFF", sql)
+        self.assertIn("inheritance.attention_id IS NOT NULL", sql)
         self.assertNotIn(True, params)
         self.assertIn("ELSE 'HEREDADA' END AS turn_scope", sql)
+        self.assertEqual(sql.count("FROM admission_operational_audit inherited_audit"), 1)
 
     def test_typed_validation_search_reuses_the_short_lived_queue_snapshot(self):
         row = _history_row(17)
@@ -227,10 +231,27 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
             )
         self.assertEqual(len(first), 1)
         self.assertEqual(len(typed), 1)
-        self.assertEqual(len(connection.calls), 1)
+        self.assertEqual(len(connection.calls), 2)
+        self.assertIn("AS snapshot_fingerprint", connection.calls[0][0])
+
+    def test_empty_validation_queue_is_reused_until_invalidated(self):
+        connection = _Connection()
+        with patch.object(app, "db_connect", return_value=connection):
+            self.assertEqual(app.load_admission_validation_attentions(), [])
+            calls = len(connection.calls)
+            self.assertEqual(app.load_admission_validation_attentions(), [])
+            self.assertEqual(len(connection.calls), calls)
+            app.invalidate_admission_validation_cache()
+            self.assertEqual(app.load_admission_validation_attentions(), [])
+            self.assertGreater(len(connection.calls), calls)
 
     def test_history_is_visible_to_billing_roles_but_access_matrix_decides_use(self):
-        for role in (app.ROLE_AUX, app.ROLE_ADMIN, app.ROLE_AUDIT):
+        for role in (
+            app.ROLE_AUX,
+            app.ROLE_ADMIN,
+            app.ROLE_AUDIT,
+            app.ROLE_MEDICAL_AUDIT,
+        ):
             connection = _Connection()
             service = app.BillingAdmissionQueryService(_Repository())
             with patch.object(app, "db_connect", return_value=connection):
@@ -268,6 +289,24 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
             self.assertEqual(dialog.table.item(1, 11).text(), "PENDIENTE")
         finally:
             dialog.close()
+
+    def test_medical_audit_history_explains_the_two_day_window(self):
+        with patch.object(app.QTimer, "singleShot", return_value=None):
+            dialog = app.AdmissionHistoryDialog(
+                current_user={"role": app.ROLE_MEDICAL_AUDIT}
+            )
+        try:
+            labels = [
+                dialog.turn_combo.itemText(index)
+                for index in range(dialog.turn_combo.count())
+            ]
+            self.assertIn("Últimos 2 días + turno vigente", labels)
+        finally:
+            dialog.close()
+
+    def test_unknown_role_cannot_construct_admission_history(self):
+        with self.assertRaises(PermissionError):
+            app.AdmissionHistoryDialog(current_user={"role": "invitado"})
 
     def test_old_generation_cannot_contaminate_new_search(self):
         with patch.object(app.QTimer, "singleShot", return_value=None):

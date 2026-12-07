@@ -7,22 +7,27 @@
 /*__INLINE_CSS__*/
   </style>
 </head>
-<body class="document-{{ estado_documento|lower }}">
+<body class="document-{{ estado_documento|lower }}{% if payment_status == "PENDIENTE_PAGO" %} payment-pending{% endif %}">
   <main class="page">
-    {% if estado_documento == "PRELIMINAR" %}
+    {% if estado_documento == "FINAL" %}
+    <section class="document-state-banner final-banner">
+      <b>DOCUMENTO FINAL VALIDADO</b>
+    </section>
+    {% elif payment_status and not local_request_id %}
+    <section class="document-state-banner {{ "preliminary-banner" if payment_status == "PENDIENTE_PAGO" else "ready-banner" }}">
+      <b>RECIBO DE COBRO · {{ "PENDIENTE DE PAGO" if payment_status == "PENDIENTE_PAGO" else payment_status }}</b>
+      <span>{% if payment_status == "PENDIENTE_PAGO" %}No acredita pago · {% endif %}Tarifa de SENASA Contributivo.</span>
+    </section>
+    {% elif estado_documento == "PRELIMINAR" %}
     <div class="preliminary-watermark" aria-hidden="true">PRELIMINAR</div>
     <section class="document-state-banner preliminary-banner">
       <b>VERSIÓN PRELIMINAR</b>
-      <span>Documento editable para revisión. No representa facturación confirmada.</span>
+      <span>{% if local_request_id %}PENDIENTE DE SINCRONIZACIÓN · {% endif %}Documento editable para revisión. No representa facturación confirmada.</span>
     </section>
     {% elif estado_documento == "LISTO_AUDITORIA" %}
     <section class="document-state-banner ready-banner">
       <b>DOCUMENTO COMPLETO</b>
       <span>Listo para auditoría{% if numero_autorizacion %} · Autorización registrada{% endif %}.</span>
-    </section>
-    {% elif estado_documento == "FINAL" %}
-    <section class="document-state-banner final-banner">
-      <b>DOCUMENTO FINAL VALIDADO</b>
     </section>
     {% endif %}
 
@@ -49,16 +54,24 @@
           </svg>
         </div>
         <div class="receipt-copy">
-          <div class="receipt-number">RECIBO #{{ numero }}</div>
+          <div class="receipt-number{% if local_request_id %} local-receipt-number{% endif %}">RECIBO #{{ numero }}</div>
           <div class="receipt-date-label">Fecha:</div>
           <div class="receipt-date-value">{{ fecha_display }}</div>
           <div class="authorization-line">
-            Autorización: <b>{{ numero_autorizacion or "PENDIENTE" }}</b>
+            {% if payment_status %}
+            Estado de cobro: <b>{{ "PENDIENTE DE PAGO" if payment_status == "PENDIENTE_PAGO" else payment_status }}</b>
+            {% if exemption_reason %}<br>Motivo: {{ exemption_reason }}{% endif %}
+            {% else %}Autorización: <b>{{ numero_autorizacion or "PENDIENTE" }}</b>{% endif %}
           </div>
         </div>
       </aside>
     </header>
 
+    {% if payment_status == "PENDIENTE_PAGO" %}
+    <section class="document-state-banner preliminary-banner">
+      <b>Importe pendiente: {{ total_general|money }}</b><span>Importe cobrado: RD$ 0.00</span>
+    </section>
+    {% endif %}
     <!-- ================= DATOS DEL PACIENTE ================= -->
     <section class="patient-card">
       <div class="section-heading patient-heading">
@@ -83,6 +96,7 @@
             <div class="field-copy">
               <div class="field-label">Paciente:</div>
               <div class="field-value strong">{{ paciente }}</div>
+              <div class="patient-identifier"><b>{{ identity_label }}:</b> <span>{{ identity_number or "NO REGISTRADO" }}</span></div>
             </div>
           </div>
 
@@ -299,6 +313,9 @@
     </section>
 
 
+    {% if local_request_id %}
+    <div class="local-request-reference">Identificador local: {{ local_request_id }} · Pendiente de confirmación central</div>
+    {% endif %}
   </main>
 </body>
 </html>

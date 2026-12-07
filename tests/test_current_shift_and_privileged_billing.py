@@ -4,6 +4,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QColor
@@ -47,45 +49,51 @@ class _SummaryConnection:
 
     def execute(self, sql, params=()):
         self.calls.append((sql, params))
-        if "SELECT p.* FROM admission_attention_projection" in sql:
-            return _Result(rows=[
-                {
-                    "source_instance_id": "PC1-LOCAL",
-                    "operational_source_id": "OPERATIONAL-SOURCE",
-                    "attention_id": 11,
-                    "patient_id": 1011,
-                    "turn_id": 33,
-                    "patient_name": "PACIENTE 11",
-                    "service_date": "2026-08-08",
-                    "service_time": "08:00:00",
-                    "canonical_ars": "APS",
-                    "coverage_status": "ASEGURADO_VALIDADO",
-                    "service_type": "EMERGENCIA",
-                    "readiness": app.READINESS_READY,
-                    "readiness_reasons": "[]",
-                },
-                {
-                    "source_instance_id": "PC2-LOCAL",
-                    "operational_source_id": "OPERATIONAL-SOURCE",
-                    "attention_id": 12,
-                    "patient_id": 1012,
-                    "turn_id": 33,
-                    "patient_name": "PACIENTE 12",
-                    "service_date": "2026-08-08",
-                    "service_time": "08:01:00",
-                    "canonical_ars": "FUTURO",
-                    "coverage_status": "ASEGURADO_VALIDADO",
-                    "service_type": "EMERGENCIA",
-                    "readiness": "PENDIENTE_CORRECCION",
-                    "readiness_reasons": "[]",
-                },
-            ])
+        if "SELECT p.source_instance_id,p.attention_id" in sql:
+            return _Result(
+                rows=[
+                    {
+                        "source_instance_id": "PC1-LOCAL",
+                        "operational_source_id": "OPERATIONAL-SOURCE",
+                        "attention_id": 11,
+                        "patient_id": 1011,
+                        "turn_id": 33,
+                        "patient_name": "PACIENTE 11",
+                        "service_date": "2026-08-08",
+                        "service_time": "08:00:00",
+                        "canonical_ars": "APS",
+                        "coverage_status": "ASEGURADO_VALIDADO",
+                        "service_type": "EMERGENCIA",
+                        "readiness": app.READINESS_READY,
+                        "readiness_reasons": "[]",
+                    },
+                    {
+                        "source_instance_id": "PC2-LOCAL",
+                        "operational_source_id": "OPERATIONAL-SOURCE",
+                        "attention_id": 12,
+                        "patient_id": 1012,
+                        "turn_id": 33,
+                        "patient_name": "PACIENTE 12",
+                        "service_date": "2026-08-08",
+                        "service_time": "08:01:00",
+                        "canonical_ars": "FUTURO",
+                        "coverage_status": "ASEGURADO_VALIDADO",
+                        "service_type": "EMERGENCIA",
+                        "readiness": "PENDIENTE_CORRECCION",
+                        "readiness_reasons": "[]",
+                    },
+                ]
+            )
         if "DISTINCT ON (admission_atencion_id)" in sql:
-            return _Result(rows=[{
-                "source_instance_id": "PC1-LOCAL",
-                "admission_atencion_id": 11,
-                "estado_facturacion": "FACTURADO",
-            }])
+            return _Result(
+                rows=[
+                    {
+                        "source_instance_id": "PC1-LOCAL",
+                        "admission_atencion_id": 11,
+                        "estado_facturacion": "FACTURADO",
+                    }
+                ]
+            )
         if "COUNT(*) AS patients" in sql:
             return _Result(row={"patients": 2, "total": 1250.0})
         return _Result(row={"inherited_pending": 1, "inherited_processed": 0})
@@ -144,6 +152,57 @@ def test_shift_summary_uses_central_operational_turn_not_local_v15_turn():
     assert summary["correction"] == 1
     assert [row["ars"] for row in summary["by_ars"]] == ["APS", "FUTURO"]
     assert all("MAX(p2.turn_id)" not in sql for sql, _params in connection.calls)
+    projection_sql = connection.calls[0][0]
+    assert "p.*" not in projection_sql
+    assert "latest_payload_json" not in projection_sql
+
+
+@pytest.mark.parametrize("source,turn", [("", 1), ("source", 0), ("source", -1)])
+def test_shift_summary_rejects_missing_or_invalid_turn_without_query(source, turn):
+    with (
+        patch.object(
+            app,
+            "get_central_operational_context",
+            return_value={
+                "operational_source_id": source,
+                "turn_id": turn,
+            },
+        ),
+        patch.object(app, "db_connect") as connect,
+    ):
+        with pytest.raises(app.AdmissionBridgeError):
+            app.load_current_shift_billing_summary()
+    connect.assert_not_called()
+
+
+def test_empty_shift_summary_keeps_inherited_count_and_skips_receipt_lookup():
+    class EmptyConnection(_SummaryConnection):
+        def execute(self, sql, params=()):
+            result = super().execute(sql, params)
+            return (
+                _Result()
+                if "SELECT p.source_instance_id,p.attention_id" in sql
+                else result
+            )
+
+    connection = EmptyConnection()
+    with (
+        patch.object(app, "db_connect", return_value=connection),
+        patch.object(
+            app,
+            "get_central_operational_context",
+            return_value={
+                "operational_source_id": "source",
+                "turn_id": 33,
+            },
+        ),
+    ):
+        summary = app.load_current_shift_billing_summary()
+    assert summary["admitted"] == summary["invoiced"] == summary["pending"] == 0
+    assert summary["inherited_pending"] == 1
+    assert summary["previous_day_invoiced"] == 0
+    assert summary["by_ars"] == []
+    assert len(connection.calls) == 2
 
 
 class _SelectionConnection:
@@ -163,7 +222,7 @@ class _SelectionConnection:
         return _Result(row=None)
 
 
-def test_privileged_roles_cannot_select_uninherited_historical_attention():
+def test_quick_list_stays_turn_scoped_but_auditor_can_use_history_without_age_limit():
     connection = _SelectionConnection()
     with (
         patch.object(
@@ -180,9 +239,14 @@ def test_privileged_roles_cannot_select_uninherited_historical_attention():
         )
 
     assert result is None
-    assert "ELSE 'HISTÓRICO' END AS turn_scope" in connection.sql
-    assert "AND (p.turn_id=cs.turn_id" in connection.sql
-    assert "(%s OR p.turn_id=cs.turn_id" not in connection.sql
+    assert "AS explicitly_inherited" in connection.sql
+    assert "inheritance.estado='PENDIENTE'" in connection.sql
+    decision = app.evaluate_admission_billing_access(
+        {"turn_id": 1, "operational_source_id": "SOURCE"},
+        {"role": app.ROLE_AUDIT},
+        {"turn_id": 33, "operational_source_id": "SOURCE"},
+    )
+    assert decision["can_use_for_billing"]
 
 
 def test_regular_roles_keep_current_or_inherited_turn_restriction():
@@ -200,8 +264,18 @@ def test_regular_roles_keep_current_or_inherited_turn_restriction():
             "V15-REAL",
             current_user={"role": app.ROLE_AUX},
         )
-    assert "AND (p.turn_id=cs.turn_id" in connection.sql
-    assert "(%s OR p.turn_id=cs.turn_id" not in connection.sql
+    assert "inheritance.estado='PENDIENTE'" in connection.sql
+    for inherited in (False, True):
+        decision = app.evaluate_admission_billing_access(
+            {
+                "turn_id": 1,
+                "operational_source_id": "SOURCE",
+                "explicitly_inherited": inherited,
+            },
+            {"role": app.ROLE_AUX},
+            {"turn_id": 33, "operational_source_id": "SOURCE"},
+        )
+        assert decision["can_use_for_billing"] is inherited
 
 
 def test_yellow_theme_icons_remain_visible_for_moon_and_sun():

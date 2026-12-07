@@ -29,12 +29,23 @@ class ReleaseInfo:
     checksum_url: str
     manifest_url: str
     html_url: str
+    optional_assets: tuple[tuple[str, str], ...] = ()
+    signature_url: str = ""
+
+
+@dataclass(frozen=True)
+class DeltaInfo:
+    from_version: str
+    url: str
+    sha256: str
+    size: int
 
 
 @dataclass(frozen=True)
 class VerifiedReleasePayload:
     release: ReleaseInfo
     sha256: str
+    delta: DeltaInfo | None = None
 
 
 def version_tuple(value: str) -> tuple[int, int, int]:
@@ -52,6 +63,10 @@ def release_asset_names(version: str) -> tuple[str, str, str]:
     normalized = ".".join(str(part) for part in version_tuple(version))
     archive = f"SIGEH-{normalized}-windows-x64.zip"
     return archive, archive + ".sha256", f"SIGEH-{normalized}-manifest.json"
+
+
+def manifest_signature_name(version: str) -> str:
+    return release_asset_names(version)[2] + ".sig"
 
 
 def _request_bytes(url: str, *, timeout: int) -> bytes:
@@ -112,21 +127,38 @@ def _require_release_assets(assets: dict[str, dict], names: tuple[str, ...]) -> 
         raise UpdateError("La publicación SIGEH está incompleta: " + ", ".join(missing))
 
 
+def _asset_url(assets: dict, name: str, tag: str) -> str:
+    expected = f"https://github.com/{GITHUB_REPOSITORY}/releases/download/{tag}/{name}"
+    if assets[name].get("browser_download_url") != expected:
+        raise UpdateError("La descarga no pertenece al canal SIGEH autorizado.")
+    return expected
+
+
 def parse_release(data: dict) -> ReleaseInfo:
     version = _stable_release_version(data)
     archive_name, checksum_name, manifest_name = release_asset_names(version)
     html_url = _validated_release_url(data)
+    signature_name = manifest_signature_name(version)
     assets = _release_assets(data)
-    _require_release_assets(assets, (archive_name, checksum_name, manifest_name))
+    _require_release_assets(
+        assets, (archive_name, checksum_name, manifest_name, signature_name)
+    )
+    tag = str(data["tag_name"]).strip()
     return ReleaseInfo(
         version=version,
         name=str(data.get("name") or f"SIGEH {version}"),
         notes=str(data.get("body") or "").strip(),
-        archive_url=str(assets[archive_name].get("browser_download_url") or ""),
+        archive_url=_asset_url(assets, archive_name, tag),
         archive_name=archive_name,
-        checksum_url=str(assets[checksum_name].get("browser_download_url") or ""),
-        manifest_url=str(assets[manifest_name].get("browser_download_url") or ""),
+        checksum_url=_asset_url(assets, checksum_name, tag),
+        manifest_url=_asset_url(assets, manifest_name, tag),
+        signature_url=_asset_url(assets, signature_name, tag),
         html_url=html_url,
+        optional_assets=tuple(
+            (name, str(item.get("browser_download_url", "")))
+            for name, item in assets.items()
+            if name.endswith("-delta.zip")
+        ),
     )
 
 
@@ -146,10 +178,27 @@ def parse_checksum(text: str, expected_name: str) -> str:
     raise UpdateError("El checksum SIGEH no contiene el paquete esperado.")
 
 
+def _verified_manifest_bytes(release: ReleaseInfo, timeout: int) -> bytes:
+    """Trust the manifest only if a pinned Ed25519 key signed these bytes."""
+    if not release.signature_url:
+        raise UpdateError("La publicación SIGEH no está firmada.")
+    manifest = _request_bytes(release.manifest_url, timeout=timeout)
+    signature = _request_bytes(release.signature_url, timeout=timeout)
+    try:
+        from release_signing import SignatureError, verify_manifest_signature
+    except ImportError as exc:
+        raise UpdateError("Falta el verificador de firmas SIGEH.") from exc
+    try:
+        verify_manifest_signature(manifest, signature)
+    except SignatureError as exc:
+        raise UpdateError(str(exc)) from exc
+    return manifest
+
+
 def _load_manifest(release: ReleaseInfo, timeout: int) -> dict:
     try:
         manifest = json.loads(
-            _request_bytes(release.manifest_url, timeout=timeout).decode("utf-8")
+            _verified_manifest_bytes(release, timeout).decode("utf-8")
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise UpdateError("El manifest SIGEH no es válido.") from exc
@@ -172,7 +221,12 @@ def _validate_manifest(manifest: dict, release: ReleaseInfo) -> str:
     if not str(manifest.get("published_at") or "").strip():
         raise UpdateError("El manifest no declara la fecha de publicación.")
     minimum_version = str(manifest.get("minimum_supported_version") or "")
-    version_tuple(minimum_version)
+    if version_tuple(APP_VERSION) < version_tuple(minimum_version):
+        # Audit M1: this release cannot be applied over an installation this old.
+        raise UpdateError(
+            f"La versión {release.version} requiere tener instalada al menos la "
+            f"{minimum_version}; instálela manualmente."
+        )
     manifest_checksum = str(manifest.get("sha256") or "").strip().lower()
     if not re.fullmatch(r"[a-f0-9]{64}", manifest_checksum):
         raise UpdateError("El manifest no contiene un SHA-256 válido.")
@@ -182,14 +236,42 @@ def _validate_manifest(manifest: dict, release: ReleaseInfo) -> str:
 def resolve_release_payload(
     release: ReleaseInfo, *, timeout: int = 20
 ) -> VerifiedReleasePayload:
-    manifest_checksum = _validate_manifest(_load_manifest(release, timeout), release)
+    manifest = _load_manifest(release, timeout)
+    manifest_checksum = _validate_manifest(manifest, release)
     checksum_text = _request_bytes(release.checksum_url, timeout=timeout).decode(
         "ascii"
     )
     checksum = parse_checksum(checksum_text, release.archive_name)
     if checksum != manifest_checksum:
         raise UpdateError("Manifest y checksum SIGEH no coinciden.")
-    return VerifiedReleasePayload(release=release, sha256=checksum)
+    return VerifiedReleasePayload(
+        release=release, sha256=checksum, delta=_select_delta(manifest, release)
+    )
+
+
+def _select_delta(manifest: dict, release: ReleaseInfo) -> DeltaInfo | None:
+    deltas = manifest.get("deltas", [])
+    if not isinstance(deltas, list):
+        return None
+    name = f"SIGEH-{release.version}-from-{APP_VERSION}-delta.zip"
+    expected_url = release.archive_url.rsplit("/", 1)[0] + "/" + name
+    if dict(release.optional_assets).get(name) != expected_url:
+        return None
+    for row in deltas:
+        if not isinstance(row, dict) or row.get("from_version") != APP_VERSION:
+            continue
+        checksum = str(row.get("sha256", ""))
+        if row.get("asset") == name and _valid_delta_metadata(row, checksum):
+            return DeltaInfo(APP_VERSION, expected_url, checksum, row["size"])
+    return None
+
+
+def _valid_delta_metadata(row: dict, checksum: str) -> bool:
+    return (
+        re.fullmatch(r"[a-f0-9]{64}", checksum) is not None
+        and type(row.get("size")) is int
+        and row["size"] > 0
+    )
 
 
 def sha256_file(path: str | Path) -> str:

@@ -1,6 +1,65 @@
 import json
 
+import pytest
+
 import portable_launcher
+from database_config import (
+    BUNDLED_DATABASE_FILE,
+    SEALED_DATABASE_FILE,
+    read_sealed_database_url,
+    write_bundled_database_url,
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_connection_backup(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "profile"))
+
+
+def test_launcher_restores_protected_connection_after_install_moves(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    first = tmp_path / "original"
+    second = tmp_path / "replacement"
+    for root in (first, second):
+        (root / "_internal").mkdir(parents=True)
+        (root / "CALCULOS_QT.exe").write_bytes(b"synthetic")
+    bundle = first / "_internal" / BUNDLED_DATABASE_FILE
+    url = "postgresql://synthetic:synthetic@central.example/hospital"
+    write_bundled_database_url(bundle, url)
+    calls = []
+    monkeypatch.setattr(
+        portable_launcher.subprocess, "Popen", lambda *a, **kw: calls.append(kw)
+    )
+    monkeypatch.setattr(portable_launcher, "portable_root", lambda: first)
+    assert portable_launcher.main() == 0
+    assert not bundle.exists()  # the legacy bundle is sealed with DPAPI and removed
+    assert read_sealed_database_url(first / SEALED_DATABASE_FILE) == url
+    monkeypatch.setattr(portable_launcher, "portable_root", lambda: second)
+    assert portable_launcher.main() == 0
+    assert calls[-1]["env"]["DATABASE_URL"] == url
+    assert read_sealed_database_url(second / SEALED_DATABASE_FILE) == url
+    assert "user_protected_backup" in (second / "lanzador_log.txt").read_text(encoding="utf8")
+
+
+def test_existing_bundle_still_launches_when_local_profile_is_unavailable(
+    tmp_path,
+):
+    url = "postgresql://synthetic:synthetic@central.example/hospital"
+    bundle = tmp_path / BUNDLED_DATABASE_FILE
+    write_bundled_database_url(bundle, url)
+    blocked_profile = tmp_path / "profile-is-a-file"
+    blocked_profile.write_text("x")
+    expected_sources = ("portable_bundle", "dpapi_protected")
+    for profile, expected in zip(("", str(blocked_profile)), expected_sources):
+        environment = {"LOCALAPPDATA": profile}
+        ready, source = portable_launcher._prepare_connection(tmp_path, environment)
+        assert ready
+        assert source["config_source"] == expected
+        assert environment["DATABASE_URL"] == url
+    assert not bundle.exists()
+    assert "CONFIG_BACKUP" in (tmp_path / "lanzador_log.txt").read_text(encoding="utf8")
 
 
 def test_launcher_uses_bundled_database_configuration_without_env_file(
@@ -65,6 +124,101 @@ def test_launcher_fails_when_database_configuration_cannot_be_resolved(
     assert backend_event["status"] == "FAIL"
     assert backend_event["error_code"] == "CONFIGURATION_MISSING"
     assert backend_event["credentials_present"] is False
+
+
+def test_launcher_recovers_existing_install_for_direct_download(tmp_path, monkeypatch):
+    executable = tmp_path / "CALCULOS_QT.exe"
+    executable.write_bytes(b"test")
+    (tmp_path / "_internal").mkdir()
+    captured = {}
+    monkeypatch.setattr(portable_launcher, "portable_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        portable_launcher,
+        "install_database_url_for_child",
+        lambda environment, base_dir: "",
+    )
+    monkeypatch.setattr(
+        portable_launcher,
+        "recover_database_url_from_existing_install",
+        lambda root, environment: "postgresql://recovered",
+    )
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(portable_launcher.subprocess, "Popen", fake_popen)
+
+    assert portable_launcher.main() == 0
+    assert captured["env"]["DATABASE_URL"] == "postgresql://recovered"
+
+
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError, ValueError])
+def test_recovery_persistence_failure_does_not_block_launch_or_expose_credentials(
+    tmp_path, monkeypatch, error_type
+):
+    (tmp_path / "CALCULOS_QT.exe").write_bytes(b"synthetic")
+    (tmp_path / "_internal").mkdir()
+    secret = "postgresql://synthetic:never-log-this@central.example/hospital"
+    monkeypatch.setattr(portable_launcher, "portable_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        portable_launcher, "install_database_url_for_child", lambda *_args, **_kw: ""
+    )
+    monkeypatch.setattr(
+        portable_launcher,
+        "recover_database_url_from_existing_install",
+        lambda *_args, **_kw: secret,
+    )
+
+    def fail(*_args):
+        raise error_type(secret)
+
+    monkeypatch.setattr(portable_launcher, "write_sealed_database_url", fail)
+    captured = {}
+    monkeypatch.setattr(
+        portable_launcher.subprocess,
+        "Popen",
+        lambda command, **kwargs: captured.update(command=command, **kwargs),
+    )
+    assert portable_launcher.main() == 0
+    assert captured["env"]["DATABASE_URL"] == secret
+    log = (tmp_path / "lanzador_log.txt").read_text(encoding="utf-8")
+    assert "CONFIGURATION_WRITE_FAILED" in log
+    assert error_type.__name__ in log
+    assert secret not in log
+    assert "never-log-this" not in log
+
+
+def test_launcher_recovers_real_bundle_from_versioned_previous_install(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    one_drive = tmp_path / "OneDrive"
+    downloaded = one_drive / "Desktop" / "SIGEH-1.2.5-windows-x64" / "SIGEH"
+    previous = one_drive / "Desktop" / "SIGEH-1.2.4-windows-x64" / "SIGEH" / "_internal"
+    downloaded.mkdir(parents=True)
+    previous.mkdir(parents=True)
+    (downloaded / "CALCULOS_QT.exe").write_bytes(b"synthetic")
+    (downloaded / "_internal").mkdir()
+    expected = "postgresql://synthetic-user:synthetic-pass@central.example/hospital"
+    write_bundled_database_url(previous / BUNDLED_DATABASE_FILE, expected)
+    captured = {}
+    monkeypatch.setattr(portable_launcher, "portable_root", lambda: downloaded)
+    monkeypatch.setattr(
+        portable_launcher.subprocess,
+        "Popen",
+        lambda command, **kwargs: captured.update(command=command, **kwargs),
+    )
+
+    assert portable_launcher.main() == 0
+    assert captured["env"]["DATABASE_URL"] == expected
+    assert captured["command"] == [str(downloaded / "CALCULOS_QT.exe")]
+    assert read_sealed_database_url(downloaded / SEALED_DATABASE_FILE) == expected
+    (previous / BUNDLED_DATABASE_FILE).unlink()
+    captured.clear()
+    assert portable_launcher.main() == 0
+    assert captured["env"]["DATABASE_URL"] == expected
 
 
 def test_self_test_validates_install_without_launching(tmp_path, monkeypatch):

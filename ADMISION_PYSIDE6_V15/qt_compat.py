@@ -17,6 +17,7 @@ import re
 import sys
 import uuid
 import weakref
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -1123,20 +1124,60 @@ class _WidgetMixin:
 
 
 class Style:
+    _batch_depth = 0
+    _pending_styles: set[str] = set()
+
     def __init__(self, *args, **kwargs):
         _ensure_app()
 
+    @classmethod
+    @contextmanager
+    def batch(cls):
+        cls._batch_depth += 1
+        try:
+            yield
+        finally:
+            cls._batch_depth -= 1
+            if not cls._batch_depth:
+                pending, cls._pending_styles = cls._pending_styles, set()
+                cls._refresh(pending)
+
     def configure(self, style_name, **kwargs):
-        _STYLE_REGISTRY.setdefault(str(style_name), {}).update(kwargs)
+        registry = _STYLE_REGISTRY.setdefault(str(style_name), {})
+        if kwargs and all(registry.get(key) == value for key, value in kwargs.items()):
+            return
+        registry.update(kwargs)
+        if self._batch_depth:
+            self._pending_styles.add(str(style_name))
+        else:
+            self._refresh({str(style_name)})
+
+    @staticmethod
+    def _matches(widget, styles):
+        return (
+            getattr(widget, "_style_name", "") in styles
+            or f"{getattr(widget, '_bootstyle', '')}.TButton" in styles
+            or isinstance(widget, Treeview)
+            and bool(
+                styles
+                & {
+                    "Treeview",
+                    "Modern.Treeview",
+                    "Treeview.Heading",
+                    "Modern.Treeview.Heading",
+                }
+            )
+            or isinstance(widget, Notebook)
+            and any(name.startswith("TNotebook") for name in styles)
+        )
+
+    @classmethod
+    def _refresh(cls, styles):
+        if not styles:
+            return
         for w in list(_STYLE_WIDGETS):
             try:
-                if getattr(w, "_style_name", "") == style_name or (
-                    getattr(w, "_bootstyle", "") and f"{getattr(w, '_bootstyle')}.TButton" == style_name
-                ):
-                    w._apply_compat_style()
-                elif isinstance(w, Treeview) and style_name in ("Treeview", "Modern.Treeview", "Treeview.Heading", "Modern.Treeview.Heading"):
-                    w._apply_compat_style()
-                elif isinstance(w, Notebook) and str(style_name).startswith("TNotebook"):
+                if cls._matches(w, styles):
                     w._apply_compat_style()
             except Exception:
                 pass
@@ -1433,6 +1474,11 @@ class EmbeddedWindowRoot(QWidget, _WidgetMixin):
 
 
 class Toplevel(QDialog, _WidgetMixin):
+    closing = Signal()
+
+    def destroy(self):
+        _WidgetMixin.destroy(self)
+
     def __init__(self, parent=None, **kwargs):
         _ensure_app()
         qt_parent = parent if isinstance(parent, QMainWindow) else _qt_parent(parent)
@@ -1546,6 +1592,7 @@ class Toplevel(QDialog, _WidgetMixin):
             event.accept()
             self._restore_owner_focus()
             return
+        self.closing.emit()
         if self._close_callback:
             try:
                 self._in_close_callback = True
@@ -1589,7 +1636,11 @@ class Toplevel(QDialog, _WidgetMixin):
         if target.isVisible():
             target.exec()
     def withdraw(self): self.hide()
-    def deiconify(self): self.show()
+    def deiconify(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
 
 class Frame(QWidget, _WidgetMixin):
@@ -1929,9 +1980,20 @@ class Radiobutton(QRadioButton, _WidgetMixin):
         self._variable, self._value, self._command = variable, value, command
         if variable is not None:
             self.setChecked(variable.get() == value)
-            variable.changed.connect(lambda v: self.setChecked(v == self._value))
+            variable.changed.connect(lambda v: self._sync_checked(v == self._value))
         self.toggled.connect(self._on_toggle)
         self._compat_init(parent, text=text, variable=variable, value=value, command=command, **kwargs)
+    def _sync_checked(self, checked):
+        if checked == self.isChecked():
+            return
+        if checked or not self.autoExclusive():
+            self.setChecked(checked)
+            return
+        # Qt never unchecks an auto-exclusive button, so a variable reset to a
+        # value no button owns (e.g. "") would leave the old choice visible.
+        self.setAutoExclusive(False)
+        self.setChecked(False)
+        self.setAutoExclusive(True)
     def _on_toggle(self, checked):
         if checked and self._variable is not None: self._variable.set(self._value)
         if checked and self._command is not None:

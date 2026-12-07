@@ -3,10 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QLabel,
+    QPushButton,
     QStackedWidget,
     QTableWidget,
     QVBoxLayout,
@@ -72,6 +75,95 @@ def _build_admission_widget(tmp_path, monkeypatch, *, host_theme_is_dark=None):
     stack.addWidget(admission)
     shell_layout.addWidget(stack)
     return application, shell, stack, billing, admission
+
+
+@pytest.mark.parametrize("has_cache", (False, True))
+def test_representatives_use_cache_offline_and_retry_after_reconnection(
+    tmp_path, monkeypatch, has_cache
+):
+    app, shell, stack, _billing, widget = _build_admission_widget(
+        tmp_path, monkeypatch, host_theme_is_dark=True
+    )
+    try:
+        stack.setCurrentWidget(widget)
+        shell.show()
+        admission = widget.admission
+        runtime = admission.db._runtime
+        gateway = admission.main_app_gateway
+        cached = SimpleNamespace(
+            username="cached-user", full_name="Representante de prueba", role="administrador"
+        )
+        queries = []
+        monkeypatch.setattr(gateway, "cached_representatives", lambda: [cached] if has_cache else [])
+        monkeypatch.setattr(gateway, "list_representatives", lambda: queries.append(True) or [cached])
+        admission._abrir_configuracion_interna()
+        dialog = admission.configuracion_interna_win
+        for _ in range(60):
+            app.processEvents()
+            if getattr(dialog, "_config_content_ready", False):
+                break
+            QTest.qWait(25)
+        assert dialog._config_content_ready
+        tabs = dialog.findChild(compat.Notebook)
+        index = next(i for i in range(tabs.count()) if tabs.tabText(i) == "Representante del turno")
+        runtime.offline = True
+        tabs.setCurrentIndex(index)
+        page = tabs.widget(index)
+        status = "los últimos usuarios consultados" if has_cache else "Pulsa Reintentar"
+        assert any(
+            label.text().startswith("Sin conexión central") and status in label.text()
+            for label in page.findChildren(QLabel)
+        )
+        assert not queries
+        buttons = {button.text(): button for button in page.findChildren(QPushButton)}
+        assert buttons["Reintentar"].isEnabled()
+        assert not buttons["Confirmar y corregir representante"].isEnabled()
+        if has_cache:
+            table = next(
+                table
+                for table in page.findChildren(QTableWidget)
+                if table.rowCount() == 1 and table.columnCount() == 3
+            )
+            table.selectRow(0)
+            assert any(
+                "requiere conexión central" in label.text() for label in page.findChildren(QLabel)
+            )
+            assert not buttons["Confirmar y corregir representante"].isEnabled()
+        retry = buttons["Reintentar"]
+        original_background = admission._ejecutar_en_segundo_plano
+
+        def complete_representative_query(label, operation, finished, failed):
+            if label != "Cargando usuarios del sistema…":
+                return original_background(label, operation, finished, failed)
+            finished(operation())
+
+        def fail_representative_query(label, operation, finished, failed):
+            if label != "Cargando usuarios del sistema…":
+                return original_background(label, operation, finished, failed)
+            with monkeypatch.context() as fallback:
+                fallback.setenv("HOSPITAL_OFFLINE", "sí")
+                fallback.setattr(admission, "db", SimpleNamespace())
+                with pytest.raises(RuntimeError, match="Sin conexión"):
+                    operation()
+            failed(RuntimeError("Fallo de prueba"))
+
+        monkeypatch.setattr(admission, "_ejecutar_en_segundo_plano", fail_representative_query)
+        runtime.offline = False
+        retry.click()
+        assert any(
+            label.text() == "No fue posible cargar los usuarios del sistema."
+            for label in page.findChildren(QLabel)
+        )
+        assert retry.isEnabled()
+        assert not queries
+        monkeypatch.setattr(admission, "_ejecutar_en_segundo_plano", complete_representative_query)
+        retry.click()
+        assert len(queries) == 1
+    finally:
+        widget.shutdown()
+        shell.close()
+        shell.deleteLater()
+        app.processEvents()
 
 
 def _geometry_snapshot(widget):
@@ -619,13 +711,13 @@ def test_report_window_and_themed_icons_follow_the_host_theme_in_place(
             "total", "insured", "uninsured", "general", "pediatric", "gynecology"
         }
         assert {controls["turn"].itemText(i) for i in range(controls["turn"].count())} == {
-            "Turno actual", "Turno anterior", "Todos los turnos"
+            "Turno actual", "Turno anterior", "Todos los turnos", "Turno seleccionado"
         }
         assert {
             controls["ars_mode"].itemText(i)
             for i in range(controls["ars_mode"].count())
         } == {
-            "TODAS", "INCLUIR", "EXCLUIR"
+            "Todas las ARS", "Incluir seleccionadas", "Excluir seleccionadas"
         }
         assert controls["preview"].columnCount() == 6
         assert "#EEF2F6" in app.reporte_win.styleSheet()
@@ -787,7 +879,7 @@ def test_report_window_generates_cards_and_preview_from_one_filtered_dataset(
         app = widget.admission
         app.abrir_ventana_reporte()
         controls = app.reporte_win.report_controls
-        controls["ars_mode"].set("INCLUIR")
+        controls["ars_mode"].set("Incluir seleccionadas")
         controls["ars_vars"]["HUMANO"].set(True)
         controls["generate"]()
         for _ in range(30):

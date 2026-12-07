@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from receipt_document_state import receipt_document_state
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_FILE = BASE_DIR / "template.html"
@@ -106,6 +107,21 @@ def clean_text(value: Any, default: str = "") -> str:
         return default
     text = str(value).strip()
     return text if text else default
+
+
+def _patient_document(data):
+    from monthly_receipt_fields import ALTERNATE_DOCUMENT_TYPES, normalize_document_type
+
+    try:
+        document_type = normalize_document_type(
+            data.get("insurance_document_type") or "NSS"
+        )
+    except ValueError:
+        document_type = "NSS"
+    number = clean_text(data.get("insurance_document_number"))
+    if document_type in ALTERNATE_DOCUMENT_TYPES and number:
+        return document_type, number
+    return "NSS", clean_text(data.get("nss") or data.get("admission_nss_snapshot"))
 
 
 def _format_date(value: Any) -> str:
@@ -241,16 +257,20 @@ class ReceiptPDFRenderer:
         _configure_playwright_browsers()
         from playwright.sync_api import sync_playwright
 
-        self._playwright = sync_playwright().start()
+        playwright = sync_playwright().start()
+        self._playwright = playwright
         try:
-            self._browser = self._playwright.chromium.launch(
+            browser = playwright.chromium.launch(
                 headless=True,
                 timeout=20_000,
             )
-            self._page = self._browser.new_page(
+            self._browser = browser
+            page = browser.new_page(
                 viewport={"width": 816, "height": 1056},
                 device_scale_factor=1,
             )
+            self._page = page
+            page.emulate_media(media="print")
         except Exception:
             self.close()
             raise
@@ -334,24 +354,53 @@ class ReceiptPDFRenderer:
         return normalized
 
     def _prepare_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        identity_label, identity_number = _patient_document(data)
         prepared = {
-            "hospital_line_1": clean_text(data.get("hospital_line_1"), "HOSPITAL PROVINCIAL"),
-            "hospital_line_2": clean_text(data.get("hospital_line_2"), "DR. ÁNGEL CONTRERAS MEJÍA"),
-            "document_title": clean_text(data.get("document_title"), "DETALLE DE FACTURACIÓN DE EMERGENCIA"),
-            "numero": clean_text(data.get("numero") or data.get("recibo") or data.get("recibo_number"), ""),
+            "hospital_line_1": clean_text(
+                data.get("hospital_line_1"), "HOSPITAL PROVINCIAL"
+            ),
+            "hospital_line_2": clean_text(
+                data.get("hospital_line_2"), "DR. ÁNGEL CONTRERAS MEJÍA"
+            ),
+            "document_title": clean_text(
+                data.get("document_title"), "DETALLE DE FACTURACIÓN DE EMERGENCIA"
+            ),
+            "local_request_id": clean_text(data.get("local_request_id"), ""),
+            "numero": clean_text(
+                data.get("numero") or data.get("recibo") or data.get("recibo_number"),
+                "",
+            ),
             "fecha": clean_text(data.get("fecha"), datetime.now().strftime("%Y-%m-%d")),
             "fecha_display": _format_date(data.get("fecha")),
             "paciente": clean_text(data.get("paciente") or data.get("nombre"), "N/A"),
+            "nss": clean_text(
+                data.get("nss") or data.get("admission_nss_snapshot"), ""
+            ),
+            "identity_label": identity_label,
+            "identity_number": identity_number,
             "dx": clean_text(data.get("dx") or data.get("diagnostico"), "N/A"),
             "ars": clean_text(data.get("ars"), "N/A"),
             "sala": _as_float(data.get("sala") or data.get("costo_sala")),
-            "categorias": self._normalize_categories(data.get("categorias") or data.get("items_por_categoria")),
+            "categorias": self._normalize_categories(
+                data.get("categorias") or data.get("items_por_categoria")
+            ),
             "total_general": _as_float(data.get("total_general") or data.get("total")),
             "total_letras": clean_text(data.get("total_letras"), ""),
-            "usuario": clean_text(data.get("usuario") or data.get("auxiliar"), "Administrador del sistema"),
-            "generado": clean_text(data.get("generado") or data.get("generated_at"), datetime.now().strftime("%d/%m/%Y  %I:%M %p")),
+            "usuario": clean_text(
+                data.get("usuario") or data.get("auxiliar"), "Administrador del sistema"
+            ),
+            "generado": clean_text(
+                data.get("generado") or data.get("generated_at"),
+                datetime.now().strftime("%d/%m/%Y  %I:%M %p"),
+            ),
             "numero_autorizacion": clean_text(data.get("numero_autorizacion"), ""),
-            "estado_documento": clean_text(data.get("estado_documento"), "PRELIMINAR"),
+            "estado_documento": receipt_document_state(
+                data.get("estado_documento"),
+                data.get("estado_facturacion"),
+                local_request_id=data.get("local_request_id"),
+            ),
+            "payment_status": clean_text(data.get("payment_status"), ""),
+            "exemption_reason": clean_text(data.get("exemption_reason"), ""),
             "logo_url": self._logo_data_url(data.get("logo_path")),
             "inline_css": self._inline_css,
         }
@@ -427,7 +476,6 @@ class ReceiptPDFRenderer:
 
         def create_pdf(page) -> None:
             page.set_content(html_content, wait_until="domcontentloaded", timeout=15_000)
-            page.emulate_media(media="print")
             page.pdf(
                 path=str(output_path),
                 format="Letter",

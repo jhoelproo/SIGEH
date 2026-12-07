@@ -71,6 +71,13 @@ class _CentralConnection:
             raise self.state.failure
         if "COUNT(*) FILTER" in sql:
             return _Cursor(single={"emergency_count": self.state.emergency_count})
+        if "AS row_fingerprint" in sql:
+            return _Cursor(
+                rows=[
+                    {"attention_id": row["attention_id"], "row_fingerprint": repr(row)}
+                    for row in self.state.rows
+                ]
+            )
         return _Cursor(rows=self.state.rows)
 
 
@@ -227,7 +234,8 @@ def test_initial_gui_uses_loading_placeholder_instead_of_false_zero():
         encoding="utf-8"
     )
 
-    assert 'tk.StringVar(value="Total pacientes: —")' in source
+    # Same label the panel uses once the summary loads (UX phase 1).
+    assert 'tk.StringVar(value="Total atenciones: —")' in source
 
 
 def test_dataset_failure_states_are_explicit_and_never_valid_empty():

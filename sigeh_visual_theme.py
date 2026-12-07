@@ -3,6 +3,35 @@
 from __future__ import annotations
 
 
+def apply_diagnosis_popup_theme(view, is_dark):
+    from PySide6.QtGui import QColor, QPalette
+
+    tokens = visual_theme_tokens(bool(is_dark))
+    palette = view.palette()
+    for role, key in (
+        (QPalette.Base, "popup_bg"),
+        (QPalette.Window, "popup_bg"),
+        (QPalette.Text, "text_primary"),
+        (QPalette.WindowText, "text_primary"),
+        (QPalette.Highlight, "selection_bg"),
+        (QPalette.HighlightedText, "selection_text"),
+    ):
+        palette.setColor(role, QColor(tokens[key]))
+    view.setPalette(palette)
+    view.viewport().setPalette(palette)
+    view.viewport().setAutoFillBackground(True)
+    view.setStyleSheet(
+        f"QAbstractItemView {{background:{tokens['popup_bg']};"
+        f"color:{tokens['text_primary']};border:1px solid {tokens['border']};"
+        f"selection-background-color:{tokens['selection_bg']};"
+        f"selection-color:{tokens['selection_text']};outline:0;}}"
+        "QAbstractItemView::item {min-height:28px;padding:4px 8px;}"
+    )
+    view.viewport().setStyleSheet(
+        f"background:{tokens['popup_bg']};color:{tokens['text_primary']};"
+    )
+
+
 def visual_theme_tokens(is_dark=False):
     """Return the semantic visual contract shared by Billing and Admisión.
 
@@ -26,8 +55,8 @@ def visual_theme_tokens(is_dark=False):
             "popup_bg": "#16283A",
             "menu_bg": "#16283A",
             "tooltip_bg": "#21384D",
-            "border": "#36516A",
-            "border_strong": "#58728B",
+            "border": "#5A7690",
+            "border_strong": "#6F8AA3",
             "border_focus": "#72C7F5",
             "text_primary": "#E5EEF8",
             "text_secondary": "#B8C6D6",
@@ -51,7 +80,7 @@ def visual_theme_tokens(is_dark=False):
             "danger_text": "#FFB9C0",
             "info_text": "#D0ECFF",
             "button_primary_bg": "#1976B9",
-            "button_primary_hover": "#258FDC",
+            "button_primary_hover": "#1567A3",
             "button_primary_text": "#FFFFFF",
             "button_secondary_bg": "#233A50",
             "button_secondary_hover": "#2D4A64",
@@ -60,13 +89,13 @@ def visual_theme_tokens(is_dark=False):
             "button_neutral_hover": "#34495C",
             "button_neutral_text": "#F2F6FA",
             "button_success_bg": "#237A4A",
-            "button_success_hover": "#2E915C",
+            "button_success_hover": "#1D6B41",
             "button_success_text": "#FFFFFF",
             "button_warning_bg": "#8C5A0A",
-            "button_warning_hover": "#A66E19",
+            "button_warning_hover": "#7A4E08",
             "button_warning_text": "#FFFFFF",
             "button_danger_bg": "#B83B48",
-            "button_danger_hover": "#D25160",
+            "button_danger_hover": "#A3343F",
             "button_danger_text": "#FFFFFF",
             "checkbox_indicator_bg": "#0F1B2A",
             "checkbox_indicator_border": "#6A8299",
@@ -92,8 +121,8 @@ def visual_theme_tokens(is_dark=False):
             "popup_bg": "#FFFFFF",
             "menu_bg": "#FFFFFF",
             "tooltip_bg": "#24364C",
-            "border": "#A9BACB",
-            "border_strong": "#7B91A7",
+            "border": "#7F92A6",
+            "border_strong": "#667C93",
             "border_focus": "#1769AA",
             "text_primary": "#1F2A37",
             "text_secondary": "#405267",

@@ -22,9 +22,10 @@ import ctypes
 import time as _time
 import threading
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-V15_SOURCE_BUILD_ID = "20260830_V1010_REMOTE_PRIMARY_V1"
+
+V15_SOURCE_BUILD_ID = "20260903_V112_TURN_CLOSURE_REPORTS_V1"
 from logging.handlers import RotatingFileHandler
 
 # Preparación del entorno del proyecto antes de importar emergency_core.
@@ -69,6 +70,7 @@ from emergency_core.io_utils import ConfigError, atomic_write_json, load_json_fi
 from emergency_core.paths import data_root, harden_windows_acl, migrate_legacy_files
 from emergency_core.security import AdminSecurity, SecurityError
 from emergency_core.session_context import (
+    CAP_EDIT_PATIENT,
     CAP_EDIT_RECORDS,
     CAP_INTERNAL_CONFIG,
     CAP_OPEN_EXCEL,
@@ -80,6 +82,7 @@ from emergency_core.session_context import (
 )
 from emergency_core.single_instance import SingleInstanceGuard
 from primary_transfer_ui import request_primary_transfer
+from gui_blocking_work import run_without_freezing
 
 # PDF / Excel
 from reportlab.pdfgen import canvas
@@ -98,6 +101,7 @@ from admission_statistical_reports import (  # noqa: E402 - PROJECT_ROOT bootstr
     COVERAGE_INSURED,
     COVERAGE_UNINSURED,
     SPECIALTY_ALL,
+    AdmissionReportDataset,
     AdmissionReportFilters,
     ReportSnapshotStore,
     SnapshotStaleError,
@@ -113,6 +117,7 @@ from admission_statistical_reports import (  # noqa: E402 - PROJECT_ROOT bootstr
 # el subconjunto de Tk/ttkbootstrap utilizado por la aplicación sobre widgets Qt.
 try:
     from . import qt_compat
+    from . import derivaciones_gineco
     from .qt_compat import (
         tk, ttk, tb, messagebox, Toplevel, filedialog, simpledialog, TBDateEntry,
         PRIMARY, SECONDARY, SUCCESS, INFO, WARNING, DANGER, LIGHT, DARK,
@@ -120,6 +125,7 @@ try:
     )
 except ImportError:  # Ejecución directa del entrypoint standalone.
     import qt_compat
+    import derivaciones_gineco
     from qt_compat import (
         tk, ttk, tb, messagebox, Toplevel, filedialog, simpledialog, TBDateEntry,
         PRIMARY, SECONDARY, SUCCESS, INFO, WARNING, DANGER, LIGHT, DARK,
@@ -140,6 +146,59 @@ class AttentionOutputResult:
     flow_started_at: float
     should_open: bool
     should_print: bool
+
+
+@dataclass(frozen=True)
+class OutgoingTurnContext:
+    """Immutable operational identity captured before a confirmed handoff."""
+
+    operational_source_id: str
+    turn_id: int
+    generation: int
+    operational_revision: int
+    representative_id: str
+    representative_display_name: str
+    started_at: datetime
+    closed_at: datetime
+    turn_code: str
+    base_date: date
+    transition_id: str = ""
+    new_turn_id: int = 0
+    new_representative_id: str = ""
+
+    def as_turn_config(self) -> dict:
+        return {
+            "representante": self.representative_display_name,
+            "turno_codigo": self.turn_code,
+            "fecha_base": self.base_date,
+            "inicio_real": format_datetime_local(self.started_at),
+            "inicio_real_dt": self.started_at,
+        }
+
+
+@dataclass(frozen=True)
+class TurnClosureReportSnapshot:
+    """One immutable old-turn dataset shared by every admission artifact."""
+
+    context: OutgoingTurnContext
+    dataset: AdmissionReportDataset
+    dataset_revision: str
+    global_attention_ids: tuple[str, ...]
+    patient_count: int
+
+
+@dataclass(frozen=True)
+class TurnClosureReportFiles:
+    """Generation state; opening/printing is deliberately tracked separately."""
+
+    pdf_path: str
+    excel_path: str
+    patient_count: int
+    dataset_revision: str
+    pdf_generated: bool = False
+    excel_generated: bool = False
+    pdf_already_existed: bool = False
+    excel_already_existed: bool = False
 
 try:
     from .admission_context import AdmissionContext, create_standalone_context
@@ -426,6 +485,7 @@ EXCEL_LATEST_PATH = app_data_path("LISTADO.latest.xlsx")
 EXCEL_EXPORT_STATE_PATH = app_data_path("excel_export_state.json")
 EXCEL_VERSIONED_DIR = app_data_path("EXCEL_POR_TURNO")
 EXCEL_EXPORT_QUEUE_PATH = app_data_path("excel_export_jobs.sqlite3")
+EXCEL_PRINT_QUEUE_PATH = app_data_path("turn_excel_delivery.sqlite3")
 APP_SETTINGS_PATH = app_data_path("app_settings.json")
 ARS_CATALOGO_PATH = app_data_path("ars_catalogo.json")
 NSS_FORMATOS_PATH = app_data_path("nss_formatos_ars.json")
@@ -439,6 +499,7 @@ RESUMEN_TURNO_PATH = app_data_path("resumen_turno.json")
 
 APP_LOG = logging.getLogger("emergencias")
 APP_LOG.setLevel(logging.INFO)
+_TURN_CLOSURE_REPORT_LOCK = threading.RLock()
 if not APP_LOG.handlers:
     _log_path = os.path.join(LOGS_DIR, "app.log")
     try:
@@ -615,6 +676,8 @@ DEFAULT_APP_SETTINGS = {
     "print_auto_reporte_turno": True,
     "print_auto_excel_turno": True,
     "print_copies_hoja": 1,
+    derivaciones_gineco.PREFERENCIA: derivaciones_gineco.SOLO_IMPRIMIR,
+    derivaciones_gineco.PREFERENCIA_ENVIO: False,
     "print_copies_reporte": 2,
     "print_copies_excel": 2,
     "print_pdf_orientation": "Horizontal",
@@ -631,10 +694,7 @@ DEFAULT_APP_SETTINGS = {
     "validation_warn_duplicate_turno": True,
 
     # Preferencias de recién nacido
-    "rn_strip_db": True,
-    "rn_show_pdf": True,
     "rn_warn": True,
-    "rn_format_display": "RN- NOMBRE DE LA MADRE",
 
     # Preferencias visuales avanzadas
     "button_size": "Normal",
@@ -904,9 +964,9 @@ def formatear_nss_para_pdf(nss: str, ars: str) -> str:
 
 
 def limpiar_nombre_rn_para_db(nombre: str) -> str:
-    txt = str(nombre or "").strip()
-    txt = re.sub(r"^\s*RN\s*[-–—:]\s*", "", txt, flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", txt).strip()
+    from admission_demographics import patient_autocomplete_name
+
+    return patient_autocomplete_name(nombre)
 
 
 def nombre_tiene_prefijo_rn(nombre: str) -> bool:
@@ -1266,6 +1326,12 @@ def obtener_rango_turno_efectivo(turno_cfg: dict, fin_override: datetime = None)
 
 
 def turno_config_es_vigente(turno_cfg: dict, momento: datetime = None) -> bool:
+    from admission_sheet_state import ConfirmedTurnConfig
+
+    if isinstance(turno_cfg, ConfirmedTurnConfig):
+        # Only the integrated write guard creates this in-memory configuration.
+        # A scheduled end is not a centrally committed handoff.
+        return True
     if not turno_cfg:
         return False
     try:
@@ -1547,6 +1613,15 @@ class TurnoNoVigenteError(RuntimeError):
     pass
 
 
+def _output_error_assignment(columns, completed_column):
+    other_errors = " OR ".join(
+        f"{column} IN ('FALLIDO','DESCONOCIDO')"
+        for column in columns
+        if column != completed_column
+    )
+    return f"ultimo_error=CASE WHEN {other_errors} THEN ultimo_error ELSE NULL END"
+
+
 class DatabaseManager:
     SCHEMA_VERSION = LATEST_SCHEMA_VERSION
     _BOOTSTRAP_READY_PATHS = set()
@@ -1618,6 +1693,9 @@ class DatabaseManager:
     def _init_db(self):
         result = migrate_database(self.db_name, self.backup_manager, APP_LOG)
         journal_mode = prepare_sqlite_database(self.db_name)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            derivaciones_gineco.preparar_bandeja(conn)
         APP_LOG.info("Base de datos lista en esquema v%s: %s", self.SCHEMA_VERSION, result)
         APP_LOG.info(
             "SQLite local privado preparado journal_mode=%s busy_timeout_ms=5000",
@@ -2084,20 +2162,15 @@ class DatabaseManager:
             if paciente_id is None and not (nombre_limpio and len(telefono_limpio) == 10):
                 return None
 
-            if dia_operativo_id is None and turno_id is not None:
-                turno = conn.execute("SELECT dia_operativo_id FROM turnos WHERE id=?", (int(turno_id),)).fetchone()
-                dia_operativo_id = int(turno[0]) if turno else None
+            from admission_visit_dates import (
+                attention_in_interval,
+                duplicate_date_values,
+            )
 
-            parametros = []
-            if dia_operativo_id is not None:
-                rango_sql = "dia_operativo_id = ?"
-                parametros.append(int(dia_operativo_id))
-            else:
-                rango_sql = "datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)"
-                parametros.extend([
-                    inicio_turno.strftime("%Y-%m-%d %H:%M:%S"),
-                    fin_turno.strftime("%Y-%m-%d %H:%M:%S"),
-                ])
+            date_values = duplicate_date_values(inicio_turno, fin_turno)
+            parametros = list(date_values)
+            placeholders = ",".join("?" for _ in date_values)
+            rango_sql = f"fecha IN ({placeholders})"
 
             if paciente_id is not None:
                 identidad_sql = "paciente_id = ?"
@@ -2109,10 +2182,13 @@ class DatabaseManager:
             sql = f'''
                 SELECT * FROM atenciones
                 WHERE estado='ACTIVA' AND {identidad_sql} AND {rango_sql}
-                ORDER BY id DESC LIMIT 1
+                ORDER BY id DESC
             '''
-            fila = conn.execute(sql, parametros).fetchone()
-        return dict(fila) if fila else None
+            for fila in conn.execute(sql, parametros):
+                attention = dict(fila)
+                if attention_in_interval(attention, inicio_turno, fin_turno):
+                    return attention
+        return None
 
     def buscar_paciente(self, cedula):
         cedula_limpia = re.sub(r"\D", "", (cedula or ""))
@@ -2155,7 +2231,7 @@ class DatabaseManager:
         cedula_clean = re.sub(r"\D", "", cedula)
         telefono = (datos.get("Teléfono", "") or "").strip()
         telefono_clean = re.sub(r"\D", "", telefono)
-        nombre = (datos.get("Nombre", "") or "").strip() or "SIN NOMBRE"
+        nombre = limpiar_nombre_rn_para_db(datos.get("Nombre", "")) or "SIN NOMBRE"
         nombre_clean = normalizar_nombre_clave(nombre)
         cedula_valida = is_valid_cedula_key(cedula_clean)
         nss_valido = is_valid_nss_key(nss_clean)
@@ -2350,6 +2426,9 @@ class DatabaseManager:
         return event_hash
 
     def guardar_atencion(self, datos, hoja, turno_cfg=None):
+        from admission_demographics import attention_display_name
+
+        datos = {**datos, "Nombre": attention_display_name(datos.get("Nombre"))}
         administrative_override = bool((turno_cfg or {}).get("administrative_override"))
         if not turno_cfg or (
             not administrative_override and not turno_config_es_vigente(turno_cfg)
@@ -2372,7 +2451,12 @@ class DatabaseManager:
             cur = conn.cursor()
             contexto = self.obtener_contexto_turno(turno_cfg, conn=conn)
             turno_id = contexto["turno_id"]
-            dia_operativo_id = contexto["dia_operativo_id"]
+            from admission_visit_dates import clinical_day_id, visit_moment
+
+            inicio, fin = obtener_rango_turno_efectivo(turno_cfg)
+            dia_operativo_id = clinical_day_id(
+                conn, contexto["dia_operativo_id"], inicio, fin, visit_moment(datos)
+            )
             nss_clean = re.sub(r"\D", "", nss)
             cedula_clean = re.sub(r"\D", "", cedula)
             telefono = (datos.get('Teléfono', '') or '').strip()
@@ -2471,11 +2555,16 @@ class DatabaseManager:
                 snapshot,
                 self.session_context.role,
             )
+            imprime_gineco = (
+                hoja == "GINECOLOGIA"
+                and derivaciones_gineco.modo_configurado(datos) != derivaciones_gineco.SOLO_ENVIAR
+            )
+            estado_hoja = "PENDIENTE" if imprime_gineco else "NO_APLICA"
             cur.execute(
                 """INSERT INTO trabajos_salida(
                        atencion_id,pdf_estado,impresion_estado
-                   ) VALUES (?,'NO_APLICA','NO_APLICA')""",
-                (atencion_id,),
+                   ) VALUES (?,?,?)""",
+                (atencion_id, estado_hoja, estado_hoja),
             )
             event_ref = enqueue_billing_event(
                 conn,
@@ -2484,9 +2573,47 @@ class DatabaseManager:
                 actor_role=self.session_context.role,
                 session_id=self.session_context.session_id,
             )
+            derivaciones_gineco.encolar(conn, atencion_id, hoja, datos)
             conn.commit()
             self._emit_contract_event("attention_created", event_ref)
             return atencion_id
+
+    def modo_salida_gineco(self, atencion_id):
+        with closing(self._connect()) as conn:
+            fila = conn.execute(
+                "SELECT modo FROM gineco_envio WHERE visita=?", (atencion_id,)
+            ).fetchone()
+            return fila[0] if fila else None
+
+    def enviar_derivaciones_pendientes(self, puede_entregar):
+        with closing(self._connect()) as conn:
+            return derivaciones_gineco.entregar_pendientes(
+                conn, puede_entregar=puede_entregar
+            )
+
+    def reenviar_a_ginecologia(self, atencion_id, *, preferencias, usuario="", global_attention_id=""):
+        modo = derivaciones_gineco.modo_efectivo(preferencias)
+        if not derivaciones_gineco.requiere_envio(modo):
+            raise ValueError("Habilita el envío a Ginecología y selecciona un modo con envío.")
+        with closing(self._connect()) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM atenciones WHERE id=?", (int(atencion_id),)).fetchone()
+            if row is None:
+                raise ValueError("No se encontró la atención seleccionada.")
+            if global_attention_id and str(dict(row).get("global_attention_id") or "") != global_attention_id:
+                raise ValueError("La identidad local no coincide con la atención seleccionada. Actualice el historial.")
+            if row["estado"] != "ACTIVA" or row["hoja"] != "GINECOLOGIA":
+                raise ValueError("Seleccione una atención activa de Ginecología.")
+            datos = App._snapshot_a_datos(None, dict(row))
+            datos[derivaciones_gineco.PREFERENCIA] = modo
+            derivaciones_gineco.encolar(conn, int(atencion_id), row["hoja"], datos)
+            self._registrar_auditoria_conn(
+                conn, int(atencion_id), "REENVIO_GINECOLOGIA",
+                "Reenvío solicitado desde el historial", usuario or self.session_context.audit_actor,
+                {}, {"hoja": row["hoja"]}, self.session_context.role,
+            )
+        return True
 
     def obtener_revision_nss_atencion(self, atencion_id):
         with closing(self._connect()) as conn:
@@ -2665,7 +2792,16 @@ class DatabaseManager:
         if not columna:
             raise ValueError(f"Etapa de salida desconocida: {etapa}")
         estado = str(estado or "").upper()
-        if estado not in {"PENDIENTE", "PROCESANDO", "COMPLETADO", "FALLIDO", "ENVIADO", "ENVIADO_A_IMPRESORA", "DESCONOCIDO", "NO_APLICA"}:
+        if estado not in {
+            "PENDIENTE",
+            "PROCESANDO",
+            "COMPLETADO",
+            "FALLIDO",
+            "ENVIADO",
+            "ENVIADO_A_IMPRESORA",
+            "DESCONOCIDO",
+            "NO_APLICA",
+        }:
             raise ValueError(f"Estado de salida desconocido: {estado}")
         assignments = [f"{columna}=?", "updated_at=datetime('now','localtime')"]
         params = [estado]
@@ -2673,7 +2809,7 @@ class DatabaseManager:
             assignments.append("ultimo_error=?")
             params.append(str(error)[:2000])
         elif estado in {"COMPLETADO", "ENVIADO", "ENVIADO_A_IMPRESORA", "NO_APLICA"}:
-            assignments.append("ultimo_error=NULL")
+            assignments.append(_output_error_assignment(columnas.values(), columna))
         if pdf_path is not None:
             assignments.append("pdf_path=?")
             params.append(str(pdf_path))
@@ -3038,16 +3174,23 @@ class DatabaseManager:
             patient = conn.execute("SELECT * FROM pacientes WHERE id=?", (patient_id,)).fetchone()
             if not patient:
                 return None
+            patient_master = dict(patient)
             if attention is None:
                 attention = conn.execute(
                     "SELECT * FROM atenciones WHERE paciente_id=? ORDER BY id DESC LIMIT 1",
                     (patient_id,),
                 ).fetchone()
-            data = dict(patient)
+            data = dict(patient_master)
             data["paciente_id"] = patient_id
             if attention:
                 data.update(dict(attention))
                 data["paciente_id"] = patient_id
+                for field in (
+                    "nombre", "cedula", "telefono", "direccion", "nacionalidad",
+                    "ars", "nss", "nss_clean", "cedula_clean", "telefono_clean",
+                    "global_patient_id", "server_revision",
+                ):
+                    data[field] = patient_master.get(field)
             return data
 
     def _resolver_paciente_para_eliminacion(self, conn, paciente_id: int):
@@ -3266,136 +3409,169 @@ class DatabaseManager:
         )
         return resumen
 
+    @staticmethod
+    def _patient_master_update_values(nuevos):
+        cedula = (nuevos.get("Cédula") or "").strip().replace("-", "")
+        telefono = (nuevos.get("Teléfono") or "").strip().replace("-", "")
+        nss = (nuevos.get("NSS") or "").strip().upper()
+        return {
+            "nombre": (nuevos.get("Nombre") or "").strip(),
+            "cedula": re.sub(r"\D", "", cedula),
+            "telefono": telefono if telefono.isdigit() and len(telefono) == 10 else None,
+            "telefono_clean": re.sub(r"\D", "", telefono) or None,
+            "direccion": (nuevos.get("Dirección") or "").strip(),
+            "nacionalidad": (nuevos.get("Nacionalidad") or "").strip(),
+            "nss": re.sub(r"\D", "", nss),
+            "ars": normalizar_seguro(nuevos.get("Aseguradora (ARS)", ""), nss),
+        }
+
+    @staticmethod
+    def _patient_edit_identifiers(values):
+        identifiers = []
+        if is_valid_nss_key(values["nss"]):
+            identifiers.append(("NSS", values["nss"]))
+        if is_valid_cedula_key(values["cedula"]):
+            identifiers.append(("CEDULA", values["cedula"]))
+        return identifiers
+
+    @staticmethod
+    def _resolve_patient_edit_target(cur, ident):
+        if ident.startswith("P:") and ident[2:].isdigit():
+            return int(ident[2:]), None
+        if ident.startswith("A:") and ident[2:].isdigit():
+            attention = cur.execute(
+                "SELECT * FROM atenciones WHERE id=? LIMIT 1",
+                (int(ident[2:]),),
+            ).fetchone()
+            patient_id = int(attention["paciente_id"]) if attention else None
+            return patient_id, attention
+        patient_row = cur.execute(
+            "SELECT paciente_id FROM paciente_identificadores "
+            "WHERE valor_normalizado=? AND activo=1 "
+            "ORDER BY conflicto,id DESC LIMIT 1",
+            (re.sub(r"\D", "", ident),),
+        ).fetchone()
+        return (int(patient_row[0]) if patient_row else None), None
+
+    @staticmethod
+    def _validate_patient_edit_identifiers(cur, patient_id, identifiers):
+        for kind, value in identifiers:
+            conflict = cur.execute(
+                "SELECT paciente_id FROM paciente_identificadores "
+                "WHERE tipo=? AND valor_normalizado=? AND activo=1 AND paciente_id<>? LIMIT 1",
+                (kind, value, patient_id),
+            ).fetchone()
+            if conflict:
+                raise ValueError(f"El {kind} indicado ya está asignado a otra ficha.")
+
+    @staticmethod
+    def _update_patient_master_conn(cur, patient_id, values, identifiers):
+        valid_nss = values["nss"] if is_valid_nss_key(values["nss"]) else None
+        valid_cedula = values["cedula"] if is_valid_cedula_key(values["cedula"]) else None
+        cur.execute(
+            """
+            UPDATE pacientes SET
+                cedula=?, nombre=?, telefono=?, direccion=?, nacionalidad=?, ars=?, nss=?,
+                nss_clean=?, cedula_clean=?, telefono_clean=?, provisional=?,
+                updated_at=datetime('now','localtime')
+            WHERE id=?
+            """,
+            (
+                valid_cedula,
+                values["nombre"],
+                values["telefono"],
+                values["direccion"],
+                values["nacionalidad"],
+                values["ars"],
+                valid_nss,
+                valid_nss,
+                valid_cedula,
+                values["telefono_clean"],
+                int(not identifiers),
+                patient_id,
+            ),
+        )
+        return cur.rowcount
+
+    @staticmethod
+    def _replace_patient_edit_identifiers(cur, patient_id, identifiers):
+        by_kind = dict(identifiers)
+        for kind in ("NSS", "CEDULA"):
+            cur.execute(
+                "DELETE FROM paciente_identificadores WHERE paciente_id=? AND tipo=?",
+                (patient_id, kind),
+            )
+            if kind in by_kind:
+                cur.execute(
+                    "INSERT INTO paciente_identificadores("
+                    "paciente_id,tipo,valor_normalizado,activo,conflicto) VALUES (?,?,?,1,0) "
+                    "ON CONFLICT(paciente_id,tipo,valor_normalizado) "
+                    "DO UPDATE SET activo=1,conflicto=0",
+                    (patient_id, kind, by_kind[kind]),
+                )
+
+    def _audit_patient_master_update(self, conn, attention, before, after):
+        if attention is None:
+            return
+        changed_fields = sorted(key for key in after if before.get(key) != after.get(key))
+        self._registrar_auditoria_conn(
+            conn,
+            int(attention["id"]),
+            "PATIENT_UPDATE",
+            "Campos modificados: " + ",".join(changed_fields),
+            self.session_context.audit_actor,
+            before,
+            after,
+            self.session_context.role,
+        )
+
     def actualizar_datos_paciente_por_identidad(self, identidad_original: str, nuevos: dict, actualizar_ficha=True):
+        """Actualiza únicamente la ficha maestra; nunca reescribe una atención."""
+        del actualizar_ficha
         ident = (identidad_original or "").strip().upper()
         if not ident:
             return 0, 0
 
-        nombre = (nuevos.get("Nombre") or "").strip()
-        cedula = (nuevos.get("Cédula") or "").strip().replace("-", "")
-        telefono = (nuevos.get("Teléfono") or "").strip().replace("-", "")
-        telefono_db = telefono if telefono.isdigit() and len(telefono) == 10 else None
-        direccion = (nuevos.get("Dirección") or "").strip()
-        nacionalidad = (nuevos.get("Nacionalidad") or "").strip()
-        nss = (nuevos.get("NSS") or "").strip().upper()
-        ars = normalizar_seguro(nuevos.get("Aseguradora (ARS)", ""), nss)
+        values = self._patient_master_update_values(nuevos)
 
         with closing(self._connect()) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
-            cur = conn.cursor()
-            objetivo = None
-            patient_id = None
-            if ident.startswith("P:") and ident[2:].isdigit():
-                patient_id = int(ident[2:])
-            elif ident.startswith("A:") and ident[2:].isdigit():
-                objetivo = cur.execute(
-                    "SELECT * FROM atenciones WHERE id=? LIMIT 1", (int(ident[2:]),)
+            try:
+                cur = conn.cursor()
+                patient_id, attention = self._resolve_patient_edit_target(cur, ident)
+                if patient_id is None:
+                    conn.rollback()
+                    return 0, 0
+                patient_before = cur.execute(
+                    "SELECT * FROM pacientes WHERE id=?", (patient_id,)
                 ).fetchone()
-            else:
-                clean_ident = re.sub(r"\D", "", ident)
-                patient_rows = cur.execute(
-                    "SELECT paciente_id FROM paciente_identificadores "
-                    "WHERE valor_normalizado=? AND activo=1 "
-                    "ORDER BY conflicto,id DESC LIMIT 1",
-                    (clean_ident,),
-                ).fetchall()
-                patient_id = int(patient_rows[0][0]) if patient_rows else None
-            if objetivo:
-                patient_id = int(objetivo["paciente_id"])
-            elif patient_id is not None:
-                objetivo = cur.execute('''
-                    SELECT * FROM atenciones
-                    WHERE paciente_id=?
-                    ORDER BY id DESC LIMIT 1
-                ''', (patient_id,)).fetchone()
-            if patient_id is None:
-                conn.rollback()
-                return 0, 0
-
-            nss_clean = re.sub(r"\D", "", nss)
-            cedula_clean = re.sub(r"\D", "", cedula)
-            nuevos_ids = []
-            if is_valid_nss_key(nss_clean):
-                nuevos_ids.append(("NSS", nss_clean))
-            if is_valid_cedula_key(cedula_clean):
-                nuevos_ids.append(("CEDULA", cedula_clean))
-            atenciones_actualizadas = 0
-            if objetivo:
-                objetivo_id = int(objetivo["id"])
-                cur.execute('''
-                    UPDATE atenciones
-                    SET nombre=?, cedula=?, telefono=?, direccion=?, nacionalidad=?, nss=?, ars=?,
-                        nss_clean=?, cedula_clean=?, telefono_clean=?, identidad_estado=?,
-                        requiere_revision=?, updated_at=datetime('now','localtime')
-                    WHERE id=?
-                ''', (
-                    nombre, cedula, telefono, direccion, nacionalidad, nss, ars,
-                    nss_clean or None, cedula_clean or None,
-                    re.sub(r"\D", "", telefono) or None, "VALIDADA", 0, objetivo_id,
-                ))
-                atenciones_actualizadas = cur.rowcount
-                after = dict(cur.execute("SELECT * FROM atenciones WHERE id=?", (objetivo_id,)).fetchone())
-                self._registrar_auditoria_conn(
-                    conn,
-                    objetivo_id,
-                    "MODIFICACION",
-                    "Edición de una atención y/o ficha del paciente",
-                    limpiar_nombre_representante((cargar_turno_config(permitir_vencido=True) or {}).get("representante", "")),
-                    dict(objetivo),
-                    after,
-                    "OPERADOR",
-                )
-
-            pacientes_actualizados = 0
-            if actualizar_ficha:
-                for kind, value in nuevos_ids:
-                    if kind != "CEDULA":
-                        continue
-                    conflict = cur.execute(
-                        "SELECT paciente_id FROM paciente_identificadores "
-                        "WHERE tipo=? AND valor_normalizado=? AND activo=1 AND paciente_id<>? LIMIT 1",
-                        (kind, value, patient_id),
+                if patient_before is None:
+                    conn.rollback()
+                    return 0, 0
+                if attention is None:
+                    attention = cur.execute(
+                        "SELECT * FROM atenciones WHERE paciente_id=? ORDER BY id DESC LIMIT 1",
+                        (patient_id,),
                     ).fetchone()
-                    if conflict:
-                        conn.rollback()
-                        raise ValueError(
-                            f"El {kind} indicado ya está asignado a otra ficha."
-                        )
-                cur.execute('''
-                    UPDATE pacientes SET
-                        cedula=?, nombre=?, telefono=?, direccion=?, nacionalidad=?, ars=?, nss=?,
-                        nss_clean=?, cedula_clean=?, telefono_clean=?, provisional=?,
-                        updated_at=datetime('now','localtime')
-                    WHERE id=?
-                ''', (
-                    cedula_clean if is_valid_cedula_key(cedula_clean) else None,
-                    nombre, telefono_db, direccion, nacionalidad, ars,
-                    nss_clean if is_valid_nss_key(nss_clean) else None,
-                    nss_clean if is_valid_nss_key(nss_clean) else None,
-                    cedula_clean if is_valid_cedula_key(cedula_clean) else None,
-                    re.sub(r"\D", "", telefono) or None,
-                    int(not nuevos_ids),
-                    patient_id,
-                ))
-                pacientes_actualizados = cur.rowcount
-                for kind in ("NSS", "CEDULA"):
-                    new_value = next((value for item_kind, value in nuevos_ids if item_kind == kind), None)
-                    cur.execute(
-                        "DELETE FROM paciente_identificadores WHERE paciente_id=? AND tipo=?",
-                        (patient_id, kind),
-                    )
-                    if new_value:
-                        cur.execute(
-                            "INSERT INTO paciente_identificadores(" 
-                            "paciente_id,tipo,valor_normalizado,activo,conflicto) VALUES (?,?,?,1,0) "
-                            "ON CONFLICT(paciente_id,tipo,valor_normalizado) "
-                            "DO UPDATE SET activo=1,conflicto=0",
-                            (patient_id, kind, new_value),
-                        )
 
-            conn.commit()
-            return atenciones_actualizadas, pacientes_actualizados
+                identifiers = self._patient_edit_identifiers(values)
+                self._validate_patient_edit_identifiers(cur, patient_id, identifiers)
+                pacientes_actualizados = self._update_patient_master_conn(
+                    cur, patient_id, values, identifiers
+                )
+                self._replace_patient_edit_identifiers(cur, patient_id, identifiers)
+                patient_after = cur.execute(
+                    "SELECT * FROM pacientes WHERE id=?", (patient_id,)
+                ).fetchone()
+                self._audit_patient_master_update(
+                    conn, attention, dict(patient_before), dict(patient_after)
+                )
+                conn.commit()
+                return 0, pacientes_actualizados
+            except Exception:
+                conn.rollback()
+                raise
 
     def listar_ars_conteo(self):
         conteo = {}
@@ -3404,8 +3580,8 @@ class DatabaseManager:
             cur = conn.cursor()
             cur.execute(
                 "SELECT ars, nss, COUNT(*) AS cantidad "
-                "FROM atenciones "
-                "WHERE estado='ACTIVA' AND TRIM(IFNULL(ars,'')) <> '' "
+                "FROM pacientes "
+                "WHERE TRIM(IFNULL(ars,'')) <> '' "
                 "GROUP BY ars, nss"
             )
             for r in cur.fetchall():
@@ -3494,7 +3670,9 @@ class DatabaseManager:
         modo = (modo or "Todos").strip()
         ars = (ars or "").strip()
         especialidad = (especialidad or "").strip().upper()
-        fecha_obj = parse_fecha_ddmmyyyy(fecha_txt) if fecha_txt else None
+        from admission_visit_dates import history_date_predicate
+
+        fecha_obj = fecha_txt if fecha_txt else None
 
         where = ["estado='ACTIVA'"]
         params = []
@@ -3520,11 +3698,10 @@ class DatabaseManager:
             )
             params.append(fecha_base_operativa_actual().isoformat())
 
-        if modo == "Por fecha" and fecha_obj:
-            where.append(
-                "dia_operativo_id=(SELECT id FROM dias_operativos WHERE fecha_base=? LIMIT 1)"
-            )
-            params.append(fecha_obj.isoformat())
+        if modo in {"Entre fechas", "Por fecha"}:
+            clause, dates = history_date_predicate(modo, fecha_obj, "fecha", "?")
+            where.append(clause)
+            params.extend(dates)
 
         if modo == "Por especialidad" and especialidad and especialidad != "(TODAS)":
             where.append("UPPER(IFNULL(hoja,'')) = ?")
@@ -3616,7 +3793,9 @@ class DatabaseManager:
         correction_reason = str(motivo or "").strip()
         if len(correction_reason) < 5:
             raise ValueError("Debe indicar un motivo de rectificación de al menos 5 caracteres.")
-        nombre = (nuevos.get("Nombre") or "").strip()
+        from admission_demographics import attention_display_name
+
+        nombre = attention_display_name(nuevos.get("Nombre"))
         fecha = (nuevos.get("Fecha") or "").strip()
         hora = (nuevos.get("Hora") or "").strip()
         hoja = (nuevos.get("Hoja") or "").strip().upper()
@@ -3777,7 +3956,7 @@ class DatabaseManager:
                     WHERE id=?
                     """,
                     (
-                        nombre,
+                        limpiar_nombre_rn_para_db(nombre),
                         cedula_clean if is_valid_cedula_key(cedula_clean) else None,
                         telefono_db,
                         direccion,
@@ -3827,6 +4006,14 @@ class DatabaseManager:
                 session_id=self.session_context.session_id,
             )
 
+            if hoja != "GINECOLOGIA":
+                conn.execute("UPDATE gineco_envio SET sobre=NULL WHERE visita=?", (atencion_id,))
+            elif str(snapshot["hoja"] or "").upper() != "GINECOLOGIA":
+                modo = derivaciones_gineco.modo_efectivo(nuevos)
+                derivaciones_gineco.encolar(
+                    conn, atencion_id, hoja,
+                    {**nuevos, derivaciones_gineco.PREFERENCIA: modo},
+                )
             conn.commit()
             self._emit_contract_event("attention_updated", event_ref)
             return rowcount
@@ -3861,8 +4048,6 @@ class DatabaseManager:
         if not contexto:
             excel = resumen_excel_actual_simple(turno_cfg=turno_cfg)
             if int(excel.get("total", 0) or 0):
-                excel["URGENCIAS"] = 0
-                excel["CONSULTAS"] = 0
                 excel["_fuente"] = "EXCEL_RECUPERADO"
                 return excel
             return base
@@ -4021,9 +4206,11 @@ class DatabaseManager:
 # EXCEL
 # -------------------------------
 def guardar_excel_seguro(wb, ruta_excel=EXCEL_PATH, accion="guardar el Excel", interactivo=True):
+    from excel_artifact import save_workbook
+
     while True:
         try:
-            wb.save(ruta_excel)
+            save_workbook(wb, ruta_excel)
             return True
         except PermissionError:
             if not interactivo:
@@ -4095,6 +4282,8 @@ def aplicar_formato_excel(ws):
         ws.page_setup.orientation = "landscape" if orientacion_excel.startswith("h") else "portrait"
         ws.page_setup.fitToWidth = 1
         ws.page_setup.fitToHeight = 0
+        ws.page_setup.scale = None
+        ws.print_title_rows = '1:5'
         ws.sheet_properties.pageSetUpPr.fitToPage = True
         ws.print_area = f"A1:D{max(ws.max_row, 6)}"
         ws.freeze_panes = "A6"
@@ -4115,44 +4304,8 @@ def es_error_excel_corrupto(exc) -> bool:
 
 
 def recrear_excel_basico_por_corrupcion():
-    try:
-        if os.path.exists(EXCEL_PATH):
-            corrupt_name = os.path.join(
-                os.path.dirname(EXCEL_PATH),
-                f"LISTADO_CORRUPTO_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-            )
-            try:
-                shutil.move(EXCEL_PATH, corrupt_name)
-            except Exception:
-                try:
-                    os.remove(EXCEL_PATH)
-                except Exception:
-                    pass
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Pacientes"
-
-        ws.merge_cells('A1:D1')
-        ws.merge_cells('A2:D2')
-        ws.merge_cells('A3:D3')
-        ws.merge_cells('A4:D4')
-
-        ws['A1'] = "ASISTENCIA DE PACIENTES A EMERGENCIA"
-        ws['A2'] = "ASEGURADOS Y NO ASEGURADOS"
-        ws['A3'] = ""
-        ws['A4'] = ""
-
-        ws['A5'] = "NO."
-        ws['B5'] = "NOMBRE"
-        ws['C5'] = "ESPECIALIDAD"
-        ws['D5'] = "ARS"
-
-        aplicar_formato_excel(ws)
-        guardar_excel_seguro(wb, EXCEL_PATH, "recrear el listado de Excel")
-        return True
-    except Exception:
-        return False
+    """Compatibility entry point: never replace or delete corruption evidence."""
+    return False
 
 
 def abrir_excel_workbook_seguro(ruta_excel=None, mostrar_error=True, **kwargs):
@@ -4168,10 +4321,10 @@ def abrir_excel_workbook_seguro(ruta_excel=None, mostrar_error=True, **kwargs):
             messagebox.showwarning(
                 "Excel dañado",
                 "El listado de Excel presentó un error de compresión o corrupción.\n\n"
-                "Se creará un Excel nuevo y se intentará reconstruir con los datos del turno actual."
+                "El archivo se conservará sin cambios para su diagnóstico. "
+                "No se reemplazará automáticamente por un listado vacío."
             )
-            recrear_excel_basico_por_corrupcion()
-            return openpyxl.load_workbook(ruta_excel, **kwargs)
+            raise
         raise
 
 def verificar_o_crear_excel():
@@ -4316,6 +4469,8 @@ def construir_hoja_listado_pacientes(
     revision=None,
 ):
     """Build the single official operational patient-listing format."""
+    from admission_listing import listing_classification
+
     filas = list(filas or [])
     for rng in ('A1:D1', 'A2:D2', 'A3:D3', 'A4:D4'):
         try:
@@ -4341,7 +4496,7 @@ def construir_hoja_listado_pacientes(
         ws.append([
             numero,
             str(fila.get("nombre") or fila.get("patient_name") or "SIN NOMBRE").upper(),
-            fila.get("hoja_normalizada", fila.get("specialty", fila.get("hoja", ""))),
+            listing_classification(fila),
             fila.get("ars_display", fila.get("canonical_ars", fila.get("ars", "SIN SEGURO"))),
             str(fila.get("global_attention_id") or ""),
         ])
@@ -4385,8 +4540,10 @@ def _construir_workbook_turno(db: DatabaseManager, turno_cfg: dict):
 
 
 def reconstruir_excel_turno(db: DatabaseManager, turno_cfg: dict):
+    from excel_artifact import save_workbook, xlsx_is_valid
+
     wb, total = _construir_workbook_turno(db, turno_cfg)
-    if total == 0:
+    if total == 0 and not callable(getattr(db, "build_turn_dataset", None)):
         revision = str(wb.active['F1'].value or "")
         wb.close()
         export_state = _read_excel_export_state()
@@ -4409,25 +4566,14 @@ def reconstruir_excel_turno(db: DatabaseManager, turno_cfg: dict):
         export_state.get("excel_dataset_revision") == revision
         and export_state.get("excel_status") == "SYNCED"
         and os.path.isfile(EXCEL_PATH)
+        and xlsx_is_valid(EXCEL_PATH)
     ):
         wb.close()
         return total
-    temp_excel = EXCEL_LATEST_PATH + ".tmp.xlsx"
     try:
-        wb.save(temp_excel)
+        save_workbook(wb, EXCEL_LATEST_PATH, recover_corrupt=True)
+    finally:
         wb.close()
-        os.replace(temp_excel, EXCEL_LATEST_PATH)
-    except Exception:
-        try:
-            wb.close()
-        except Exception:
-            pass
-        try:
-            if os.path.exists(temp_excel):
-                os.remove(temp_excel)
-        except OSError:
-            pass
-        raise
     try:
         _update_canonical_excel(EXCEL_LATEST_PATH, EXCEL_PATH)
     except Exception as exc:
@@ -4460,11 +4606,14 @@ def _excel_file_in_use(exc: BaseException) -> bool:
 
 def _admission_dataset_revision(rows) -> str:
     """Hash estable del contenido/orden; no depende de metadatos binarios XLSX."""
+    from admission_listing import attention_type
+
     normalized = []
     for position, raw in enumerate(rows, start=1):
         row = dict(raw or {})
         normalized.append({
             "position": position,
+            "attention_type": attention_type(row),
             "global_attention_id": str(row.get("global_attention_id") or ""),
             "attention_id": int(row.get("attention_id") or row.get("id") or 0),
             "name": str(row.get("nombre") or row.get("patient_name") or "").strip().upper(),
@@ -4662,8 +4811,11 @@ def _generate_versioned_excel(
     turn_id: int,
     transition_id: str,
 ) -> tuple[str, int]:
+    from excel_artifact import save_workbook, validate_xlsx
+
     target = _versioned_excel_path(turn_id, transition_id)
     if os.path.isfile(target):
+        validate_xlsx(target)
         return target, 1 if excel_tiene_registros(target) else 0
     wb, total = _construir_workbook_turno(db, turno_cfg)
     if total == 0:
@@ -4673,37 +4825,17 @@ def _generate_versioned_excel(
             int(turn_id or 0),
         )
         return "", 0
-    temp_target = target + ".tmp.xlsx"
     try:
-        wb.save(temp_target)
+        save_workbook(wb, target)
+    finally:
         wb.close()
-        os.replace(temp_target, target)
-    except Exception:
-        try:
-            wb.close()
-        except Exception:
-            pass
-        try:
-            if os.path.exists(temp_target):
-                os.remove(temp_target)
-        except OSError:
-            pass
-        raise
     return target, total
 
 
 def _update_canonical_excel(source_file: str, canonical_target: str = EXCEL_PATH) -> None:
-    temp_target = canonical_target + ".pending.xlsx"
-    try:
-        shutil.copy2(source_file, temp_target)
-        os.replace(temp_target, canonical_target)
-    except Exception:
-        try:
-            if os.path.exists(temp_target):
-                os.remove(temp_target)
-        except OSError:
-            pass
-        raise
+    from excel_artifact import copy_workbook
+
+    copy_workbook(source_file, canonical_target, recover_corrupt=True)
 
 
 def synchronize_latest_excel() -> str:
@@ -4749,6 +4881,8 @@ def pending_excel_export_jobs() -> int:
 
 def process_excel_export_jobs(db: DatabaseManager, *, limit: int = 3) -> dict:
     """Procesa efectos post-commit; nunca cambia ni revierte un turno."""
+    from excel_artifact import validate_xlsx
+
     _ensure_excel_export_queue()
     resultado = {
         "completed": 0,
@@ -4798,6 +4932,8 @@ def process_excel_export_jobs(db: DatabaseManager, *, limit: int = 3) -> dict:
                         "UPDATE excel_export_jobs SET source_file=?,updated_at=? WHERE job_id=?",
                         (source_file, ahora, job_id),
                     )
+            if source_file:
+                validate_xlsx(source_file)
             if total == 0 or (
                 source_file
                 and os.path.isfile(source_file)
@@ -4956,163 +5092,127 @@ def escribir_log_impresion(mensaje):
     except Exception:
         pass
 
-def imprimir_pdf(ruta_pdf, copias=1, mostrar_error=False):
+def _resolve_sumatra_pdf():
+    global SUMATRA_PATH_CACHE
+    if not SUMATRA_PATH_CACHE or not os.path.isfile(SUMATRA_PATH_CACHE):
+        exe_dir = (
+            os.path.dirname(sys.executable)
+            if getattr(sys, "frozen", False)
+            else BASE_DIR
+        )
+        directories = (
+            exe_dir,
+            getattr(sys, "_MEIPASS", exe_dir),
+            BASE_DIR,
+            PROJECT_ROOT,
+        )
+        SUMATRA_PATH_CACHE = next(
+            (
+                os.path.join(directory, name)
+                for directory in directories
+                for name in (
+                    "SumatraPDF.exe",
+                    "SumatraPDF-3.6.1-64.exe",
+                    "SumatraPDF.exe.exe",
+                )
+                if os.path.isfile(os.path.join(directory, name))
+            ),
+            None,
+        )
+    if not SUMATRA_PATH_CACHE:
+        from pdf_printing import ExternalPrintingUnavailable
+
+        raise ExternalPrintingUnavailable(
+            "No se encontró el motor de impresión SumatraPDF."
+        )
+    return SUMATRA_PATH_CACHE
+
+
+def _imprimir_pdf_sumatra(ruta_abs, copias, duplex=None):
+    engine = _resolve_sumatra_pdf()
+    settings = ["paper=letter", "fit"]
+    if duplex is not None:
+        settings.append("duplexlong" if duplex else "simplex")
+    settings.append(f"{copias}x")
+    # One job contains every copy and explicitly overrides the driver's A4 default.
+    escribir_log_impresion(
+        f"PDF_PRINT_START backend=SUMATRA paper=LETTER duplex={duplex} copies={copias}"
+    )
     try:
-        escribir_log_impresion("Solicitud de impresión recibida.")
+        result = subprocess.run(
+            [
+                engine,
+                "-print-to-default",
+                "-print-settings",
+                ",".join(settings),
+                "-silent",
+                ruta_abs,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "El envío excedió el tiempo de espera. Revise la cola antes de reintentar."
+        ) from exc
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"SumatraPDF rechazó la impresión (código {result.returncode}). Revise la cola de Windows."
+        )
 
-        if not ruta_pdf or not os.path.exists(ruta_pdf):
-            escribir_log_impresion(f"ERROR: PDF no encontrado: {ruta_pdf}")
-            if mostrar_error:
-                messagebox.showwarning("Impresión", "No se encontró el PDF para imprimir.")
-            return False
 
+def _imprimir_pdf_posix(ruta_abs, copias, sistema, duplex=None):
+    command = (
+        ["lp", "-n", str(copias), "-o", "media=Letter", ruta_abs]
+        if sistema == "Darwin"
+        else ["lpr", f"-#{copias}", "-o", "media=Letter", ruta_abs]
+    )
+    if duplex is not None:
+        command[-1:-1] = [
+            "-o",
+            "sides=two-sided-long-edge" if duplex else "sides=one-sided",
+        ]
+    if subprocess.run(command, check=False, timeout=30).returncode:
+        raise RuntimeError("El sistema rechazó el envío a la impresora.")
+
+
+def imprimir_pdf(
+    ruta_pdf, copias=1, mostrar_error=False, duplex=None, propagar_error=False
+):
+    started = _time.perf_counter()
+    try:
+        if not ruta_pdf or not os.path.isfile(ruta_pdf):
+            raise FileNotFoundError("No se encontró el PDF para imprimir.")
         ruta_abs = os.path.abspath(ruta_pdf)
         copias = max(1, int(copias or 1))
         sis = platform.system()
-
-        escribir_log_impresion(f"PDF: {ruta_abs}")
-        escribir_log_impresion(f"Copias solicitadas: {copias}")
-        escribir_log_impresion(f"Sistema: {sis}")
-
         if sis == "Windows":
-            exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else BASE_DIR
-            meipass_dir = getattr(sys, "_MEIPASS", exe_dir)
-            cwd_dir = os.getcwd()
-
-            nombres_sumatra = [
-                "SumatraPDF.exe",
-                "SumatraPDF-3.6.1-64.exe",
-                "SumatraPDF.exe.exe",
-            ]
-
-            script_dir = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else BASE_DIR
-            appdata_dir = os.path.dirname(EXCEL_PATH)
-
-            carpetas_busqueda = []
-            for carpeta in [
-                exe_dir,
-                meipass_dir,
-                BASE_DIR,
-                cwd_dir,
-                script_dir,
-                appdata_dir,
-                os.path.dirname(os.path.abspath(ruta_abs)),
-            ]:
-                if carpeta and carpeta not in carpetas_busqueda:
-                    carpetas_busqueda.append(carpeta)
-
-            posibles_sumatra = []
-            for carpeta in carpetas_busqueda:
-                for nombre in nombres_sumatra:
-                    posibles_sumatra.append(os.path.join(carpeta, nombre))
-
-            escribir_log_impresion("Buscando SumatraPDF en:")
-            for p in posibles_sumatra:
-                escribir_log_impresion(f"  - {p}")
-
-            global SUMATRA_PATH_CACHE
-            sumatra_path = SUMATRA_PATH_CACHE if SUMATRA_PATH_CACHE and os.path.exists(SUMATRA_PATH_CACHE) else None
-            if not sumatra_path:
-                for p in posibles_sumatra:
-                    if p and os.path.exists(p):
-                        sumatra_path = p
-                        SUMATRA_PATH_CACHE = p
-                        break
-
-            if not sumatra_path:
-                escribir_log_impresion("ERROR: No se encontró SumatraPDF en ninguna ruta.")
-                if mostrar_error:
-                    messagebox.showwarning(
-                        "SumatraPDF no encontrado",
-                        "No se encontró SumatraPDF.exe.\n\n"
-                        "Coloque SumatraPDF.exe en la misma carpeta de la app o inclúyalo al compilar.\n\n"
-                        "Se creó/actualizó el archivo debug_impresion.txt para diagnóstico."
-                    )
-                return False
-
-            escribir_log_impresion(f"SumatraPDF encontrado: {sumatra_path}")
-
-            # Sumatra no devuelve un callback de la impresora. Si Windows tiene
-            # impresora predeterminada y acepta el proceso, la hoja quedó enviada
-            # a la cola; no se debe convertir ese envío en un falso fallo.
-            try:
-                required = ctypes.c_uint(0)
-                available = ctypes.windll.winspool.GetDefaultPrinterW(None, ctypes.byref(required))
-                if not available and required.value == 0:
-                    raise RuntimeError("No hay una impresora predeterminada disponible.")
-            except AttributeError:
-                pass
-
-            ok_general = False
-            for i in range(copias):
-                comando = [
-                    sumatra_path,
-                    "-print-to-default",
-                    "-silent",
-                    ruta_abs
-                ]
-                escribir_log_impresion(f"Ejecutando copia {i + 1}/{copias}: {' '.join(comando)}")
-
-                try:
-                    subprocess.Popen(
-                        comando,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    escribir_log_impresion("Trabajo aceptado y enviado a la aplicación de impresión.")
-                    ok_general = True
-                except Exception as e:
-                    escribir_log_impresion(f"ERROR ejecutando SumatraPDF: {str(e)}")
-
-                if copias > 1 and i < copias - 1:
-                    try:
-                        _time.sleep(0.7)
-                    except Exception:
-                        pass
-
-            if ok_general:
-                escribir_log_impresion("Impresión enviada a la cola correctamente.")
-            else:
-                escribir_log_impresion("ERROR: No se pudo enviar la impresión a la cola.")
-
-            if mostrar_error and not ok_general:
-                messagebox.showwarning(
-                    "Impresión",
-                    "No se pudo enviar la hoja a la impresora.\n\n"
-                    "Revise que exista una impresora predeterminada y que esté disponible.\n\n"
-                    "También revise debug_impresion.txt junto a la app."
-                )
-
-            return ok_general
-
-        ok_general = False
-        for i in range(copias):
-            if sis == "Darwin":
-                ok = subprocess.run(["lp", ruta_abs], check=False).returncode == 0
-            elif sis == "Linux":
-                ok = subprocess.run(["lpr", ruta_abs], check=False).returncode == 0
-            else:
-                ok = False
-
-            ok_general = ok_general or ok
-
-            if copias > 1 and i < copias - 1:
-                try:
-                    _time.sleep(0.7)
-                except Exception:
-                    pass
-
-        return ok_general
-
-    except Exception as e:
-        escribir_log_impresion(f"ERROR general en imprimir_pdf: {str(e)}")
+            _imprimir_pdf_sumatra(ruta_abs, copias, duplex=duplex)
+        elif sis in ("Darwin", "Linux"):
+            _imprimir_pdf_posix(ruta_abs, copias, sis, duplex=duplex)
+        else:
+            raise RuntimeError("Este sistema no dispone de impresión compatible.")
+        escribir_log_impresion(
+            f"PDF_PRINT_SUBMITTED paper=LETTER copies={copias} elapsed_ms={(_time.perf_counter() - started) * 1000:.1f}"
+        )
+        return True
+    except Exception as exc:
+        escribir_log_impresion(
+            f"PDF_PRINT_FAILED exception_type={type(exc).__name__} detail={str(exc)!r} elapsed_ms={(_time.perf_counter() - started) * 1000:.1f}"
+        )
+        if propagar_error:
+            raise
         if mostrar_error:
             messagebox.showwarning(
                 "Impresión",
-                f"No se pudo imprimir automáticamente el PDF:\n{str(e)}"
+                "No se pudo completar el envío de la hoja. Revise la impresora "
+                "predeterminada y su cola de impresión. El detalle quedó en el registro de impresión.",
             )
         return False
+
 
 def resumen_excel_actual_simple(turno_cfg=None):
     resumen = {
@@ -5121,6 +5221,8 @@ def resumen_excel_actual_simple(turno_cfg=None):
         "GENERAL": 0,
         "PEDIATRIA": 0,
         "GINECOLOGIA": 0,
+        "URGENCIAS": 0,
+        "CONSULTAS": 0,
     }
     try:
         if not os.path.exists(EXCEL_PATH):
@@ -5154,8 +5256,9 @@ def resumen_excel_actual_simple(turno_cfg=None):
             ars = str(ws.cell(row=fila, column=4).value or "").strip()
 
             resumen["total"] += 1
-            if esp in resumen:
-                resumen[esp] += 1
+            category = {"URGENCIA": "URGENCIAS", "CONSULTA": "CONSULTAS"}.get(esp, esp)
+            if category in resumen:
+                resumen[category] += 1
 
             if normalizar_seguro(ars, "") == "SIN SEGURO":
                 resumen["sin_seguro"] += 1
@@ -5213,7 +5316,7 @@ def reintentar_si_excel_abierto(accion):
             messagebox.showwarning("Aviso", f"No se pudo completar la acción:\n{str(e)}")
             return False
 
-def imprimir_excel(ruta_excel=None, copias=1, *, permitir_reintento=True):
+def imprimir_excel(ruta_excel=None, copias=1, *, permitir_reintento=True, mostrar_error=True):
     if ruta_excel is None:
         ruta_excel = EXCEL_PATH
 
@@ -5228,10 +5331,13 @@ def imprimir_excel(ruta_excel=None, copias=1, *, permitir_reintento=True):
         sis = platform.system()
         copias = max(1, int(copias or 1))
 
+        if sis == "Windows":
+            from excel_printing import print_patient_workbook
+
+            print_patient_workbook(ruta_abs, copies=copias)
+            return True
         for _ in range(copias):
-            if sis == "Windows":
-                os.startfile(ruta_abs, "print")
-            elif sis == "Darwin":
+            if sis == "Darwin":
                 subprocess.run(["lp", ruta_abs], check=False)
             elif sis == "Linux":
                 subprocess.run(["lpr", ruta_abs], check=False)
@@ -5247,10 +5353,12 @@ def imprimir_excel(ruta_excel=None, copias=1, *, permitir_reintento=True):
             )
         return False
     except Exception as e:
-        messagebox.showwarning(
-            "Aviso",
-            f"No se pudo imprimir automáticamente el listado de Excel:\n{str(e)}"
-        )
+        APP_LOG.error("EXCEL_PRINT_FAILED type=%s", type(e).__name__)
+        if mostrar_error:
+            messagebox.showwarning(
+                "Aviso",
+                f"No se pudo imprimir automáticamente el listado de Excel:\n{str(e)}"
+            )
         return False
 
 def abrir_pdf(ruta_pdf, mostrar_error=True):
@@ -5267,6 +5375,34 @@ def abrir_pdf(ruta_pdf, mostrar_error=True):
         APP_LOG.exception("PDF_OPEN_ERROR path=%s", os.path.basename(str(ruta_pdf or "")))
         if mostrar_error:
             messagebox.showerror("Error", f"No se pudo abrir el PDF: {str(e)}")
+        return False
+
+
+def abrir_excel_generado(ruta_excel, mostrar_error=True):
+    """Open one generated workbook without acquiring or retaining a DB handle."""
+    try:
+        ruta_abs = os.path.abspath(str(ruta_excel or ""))
+        if not os.path.isfile(ruta_abs):
+            raise FileNotFoundError(ruta_abs)
+        sis = platform.system()
+        if sis == "Windows":
+            from excel_delivery_path import prepare_excel_delivery
+
+            os.startfile(prepare_excel_delivery(ruta_abs), "open", show_cmd=3)
+        elif sis == "Darwin":
+            subprocess.run(["open", ruta_abs], check=False)
+        else:
+            subprocess.run(["xdg-open", ruta_abs], check=False)
+        return True
+    except Exception as exc:
+        APP_LOG.exception(
+            "EXCEL_OPEN_ERROR path=%s", os.path.basename(str(ruta_excel or ""))
+        )
+        if mostrar_error:
+            messagebox.showwarning(
+                "Listado Excel",
+                f"El archivo se generó, pero no se pudo abrir:\n{exc}",
+            )
         return False
 
 
@@ -5325,12 +5461,14 @@ def preparar_datos_pdf(datos):
     modo_ars = str(app_setting("pdf_ars_display_mode", "Abreviada"))
     ars_display = ars_canon if modo_ars.lower().startswith("completa") else seguro_para_mostrar(ars_canon)
 
+    edad = datos.get("Edad_num")
+    unidad = str(datos.get("Unidad") or "Años")
     return {
         **datos,
         "Cédula": formatear_cedula(datos.get('Cédula', '')),
         "Teléfono": formatear_telefono(datos.get('Teléfono', '')),
         "NSS": formatear_nss_para_pdf(datos.get('NSS', ''), ars_canon) if usar_guiones else str(datos.get('NSS', '') or '').strip().upper(),
-        "Edad": f"{datos.get('Edad_num', 0)}{datos.get('Unidad', 'Años')[0].upper()}",
+        "Edad": f"{edad}{unidad[0].upper()}" if edad not in (None, "") else "",
         "ARS_CANONICO": ars_canon,
         "ARS_DISPLAY": ars_display,
     }
@@ -5541,6 +5679,8 @@ def crear_pdf_temporal(hoja, datos, mostrar_error=True):
                 writer, writer.pages[idx], overlay_page, f"ADMISSION_OVERLAY_{idx}"
             )
 
+        from admission_pdf_layout import fit_admission_pages_to_letter
+        fit_admission_pages_to_letter(writer)
         fd_final, temp_final = tempfile.mkstemp(
             suffix=f"_{sanitize_filename(d.get('Nombre', 'PACIENTE'))}_{hoja}.pdf"
         )
@@ -5811,6 +5951,250 @@ def construir_resumen_turno(
         periodo_texto,
         turno_resumen=datos_turno["turno_resumen"],
         representante=turno_cfg.get("representante", "")
+    )
+
+
+def _first_snapshot_value(snapshot: dict, *names: str):
+    for name in names:
+        value = snapshot.get(name)
+        if value not in (None, ""):
+            return value
+    return ""
+
+
+def _parse_outgoing_identity(snapshot: dict) -> tuple[str, int, int, int]:
+    source_id = str(snapshot.get("operational_source_id") or "").strip()
+    try:
+        turn_id = int(snapshot.get("turn_id") or 0)
+        generation = int(snapshot.get("generation") or 0)
+        revision = int(snapshot.get("operational_revision") or 0)
+    except (TypeError, ValueError) as exc:
+        raise TurnoNoVigenteError("OUTGOING_TURN_IDENTITY_INVALID") from exc
+    if not source_id or turn_id <= 0:
+        raise TurnoNoVigenteError("OUTGOING_TURN_IDENTITY_UNAVAILABLE")
+    return source_id, turn_id, generation, revision
+
+
+def _parse_outgoing_period(
+    config: dict, closed_at: datetime
+) -> tuple[datetime, date]:
+    started_at = config.get("inicio_real_dt")
+    if not isinstance(started_at, datetime):
+        started_at = parse_datetime_local(str(config.get("inicio_real") or ""))
+    if not isinstance(started_at, datetime):
+        raise TurnoNoVigenteError("OUTGOING_TURN_START_UNAVAILABLE")
+    if not isinstance(closed_at, datetime) or closed_at <= started_at:
+        raise TurnoNoVigenteError("OUTGOING_TURN_END_INVALID")
+
+    base_date = config.get("fecha_base")
+    if isinstance(base_date, datetime):
+        base_date = base_date.date()
+    if not isinstance(base_date, date):
+        base_date = started_at.date()
+    return started_at, base_date
+
+
+def capture_outgoing_turn_context(
+    turno_cfg: dict,
+    operational_snapshot: dict,
+    closed_at: datetime,
+) -> OutgoingTurnContext:
+    """Freeze old-turn evidence before any central or local state can change."""
+    config = dict(turno_cfg or {})
+    snapshot = dict(operational_snapshot or {})
+    source_id, turn_id, generation, revision = _parse_outgoing_identity(snapshot)
+    started_at, base_date = _parse_outgoing_period(config, closed_at)
+    representative_id = str(
+        _first_snapshot_value(
+            snapshot, "representative_user_id", "active_user_id"
+        )
+    ).strip()
+    representative_name = limpiar_nombre_representante(
+        _first_snapshot_value(
+            snapshot,
+            "representative_display_name",
+            "active_user_display_name",
+            "active_username",
+        )
+        or config.get("representante")
+    )
+    return OutgoingTurnContext(
+        operational_source_id=source_id,
+        turn_id=turn_id,
+        generation=generation,
+        operational_revision=revision,
+        representative_id=representative_id,
+        representative_display_name=representative_name,
+        started_at=started_at,
+        closed_at=closed_at,
+        turn_code=normalizar_turno_codigo(config.get("turno_codigo", "8AM_8AM")),
+        base_date=base_date,
+    )
+
+
+def bind_outgoing_turn_transition(
+    context: OutgoingTurnContext,
+    transition,
+) -> OutgoingTurnContext:
+    """Attach the committed transition without replacing captured old identity."""
+    old_turn_id = int(getattr(transition, "old_turn_id", 0) or 0)
+    if old_turn_id != context.turn_id:
+        raise RuntimeError(
+            "La transición confirmada no corresponde al turno saliente capturado."
+        )
+    transition_id = str(getattr(transition, "transition_id", "") or "").strip()
+    session = getattr(transition, "operational_session", None)
+    new_turn_id = int(
+        getattr(transition, "new_turn_id", 0)
+        or getattr(session, "turn_id", 0)
+        or 0
+    )
+    if not transition_id or new_turn_id <= 0:
+        raise RuntimeError("La transición confirmada no devolvió identidad completa.")
+    return replace(
+        context,
+        transition_id=transition_id,
+        new_turn_id=new_turn_id,
+        new_representative_id=str(
+            getattr(transition, "new_user_id", "")
+            or getattr(session, "active_user_id", "")
+            or ""
+        ).strip(),
+    )
+
+
+def schedule_turn_closure_post_commit(
+    root,
+    runner,
+    context: OutgoingTurnContext | None,
+    new_turn_config,
+    warnings: list[str],
+) -> bool:
+    """Schedule only report delivery; this helper can never repeat a handoff."""
+    if context is None:
+        warnings.append("POST_COMMIT_REPORT_CONTEXT")
+        return False
+    root.after(
+        0,
+        lambda: runner(context, new_turn_config),
+    )
+    return True
+
+
+def enqueue_turn_excel_delivery(app, context):
+    from dataclasses import asdict
+    from turn_excel_delivery import enqueue
+
+    settings = getattr(app, "app_settings", {})
+    if context is not None and settings.get("auto_print", True) and settings.get("print_auto_excel_turno", False):
+        enqueue(EXCEL_PRINT_QUEUE_PATH, asdict(context), settings.get("print_copies_excel", 2))
+
+
+def restore_turn_delivery_context(data):
+    values = dict(data)
+    for key in ("started_at", "closed_at"):
+        values[key] = datetime.fromisoformat(values[key])
+    values["base_date"] = date.fromisoformat(values["base_date"])
+    return OutgoingTurnContext(**values)
+
+
+def repair_unconfirmed_turn_listings(db):
+    from excel_artifact import xlsx_is_valid
+    from turn_excel_delivery import repair_unconfirmed_artifacts
+
+    def regenerate(data):
+        context = restore_turn_delivery_context(data)
+        snapshot = build_turn_closure_report_snapshot(db, context)
+        return generate_turn_closure_report_files(snapshot, generate_pdf=False).excel_path
+
+    return repair_unconfirmed_artifacts(EXCEL_PRINT_QUEUE_PATH, regenerate, xlsx_is_valid)
+
+
+def build_turn_closure_report_snapshot(
+    db,
+    context: OutgoingTurnContext,
+) -> TurnClosureReportSnapshot:
+    """Read PostgreSQL once for the exact old identity and freeze the result."""
+    if not context.transition_id:
+        raise ValueError("El cierre requiere el transition_id confirmado.")
+    central_dataset = _dataset_turno_central(
+        db,
+        turn_id=context.turn_id,
+        operational_source_id=context.operational_source_id,
+    )
+    if central_dataset is None:
+        raise RuntimeError("El cierre de turno requiere el dataset central canónico.")
+    rows, effective_turn_id, effective_source_id = central_dataset
+    if (
+        effective_turn_id != context.turn_id
+        or effective_source_id != context.operational_source_id
+    ):
+        raise RuntimeError("La consulta central devolvió otra identidad operacional.")
+    turn_label = obtener_datos_turno_visual(
+        context.base_date, context.turn_code
+    )["turno_resumen"]
+    period_label = (
+        f"{context.started_at.strftime('%d/%m/%Y %I:%M %p')} a "
+        f"{context.closed_at.strftime('%d/%m/%Y %I:%M %p')}"
+    )
+    filters = AdmissionReportFilters(
+        start_at=context.started_at,
+        end_at=context.closed_at,
+        period_label=period_label,
+        turn_label=turn_label,
+        operational_source_id=context.operational_source_id,
+        turn_id=context.turn_id,
+    )
+    representatives = ()
+    if context.representative_display_name:
+        representatives = (
+            {
+                "user_id": context.representative_id,
+                "display_name": context.representative_display_name,
+                "event_at": context.started_at.isoformat(timespec="seconds"),
+            },
+        )
+    dataset = build_admission_report_dataset(
+        rows,
+        filters,
+        generated_at=context.closed_at,
+        turns=(
+            {
+                "turn_id": context.turn_id,
+                "started_at": context.started_at,
+                "ended_at": context.closed_at,
+                "representatives": representatives,
+            },
+        ),
+    )
+    if len(dataset.records) != len(rows):
+        raise RuntimeError(
+            "El listado del turno contiene registros que el reporte no pudo interpretar. "
+            "Se conservan los datos; actualice Admisión antes de reintentar el reporte."
+        )
+    revision = _admission_dataset_revision(dataset.records)
+    global_ids = tuple(
+        str(row.get("global_attention_id") or "") for row in dataset.records
+    )
+    APP_LOG.info(
+        "TURN_CLOSURE_SNAPSHOT transition_id=%s old_source=%s old_turn_id=%s "
+        "old_generation=%s old_revision=%s new_turn_id=%s patient_count=%s "
+        "dataset_revision=%s",
+        context.transition_id,
+        context.operational_source_id,
+        context.turn_id,
+        context.generation,
+        context.operational_revision,
+        context.new_turn_id,
+        len(dataset.records),
+        revision,
+    )
+    return TurnClosureReportSnapshot(
+        context=context,
+        dataset=dataset,
+        dataset_revision=revision,
+        global_attention_ids=global_ids,
+        patient_count=len(dataset.records),
     )
 
 
@@ -6139,6 +6523,140 @@ def crear_excel_reporte_estadistico(resumen, destino=None):
     return xlsx_path
 
 
+def crear_excel_listado_turno_cerrado(
+    snapshot: TurnClosureReportSnapshot,
+    destino: str,
+) -> str:
+    """Render the official operational listing from the frozen old-turn rows."""
+    if snapshot.patient_count <= 0:
+        raise EmptyAdmissionReportError(
+            "El turno saliente no contiene pacientes para el listado."
+        )
+    destination = os.path.abspath(os.fspath(destino))
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "LISTADO DE PACIENTES"
+    summary = snapshot.dataset.summary
+    construir_hoja_listado_pacientes(
+        sheet,
+        snapshot.dataset.records,
+        encabezado_linea_3=(
+            f"{snapshot.context.representative_display_name} "
+            f"{snapshot.context.base_date.strftime('%d/%m/%Y')}"
+        ).strip(),
+        encabezado_linea_4=str(summary.get("turn_label") or ""),
+        revision=snapshot.dataset_revision,
+    )
+    from excel_artifact import save_workbook
+
+    try:
+        save_workbook(workbook, destination, recover_corrupt=True)
+    finally:
+        workbook.close()
+    return destination
+
+
+def _turn_closure_artifact_paths(
+    snapshot: TurnClosureReportSnapshot,
+    output_directory,
+    generate_pdf: bool,
+    generate_excel: bool,
+) -> tuple[str, str]:
+    context = snapshot.context
+    transition_tag = limpiar_nombre_archivo(context.transition_id)
+    if not transition_tag:
+        raise ValueError("El cierre requiere un transition_id válido.")
+    directory = os.path.abspath(
+        os.fspath(output_directory or carpeta_archivo_turno(context.as_turn_config()))
+    )
+    os.makedirs(directory, exist_ok=True)
+    artifact_tag = f"T{context.turn_id}-{transition_tag}-{snapshot.dataset_revision[:12]}"
+    pdf_path = (
+        os.path.join(directory, f"Reporte - {artifact_tag}.pdf")
+        if generate_pdf
+        else ""
+    )
+    excel_path = (
+        os.path.join(directory, f"Listado-{artifact_tag}.xlsx")
+        if generate_excel
+        else ""
+    )
+    return pdf_path, excel_path
+
+
+def _generate_missing_turn_closure_artifacts(
+    snapshot: TurnClosureReportSnapshot,
+    pdf_path: str,
+    excel_path: str,
+) -> tuple[bool, bool, bool, bool]:
+    with _TURN_CLOSURE_REPORT_LOCK:
+        pdf_existed = bool(pdf_path and os.path.isfile(pdf_path))
+        from excel_artifact import xlsx_is_valid
+
+        excel_existed = bool(excel_path and xlsx_is_valid(excel_path))
+        pdf_generated = False
+        excel_generated = False
+        if pdf_path and not pdf_existed:
+            crear_pdf_reporte(snapshot.dataset.summary, destino=pdf_path)
+            pdf_generated = True
+        if excel_path and not excel_existed:
+            crear_excel_listado_turno_cerrado(snapshot, excel_path)
+            excel_generated = True
+    return pdf_generated, excel_generated, pdf_existed, excel_existed
+
+
+def generate_turn_closure_report_files(
+    snapshot: TurnClosureReportSnapshot,
+    *,
+    output_directory=None,
+    generate_pdf=True,
+    generate_excel=True,
+) -> TurnClosureReportFiles:
+    """Generate missing old-turn artifacts once; never mutates operational state."""
+    if snapshot.patient_count <= 0:
+        return TurnClosureReportFiles(
+            pdf_path="",
+            excel_path="",
+            patient_count=0,
+            dataset_revision=snapshot.dataset_revision,
+        )
+    context = snapshot.context
+    pdf_path, excel_path = _turn_closure_artifact_paths(
+        snapshot, output_directory, bool(generate_pdf), bool(generate_excel)
+    )
+    (
+        pdf_generated,
+        excel_generated,
+        pdf_existed,
+        excel_existed,
+    ) = _generate_missing_turn_closure_artifacts(snapshot, pdf_path, excel_path)
+    APP_LOG.info(
+        "TURN_CLOSURE_FILES transition_id=%s old_turn_id=%s new_turn_id=%s "
+        "patient_count=%s dataset_revision=%s pdf_generated=%s "
+        "pdf_already_existed=%s excel_generated=%s excel_already_existed=%s",
+        context.transition_id,
+        context.turn_id,
+        context.new_turn_id,
+        snapshot.patient_count,
+        snapshot.dataset_revision,
+        pdf_generated,
+        pdf_existed,
+        excel_generated,
+        excel_existed,
+    )
+    return TurnClosureReportFiles(
+        pdf_path=pdf_path,
+        excel_path=excel_path,
+        patient_count=snapshot.patient_count,
+        dataset_revision=snapshot.dataset_revision,
+        pdf_generated=pdf_generated,
+        excel_generated=excel_generated,
+        pdf_already_existed=pdf_existed,
+        excel_already_existed=excel_existed,
+    )
+
+
 def _report_excel_datetime(value):
     if isinstance(value, datetime):
         return value.strftime("%d/%m/%Y %I:%M %p")
@@ -6428,7 +6946,7 @@ class App:
         ).pack(anchor="w")
 
         self.boton_cambiar_turno = tb.Button(
-            info_header, text="Cambiar Turno", bootstyle=SECONDARY,
+            info_header, text="Cambiar Turno", bootstyle=PRIMARY,
             command=self.request_change_admission_turn, width=17
         )
         self.boton_cambiar_turno.pack(side="left", padx=(8, 0), ipady=5)
@@ -6453,7 +6971,7 @@ class App:
         if self._puede(CAP_OPEN_EXCEL):
             self.actions_menu.add_command(label="Listado de Excel", command=self._abrir_excel_actual)
         self.actions_menu.add_separator()
-        if self._puede(CAP_EDIT_RECORDS):
+        if self._puede(CAP_EDIT_PATIENT):
             self.actions_menu.add_command(label="Editar paciente", command=self._abrir_edicion_paciente)
         self.actions_menu.add_command(label="Impresiones y documentos pendientes", command=self.abrir_trabajos_salida_pendientes)
         if self._puede(CAP_INTERNAL_CONFIG):
@@ -6531,7 +7049,8 @@ class App:
         self.entry_nombre.grid(row=3, column=0, columnspan=3, sticky="ew", padx=(4, 24), pady=(0, 10), ipady=6)
 
         self.lbl_sexo = lbl("Sexo", 2, 3, 2)
-        self.var_sexo = tk.StringVar(value="Femenino")
+        # Sin valor por defecto: el personal debe elegir el sexo explícitamente.
+        self.var_sexo = tk.StringVar(value="")
         
         sexo_frame = tb.Frame(self.frame)
         self.sexo_frame = sexo_frame
@@ -6679,7 +7198,7 @@ class App:
         )
         self.connection_label.pack(side="right")
 
-        self.status_var = tk.StringVar(value="✓  Listo para generar formulario")
+        self.status_var = tk.StringVar(value="✓  Sistema listo · complete los datos del paciente")
         self.status_label = tb.Label(
             status,
             textvariable=self.status_var,
@@ -6713,6 +7232,7 @@ class App:
         self._output_payloads = {}
         self._output_inflight = set()
         self._output_lock = threading.Lock()
+        self._envio_gineco = None
 
         self.menu_contextual = tk.Menu(self.root, tearoff=0)
         self.menu_contextual.add_command(label="Copiar", command=self._copiar)
@@ -6771,6 +7291,8 @@ class App:
             self._summary_after_id = self.root.after(1800, self._programar_refresco_resumen_en_vivo)
             self._date_after_id = self.root.after(1000, self._actualizar_fecha_actual)
             self.root.after(2200, self._avisar_trabajos_salida_pendientes)
+            if derivaciones_gineco.habilitada():
+                self.root.after(1000, self._sincronizar_ginecologia)
             self.root.after(2600, self._retry_excel_export_jobs)
         except Exception:
             pass
@@ -7685,7 +8207,8 @@ class App:
         - Al iniciar: root.
         - Al guardar preferencias: usar forzar_todo=True.
         """
-        self._configurar_estilos_desde_preferencias()
+        with qt_compat.Style.batch():
+            self._configurar_estilos_desde_preferencias()
 
         if forzar_todo:
             self._aplicar_preferencias_a_widgets(self.root)
@@ -7993,6 +8516,15 @@ class App:
 
             header_button_bg = pal.get("button_secondary_bg", elevated_bg)
             header_button_text = pal.get("button_secondary_text", text_fg)
+            primary_action_bg = pal.get("button_primary_bg", pal["info"])
+            primary_action_text = pal.get("button_primary_text", pal["button_fg"])
+            primary_action_qss = (
+                f"QPushButton {{ background-color: {primary_action_bg}; color: {primary_action_text}; "
+                f"border: 1px solid {primary_action_bg}; border-radius: 2px; padding: 9px 20px; }} "
+                f"QPushButton:hover {{ background-color: {pal.get('button_primary_hover', pal['accent'])}; border-color: {accent}; color: {primary_action_text}; }} "
+                f"QPushButton:pressed {{ background-color: {selected_bg}; color: {selected_fg}; }}"
+                f"QPushButton:disabled {{ background-color: {pal.get('input_disabled_bg', elevated_bg)}; color: {pal.get('text_disabled', muted)}; border-color: {border}; }}"
+            )
             header_btn_qss = (
                 f"QPushButton {{ background-color: {header_button_bg}; color: {header_button_text}; "
                 f"border: 1px solid {border}; border-radius: 3px; padding: 8px 14px; }} "
@@ -8002,7 +8534,7 @@ class App:
             )
             if getattr(self, "boton_cambiar_turno", None) is not None:
                 _set_button_font(self.boton_cambiar_turno, 10, True)
-                self.boton_cambiar_turno.setStyleSheet(header_btn_qss)
+                self.boton_cambiar_turno.setStyleSheet(primary_action_qss)
                 self.boton_cambiar_turno.setText("Cambiar Turno")
                 try:
                     self.boton_cambiar_turno.setMinimumWidth(
@@ -8013,7 +8545,7 @@ class App:
                         self.boton_cambiar_turno,
                         "turno.svg",
                         pal,
-                        "secondary",
+                        "primary",
                         size=16,
                     )
                 except Exception:
@@ -8036,17 +8568,8 @@ class App:
                 except Exception:
                     pass
 
-            history_bg = pal.get("button_primary_bg", pal["info"])
-            history_text = pal.get("button_primary_text", pal["button_fg"])
-            history_qss = (
-                f"QPushButton {{ background-color: {history_bg}; color: {history_text}; "
-                f"border: 1px solid {history_bg}; border-radius: 2px; padding: 9px 20px; }} "
-                f"QPushButton:hover {{ background-color: {pal.get('button_primary_hover', pal['accent'])}; border-color: {accent}; color: {history_text}; }} "
-                f"QPushButton:pressed {{ background-color: {selected_bg}; color: {selected_fg}; }}"
-                f"QPushButton:disabled {{ background-color: {pal.get('input_disabled_bg', elevated_bg)}; color: {pal.get('text_disabled', muted)}; border-color: {border}; }}"
-            )
             _set_button_font(self.boton_historial, 10, True)
-            self.boton_historial.setStyleSheet(history_qss)
+            self.boton_historial.setStyleSheet(primary_action_qss)
             self.boton_historial.setText("Historial")
             try:
                 self.boton_historial.setMinimumHeight(profile.button_height)
@@ -8601,91 +9124,168 @@ class App:
         )
 
     def _run_turn_post_commit_effects(
-        self, turno_saliente, turno_cfg_nuevo, momento_cambio
+        self,
+        outgoing_context: OutgoingTurnContext,
+        turno_cfg_nuevo=None,
+        retry_attempt=0,
     ):
-        """Efectos derivados. Ninguno modifica el resultado del cambio central."""
-        warnings = []
-        outgoing_has_patients = True
-        transition = getattr(self.db, "last_transition_result", None)
-        outgoing_turn_id = getattr(transition, "old_turn_id", None)
-        outgoing_source_id = self._snapshot_operacional_integrado().get(
-            "operational_source_id"
+        """Generate old-turn artifacts in background after the central COMMIT."""
+        from turn_excel_delivery import deliver
+
+        enqueue_turn_excel_delivery(self, outgoing_context)
+        generate_pdf = bool(
+            self.app_settings.get("turnos_generate_report", True)
         )
-        if turno_saliente:
-            try:
-                outgoing_summary = construir_resumen_turno(
-                    self.db,
-                    turno_saliente,
-                    fin_override=momento_cambio,
-                    turn_id=outgoing_turn_id,
-                    operational_source_id=outgoing_source_id,
-                )
-                outgoing_has_patients = (
-                    reportable_patient_count(outgoing_summary) > 0
-                )
-            except Exception:
-                outgoing_has_patients = True
-                APP_LOG.exception(
-                    "No se pudo verificar si el turno saliente contiene pacientes"
-                )
-        if turno_saliente and bool(self.app_settings.get("turnos_generate_report", True)):
-            try:
-                self._generar_y_abrir_reporte_turno(
-                    turno_saliente,
-                    fin_corte=momento_cambio,
-                    turn_id=outgoing_turn_id,
-                    operational_source_id=outgoing_source_id,
-                )
-            except Exception as exc:
-                warnings.append("REPORTE_TURNO")
-                APP_LOG.exception("Efecto post-commit: reporte de turno")
-        if (
-            turno_saliente
-            and outgoing_has_patients
-            and bool(self.app_settings.get("turnos_save_excel_copy", True))
-        ):
-            try:
-                guardar_copia_excel_turno(turno_saliente, EXCEL_PATH)
-            except Exception:
-                warnings.append("COPIA_EXCEL_SALIENTE")
-                APP_LOG.exception("Efecto post-commit: copia del Excel saliente")
-        if (
-            outgoing_has_patients
-            and
-            self.app_settings.get("auto_print", True)
-            and bool(self.app_settings.get("print_auto_excel_turno", True))
-        ):
-            try:
-                if excel_canonical_in_use(EXCEL_PATH):
-                    warnings.append("IMPRESION_EXCEL_ARCHIVO_EN_USO")
-                elif not imprimir_excel(
-                    EXCEL_PATH,
-                    copias=max(
-                        1, int(self.app_settings.get("print_copies_excel", 2) or 2)
+        generate_excel = bool(
+            self.app_settings.get("turnos_save_excel_copy", True)
+        ) or bool(self.app_settings.get("auto_print", True) and self.app_settings.get("print_auto_excel_turno", False))
+
+        def generate_files():
+            snapshot = build_turn_closure_report_snapshot(
+                self.db, outgoing_context
+            )
+            files = generate_turn_closure_report_files(
+                snapshot,
+                generate_pdf=generate_pdf,
+                generate_excel=generate_excel,
+            )
+            if self.app_settings.get("auto_print", True) and self.app_settings.get("print_auto_excel_turno", False):
+                deliver(
+                    EXCEL_PRINT_QUEUE_PATH, outgoing_context.transition_id,
+                    lambda _context: files.excel_path if files.patient_count else "",
+                    lambda path, copies: imprimir_excel(
+                        path, copies, permitir_reintento=False, mostrar_error=False
                     ),
-                    permitir_reintento=False,
-                ):
-                    warnings.append("IMPRESION_EXCEL")
-            except Exception:
-                warnings.append("IMPRESION_EXCEL")
-                APP_LOG.exception("Efecto post-commit: impresión del Excel")
-        if bool(self.app_settings.get("turnos_open_archive_folder", False)):
-            try:
-                carpeta = (
-                    carpeta_archivo_turno(turno_saliente)
-                    if turno_saliente else ARCHIVO_DIARIO_DIR
                 )
-                if platform.system() == "Windows":
-                    os.startfile(carpeta)
-                elif platform.system() == "Darwin":
-                    subprocess.run(["open", carpeta], check=False)
-                else:
-                    subprocess.run(["xdg-open", carpeta], check=False)
-            except Exception:
-                warnings.append("OPEN_ARCHIVE_FOLDER")
-                APP_LOG.exception("Efecto post-commit: abrir carpeta de archivo")
-        self._post_to_ui(lambda: self._retry_excel_export_jobs())
-        return tuple(warnings)
+            # Printing waits on SumatraPDF and the spooler for up to 30 s; on
+            # the GUI thread it froze the screen right after the shift change.
+            pdf_print_failed = False
+            if (
+                files.patient_count > 0
+                and getattr(files, "pdf_path", "")
+                and self.app_settings.get("auto_print", True)
+                and bool(self.app_settings.get("print_auto_reporte_turno", True))
+            ):
+                copies = max(
+                    1, int(self.app_settings.get("print_copies_reporte", 2) or 2)
+                )
+                pdf_print_failed = not imprimir_pdf(
+                    files.pdf_path, copias=copies, mostrar_error=False
+                )
+            return snapshot, files, pdf_print_failed
+
+        def finish(payload):
+            snapshot, files, *printed = payload
+            pdf_print_failed = bool(printed and printed[0])
+            warnings = []
+            from turn_excel_delivery import jobs
+
+            if any(job["transition_id"] == outgoing_context.transition_id
+                   for job in jobs(EXCEL_PRINT_QUEUE_PATH, "SUBMITTING")):
+                warnings.append("EXCEL_PRINT_UNCONFIRMED")
+            pdf_opened = False
+            excel_opened = False
+            if files.patient_count <= 0:
+                self.set_status(
+                    "Relevo aplicado; el turno saliente no contiene pacientes.",
+                    "ok",
+                )
+            else:
+                if files.pdf_path:
+                    pdf_opened = abrir_pdf(files.pdf_path, mostrar_error=False)
+                    if not pdf_opened:
+                        warnings.append("PDF_OPEN_FAILED")
+                    if pdf_print_failed:
+                        warnings.append("PDF_PRINT_FAILED")
+                if files.excel_path:
+                    excel_opened = abrir_excel_generado(
+                        files.excel_path, mostrar_error=False
+                    )
+                    if not excel_opened:
+                        warnings.append("EXCEL_OPEN_FAILED")
+                self.set_status(
+                    (
+                        "Relevo aplicado; documentos del turno saliente generados."
+                        if not warnings
+                        else "Relevo aplicado; documentos generados con apertura o impresión pendiente."
+                    ),
+                    "ok" if not warnings else "warning",
+                )
+            APP_LOG.info(
+                "TURN_CLOSURE_DELIVERY transition_id=%s old_source=%s "
+                "old_turn_id=%s new_turn_id=%s old_representative=%s "
+                "new_representative=%s patient_count=%s dataset_revision=%s "
+                "pdf_generated=%s pdf_opened=%s excel_generated=%s "
+                "excel_opened=%s billing_report=DISPATCHED_BY_SHIFT_CLOSED_EVENT "
+                "warnings=%s",
+                outgoing_context.transition_id,
+                outgoing_context.operational_source_id,
+                outgoing_context.turn_id,
+                outgoing_context.new_turn_id,
+                outgoing_context.representative_id,
+                outgoing_context.new_representative_id,
+                snapshot.patient_count,
+                snapshot.dataset_revision,
+                files.pdf_generated,
+                pdf_opened,
+                files.excel_generated,
+                excel_opened,
+                ",".join(warnings) or "NONE",
+            )
+            if bool(self.app_settings.get("turnos_open_archive_folder", False)):
+                folder = os.path.dirname(files.pdf_path or files.excel_path or "")
+                if folder:
+                    try:
+                        if platform.system() == "Windows":
+                            os.startfile(folder)
+                        elif platform.system() == "Darwin":
+                            subprocess.run(["open", folder], check=False)
+                        else:
+                            subprocess.run(["xdg-open", folder], check=False)
+                    except Exception:
+                        APP_LOG.exception(
+                            "Efecto post-commit: abrir carpeta de archivo"
+                        )
+            self._retry_excel_export_jobs()
+
+        def fail(exc):
+            APP_LOG.error(
+                "TURN_CLOSURE_REPORT_PENDING transition_id=%s old_source=%s "
+                "old_turn_id=%s new_turn_id=%s error_type=%s retry_attempt=%s",
+                outgoing_context.transition_id,
+                outgoing_context.operational_source_id,
+                outgoing_context.turn_id,
+                outgoing_context.new_turn_id,
+                type(exc).__name__,
+                int(retry_attempt),
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+            self.set_status(
+                "Relevo aplicado; los documentos del turno saliente quedaron pendientes.",
+                "warning",
+            )
+            if int(retry_attempt) < 1:
+                try:
+                    self.root.after(
+                        30000,
+                        lambda: self._run_turn_post_commit_effects(
+                            outgoing_context,
+                            turno_cfg_nuevo,
+                            retry_attempt=1,
+                        ),
+                    )
+                except Exception:
+                    APP_LOG.exception(
+                        "No se pudo programar el reintento exclusivo de reportes"
+                    )
+            self._retry_excel_export_jobs()
+
+        return self._ejecutar_en_segundo_plano(
+            "Generando cierre del turno saliente...",
+            generate_files,
+            al_terminar=finish,
+            al_error=fail,
+        )
 
     def _actor_actual(self):
         if self.session_context.audit_actor:
@@ -9136,6 +9736,8 @@ class App:
                 self.turno_header_var.set(turno_txt)
             if hasattr(self, "turno_panel_var"):
                 self.turno_panel_var.set(f"Turno:\n{turno_txt}")
+            if turno_txt == "No configurado":
+                self.mostrar_resumen_turno_no_disponible("NO_ACTIVE_TURN")
             if hasattr(self, "representante_panel_var"):
                 self.representante_panel_var.set(f"Representante:\n{limpiar_nombre_representante(representante) or 'No configurado'}")
 
@@ -9209,7 +9811,7 @@ class App:
         if self._puede(CAP_OPEN_EXCEL):
             add_action("Abrir Listado en Excel", self._abrir_excel_actual, SUCCESS)
         add_action("Ver Historial sin Seguro", self.abrir_historial_sin_seguros, WARNING)
-        if self._puede(CAP_EDIT_RECORDS):
+        if self._puede(CAP_EDIT_PATIENT):
             add_action("Editar paciente", self._abrir_edicion_paciente, PRIMARY)
         if self._puede(CAP_INTERNAL_CONFIG):
             add_action("Configuración interna", self._abrir_configuracion_interna, SECONDARY)
@@ -9263,7 +9865,7 @@ class App:
             foreground=pal["muted"], background=pal["card"]
         )
         self.quick_summary_title.pack(anchor="w", fill="x", pady=(0, 7))
-        self.turno_total_var = tk.StringVar(value="Total pacientes: —")
+        self.turno_total_var = tk.StringVar(value="Total atenciones: —")
         self.quick_total_label = tb.Label(
             self.quick_info_area, textvariable=self.turno_total_var,
             background=pal["card"], justify="left", anchor="w"
@@ -9316,18 +9918,19 @@ class App:
             if r.get("_status") == "STALE":
                 fuente = "Último resumen válido · conexión temporalmente no verificada"
             elif r.get("_status") == "INVALID_REFRESH":
+                if str(r.get("_error_code") or "") != "SUMMARY_NOT_LOADED":
+                    self.mostrar_resumen_turno_no_disponible(r.get("_error_code"))
                 return
 
             if not bool(self.app_settings.get("show_turno_summary", True)):
                 total_texto = ""
                 texto = "Resumen oculto por preferencias."
             else:
-                # Total = solo EMERGENCIAS. Urgencias y consultas son conteos aparte.
-                total_emergencias = sum(
+                total_atenciones = sum(
                     int(r.get(categoria, 0) or 0)
-                    for categoria in ("GENERAL", "PEDIATRIA", "GINECOLOGIA")
+                    for categoria in ("GENERAL", "PEDIATRIA", "GINECOLOGIA", "URGENCIAS", "CONSULTAS")
                 )
-                total_texto = f"Total pacientes: {total_emergencias}"
+                total_texto = f"Total atenciones: {total_atenciones}"
                 texto = (
                     f"Sin seguro: {r.get('sin_seguro', 0)}\n"
                     f"General: {r.get('GENERAL', 0)}\n"
@@ -9341,6 +9944,7 @@ class App:
                 self.turno_total_var.set(total_texto)
             if hasattr(self, "turno_resumen_var"):
                 self.turno_resumen_var.set(texto)
+            self._resumen_turno_valido_mostrado = True
 
             if hasattr(self, "connection_var"):
                 self.connection_var.set(f"Conectado a: {fuente}")
@@ -9357,6 +9961,27 @@ class App:
                 self.turno_resumen_var.set("No disponible")
             if hasattr(self, "connection_var"):
                 self.connection_var.set("Conectado a: no disponible")
+
+    def mostrar_resumen_turno_no_disponible(self, error_code=None):
+        """Replaces the loading text when no valid summary can be shown.
+
+        A summary already on screen stays: a failed refresh must not blank
+        valid numbers.  Before the first valid summary, staff see why the
+        panel is empty instead of a loading message that never ends.
+        """
+        if getattr(self, "_resumen_turno_valido_mostrado", False):
+            return
+        if self._descripcion_turno_snapshot_operacional() == "No configurado":
+            texto = "Sin turno activo. Pulse «Cambiar Turno» para iniciarlo."
+        else:
+            texto = "Resumen no disponible por ahora. Se reintentará automáticamente."
+        if hasattr(self, "turno_total_var"):
+            self.turno_total_var.set("Total atenciones: —")
+        if hasattr(self, "turno_resumen_var"):
+            self.turno_resumen_var.set(texto)
+        APP_LOG.info(
+            "TURN_SUMMARY_PANEL_UNAVAILABLE error_code=%s", str(error_code or "-")
+        )
 
     def _programar_refresco_resumen_en_vivo(self):
         """Solicita una lectura inicial; los cambios posteriores son event-driven."""
@@ -9430,40 +10055,76 @@ class App:
     def abrir_ventana_reporte(self):
         if not self._exigir_permiso(CAP_VIEW_REPORTS, "consultar reportes administrativos"):
             return
-        win = self._crear_toplevel_estable("Reporte estadístico", "1240x850", "reporte_win")
+        from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout, QWidget
+
+        from admin_workspace_design import (
+            admin_heading,
+            admin_label,
+            admin_styles,
+            admin_table,
+        )
+        from admission_history_layout import fit_history_dialog
+        from admission_report_panels import AdmissionReportPanels, ReportViewsMenu
+
+        win = self._crear_toplevel_estable("Reporte estadístico", "1240x800", "reporte_win")
         if win is None:
             return
         self._bind_esc_cerrar(win)
-        cont = tb.Frame(win, padding=14, style="Root.TFrame")
+        fit_history_dialog(win)
+        win.setMinimumHeight(min(580, win.height()))
+        cont = tb.Frame(win, style="Root.TFrame")
         cont.pack(fill="both", expand=True)
-        self._crear_header_ventana(
-            cont,
+        layout = QVBoxLayout(cont)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+        history_button = tb.Button(
+            cont, text="Historial de turnos", bootstyle=SECONDARY
+        )
+        navigation = QWidget()
+        navigation_layout = QHBoxLayout(navigation)
+        navigation_layout.setContentsMargins(0, 0, 0, 0)
+        previous_turn = QPushButton("Anterior")
+        next_turn = QPushButton("Siguiente")
+        previous_turn.setAccessibleName("Abrir el turno anterior")
+        next_turn.setAccessibleName("Abrir el turno siguiente")
+        for button in (previous_turn, history_button, next_turn):
+            navigation_layout.addWidget(button)
+        heading = admin_heading(
             "Reporte estadístico",
-            "Genera reportes por turno, período, ARS, especialidad y cobertura.",
-            "📊"
+            "Admisión · Atenciones por turno y período",
+            navigation,
         )
-        try:
-            win.minsize(1120, 760)
-            win.resizable(True, True)
-        except Exception:
-            pass
-        barra = tb.Frame(cont, padding=(8, 8), style="Card.TFrame")
-        barra.pack(side="bottom", fill="x", pady=(8, 0))
-        panel = tb.Frame(cont, padding=12, style="Card.TFrame")
-        panel.pack(fill="x", pady=(0, 8))
-        panel.columnconfigure(0, weight=3)
-        panel.columnconfigure(1, weight=0)
-        panel.columnconfigure(2, weight=2)
+        heading.layout().setContentsMargins(14, 7, 14, 7)
+        layout.addWidget(heading)
+        panel = tb.Frame(cont, style="Card.TFrame")
+        panel.setObjectName("AdminToolbar")
+        layout.addWidget(panel)
+        panel_layout = QHBoxLayout(panel)
+        panel_layout.setContentsMargins(12, 8, 12, 8)
+        panel_layout.setSpacing(18)
 
-        filtros = tb.Frame(panel, style="Card.TFrame")
-        filtros.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        filtros.columnconfigure(1, weight=1)
-        filtros.columnconfigure(3, weight=1)
-        tb.Label(filtros, text="⚲  Filtros", font=("Arial", 11, "bold")).grid(
-            row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 8)
-        )
+        filtros = tb.Frame(panel)
+        panel_layout.addWidget(filtros, 3)
+        form = QGridLayout(filtros)
+        form.setAlignment(Qt.AlignTop)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(4)
+        form.setColumnStretch(1, 1)
+        form.setColumnStretch(3, 1)
+        form.addWidget(admin_label("Alcance y filtros", "Section"), 0, 0, 1, 4)
+
+        def add_field(label, control, row, column):
+            caption = admin_label(label)
+            caption.setBuddy(control)
+            control.setAccessibleName(label)
+            form.addWidget(caption, row, column)
+            form.addWidget(control, row, column + 1)
+            return caption, control
+
         periodo_var = tk.StringVar(value="Diario")
         turno_var = tk.StringVar(value="Turno actual")
+        historical_turn = {"selection": None, "catalog": None}
         especialidad_var = tk.StringVar(value=SPECIALTY_ALL)
         cobertura_var = tk.StringVar(value=COVERAGE_ALL)
         fecha_inicio = crear_selector_fecha(filtros, width=14)
@@ -9472,151 +10133,207 @@ class App:
         establecer_fecha_selector(fecha_inicio, fecha_base)
         establecer_fecha_selector(fecha_fin, fecha_base)
 
-        tb.Label(filtros, text="Tipo de período").grid(row=1, column=0, sticky="w", padx=4, pady=4)
         combo_periodo = tb.Combobox(
             filtros,
             textvariable=periodo_var,
             state="readonly",
             values=["Diario", "Semanal", "Mensual", "Anual", "Rango"],
-            width=22,
         )
-        combo_periodo.grid(row=1, column=1, columnspan=3, sticky="ew", padx=4, pady=4)
-        tb.Label(filtros, text="Turno").grid(row=2, column=0, sticky="w", padx=4, pady=4)
+        period_fields = add_field("Período", combo_periodo, 2, 0)
         combo_turno = tb.Combobox(
             filtros,
             textvariable=turno_var,
             state="readonly",
-            values=["Turno actual", "Turno anterior", "Todos los turnos"],
-            width=22,
+            values=[
+                "Turno actual",
+                "Turno anterior",
+                "Todos los turnos",
+                "Turno seleccionado",
+            ],
         )
-        combo_turno.grid(row=2, column=1, columnspan=3, sticky="ew", padx=4, pady=4)
-        tb.Label(filtros, text="Desde").grid(row=3, column=0, sticky="w", padx=4, pady=4)
-        fecha_inicio.grid(row=3, column=1, sticky="ew", padx=4, pady=4)
-        tb.Label(filtros, text="Hasta").grid(row=3, column=2, sticky="w", padx=4, pady=4)
-        fecha_fin.grid(row=3, column=3, sticky="ew", padx=4, pady=4)
-        tb.Label(filtros, text="Especialidad").grid(row=4, column=0, sticky="w", padx=4, pady=4)
-        tb.Combobox(
+        turno_label = admin_label("Turno")
+        turno_label.setBuddy(combo_turno)
+        combo_turno.setAccessibleName("Turno")
+        form.addWidget(turno_label, 1, 0)
+        form.addWidget(combo_turno, 1, 1, 1, 3)
+
+        def select_historical_turn(turn):
+            _reset_ars_filter()
+            historical_turn["selection"] = turn
+            historical_turn["catalog"] = None
+            turno_var.set("Turno seleccionado")
+            _refresh_turn_controls()
+            generar()
+
+        def open_turn_history():
+            from admission_turn_history_dialog import AdmissionTurnHistoryDialog
+
+            dialog = AdmissionTurnHistoryDialog(self, select_historical_turn, win)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.open()
+            dialog.user.setFocus()
+
+        period_fields += add_field("Desde", fecha_inicio, 3, 0)
+        period_fields += add_field("Hasta", fecha_fin, 3, 2)
+        specialty_combo = tb.Combobox(
             filtros,
             textvariable=especialidad_var,
             state="readonly",
             values=[SPECIALTY_ALL, "GENERAL", "PEDIATRIA", "GINECOLOGIA", "OTRAS"],
-            width=22,
-        ).grid(row=4, column=1, columnspan=3, sticky="ew", padx=4, pady=4)
-        tb.Label(filtros, text="Cobertura").grid(row=5, column=0, sticky="w", padx=4, pady=4)
-        tb.Combobox(
+        )
+        coverage_combo = tb.Combobox(
             filtros,
             textvariable=cobertura_var,
             state="readonly",
             values=[COVERAGE_ALL, COVERAGE_INSURED, COVERAGE_UNINSURED],
-            width=22,
-        ).grid(row=5, column=1, columnspan=3, sticky="ew", padx=4, pady=4)
+        )
+        add_field("Especialidad", specialty_combo, 4, 0)
+        add_field("Cobertura", coverage_combo, 4, 2)
+        turn_context = admin_label()
+        form.addWidget(turn_context, 5, 0, 1, 4)
 
-        ttk.Separator(panel, orient="vertical").grid(
-            row=0, column=1, sticky="ns", padx=(0, 12)
-        )
-        ars_panel = tb.Frame(panel, style="Card.TFrame")
-        ars_panel.grid(row=0, column=2, sticky="nsew")
-        ars_panel.columnconfigure(0, weight=1)
-        tb.Label(ars_panel, text="ARS", font=("Arial", 11, "bold")).grid(
-            row=0, column=0, sticky="w", padx=4, pady=(0, 8)
-        )
+        ars_panel = tb.Frame(panel)
+        panel_layout.addWidget(ars_panel, 2)
+        ars_layout = QVBoxLayout(ars_panel)
+        ars_layout.setContentsMargins(0, 0, 0, 0)
+        ars_layout.setSpacing(4)
+        ars_heading = admin_label("Aseguradoras", "Section")
+        ars_layout.addWidget(ars_heading)
         ars_mode_var = tk.StringVar(value=ARS_ALL)
         ars_search_var = tk.StringVar(value="")
-        tb.Label(ars_panel, text="Modo ARS").grid(row=1, column=0, sticky="w", padx=4)
+        ars_modes = (ARS_ALL, ARS_INCLUDE, ARS_EXCLUDE)
         ars_mode_combo = tb.Combobox(
             ars_panel,
-            textvariable=ars_mode_var,
             state="readonly",
-            values=[ARS_ALL, ARS_INCLUDE, ARS_EXCLUDE],
-            width=20,
+            values=["Todas las ARS", "Incluir seleccionadas", "Excluir seleccionadas"],
         )
-        ars_mode_combo.grid(row=2, column=0, sticky="ew", padx=4, pady=(2, 6))
+        ars_mode_combo.currentIndexChanged.connect(
+            lambda index: ars_mode_var.set(ars_modes[index])
+        )
+        ars_mode_var.changed.connect(
+            lambda mode: ars_mode_combo.setCurrentIndex(ars_modes.index(mode))
+        )
+        ars_heading.setBuddy(ars_mode_combo)
+        ars_mode_combo.setAccessibleName("Modo del filtro de ARS")
+        ars_layout.addWidget(ars_mode_combo)
         ars_search = tb.Entry(ars_panel, textvariable=ars_search_var)
-        ars_search.grid(row=3, column=0, sticky="ew", padx=4, pady=(0, 6))
-        try:
-            ars_search.insert(0, "")
-            ars_search.setPlaceholderText("Buscar ARS…")
-        except Exception:
-            pass
-        ars_canvas = tk.Canvas(ars_panel, height=110)
-        try:
-            ars_canvas.setMinimumHeight(120)
-            ars_canvas.setMaximumHeight(120)
-            ars_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        except Exception:
-            pass
-        ars_canvas.grid(row=4, column=0, sticky="nsew", padx=4)
+        ars_search.setObjectName("AdminSearch")
+        ars_search.setAccessibleName("Buscar aseguradora")
+        ars_search.setPlaceholderText("Buscar ARS…")
+        ars_search.setClearButtonEnabled(True)
+        ars_layout.addWidget(ars_search)
+        ars_canvas = QScrollArea(ars_panel)
+        ars_canvas.setWidgetResizable(True)
+        ars_canvas.setMinimumHeight(52)
+        ars_canvas.setMaximumHeight(96)
+        ars_canvas.setObjectName("AdminScroll")
+        ars_layout.addWidget(ars_canvas, 1)
         ars_checks_frame = tb.Frame(ars_canvas, style="Card.TFrame")
-        ars_canvas.create_window((0, 0), window=ars_checks_frame, anchor="nw")
-        ars_catalog = sorted(set(self._obtener_catalogo_ars()) | {"SIN SEGURO"})
+        ars_canvas.setWidget(ars_checks_frame)
+        checks_layout = QVBoxLayout(ars_checks_frame)
+        checks_layout.setContentsMargins(4, 0, 4, 0)
+        checks_layout.setSpacing(0)
+        checks_layout.addStretch()
+        ars_summary = admin_label()
+        ars_selection = QWidget()
+        ars_selection_layout = QHBoxLayout(ars_selection)
+        ars_selection_layout.setContentsMargins(0, 0, 0, 0)
+        select_all_ars = QPushButton("Todas")
+        select_none_ars = QPushButton("Ninguna")
+        select_all_ars.setAccessibleName("Seleccionar todas las ARS visibles")
+        select_none_ars.setAccessibleName("Quitar la selección de ARS")
+        ars_selection_layout.addWidget(ars_summary, 1)
+        ars_selection_layout.addWidget(select_all_ars)
+        ars_selection_layout.addWidget(select_none_ars)
+        ars_layout.insertWidget(2, ars_selection)
+        ars_layout.addStretch()
+        full_ars_catalog = tuple(sorted(set(self._obtener_catalogo_ars()) | {"SIN SEGURO"}))
         ars_vars = {}
         ars_checks = {}
-        for row_index, ars_name in enumerate(ars_catalog):
-            variable = tk.BooleanVar(value=False)
-            checkbox = tb.Checkbutton(
-                ars_checks_frame,
-                text=ars_name,
-                variable=variable,
-                bootstyle=INFO,
-            )
-            checkbox.grid(row=row_index, column=0, sticky="w", padx=3, pady=1)
-            ars_vars[ars_name] = variable
-            ars_checks[ars_name] = checkbox
-
-        tb.Label(
-            panel,
-            text="ⓘ Los turnos usan identidad operacional persistida y una ventana de 8:00 AM a 8:00 AM.",
-            style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", padx=4, pady=(10, 0))
-
-        cards = tb.Frame(cont, style="Root.TFrame")
-        cards.pack(fill="x", pady=(0, 8))
+        cards = tb.Frame(cont, style="Card.TFrame")
+        cards.setObjectName("AdminToolbar")
+        layout.addWidget(cards)
+        metrics = QHBoxLayout(cards)
+        metrics.setContentsMargins(12, 6, 12, 6)
+        metrics.setSpacing(12)
         card_specs = (
-            ("total", "👥", "Total pacientes"),
-            ("insured", "🛡", "Asegurados"),
-            ("uninsured", "👤", "Sin seguro"),
-            ("general", "⚕", "General"),
-            ("pediatric", "🧒", "Pediatría"),
-            ("gynecology", "♀", "Ginecología"),
+            ("total", "Pacientes"),
+            ("insured", "Asegurados"),
+            ("uninsured", "Sin seguro"),
+            ("general", "General"),
+            ("pediatric", "Pediatría"),
+            ("gynecology", "Ginecología"),
         )
         card_vars = {}
-        for column, (key, icon, title) in enumerate(card_specs):
-            cards.columnconfigure(column, weight=1)
-            card = tb.Frame(cards, padding=10, style="Card.TFrame")
-            card.grid(row=0, column=column, sticky="nsew", padx=3)
+        for key, title in card_specs:
+            metric = QVBoxLayout()
+            metric.setSpacing(1)
             value_var = tk.StringVar(value="0")
-            detail_var = tk.StringVar(value="0% del total")
-            tb.Label(card, text=f"{icon}  {title}", anchor="center").pack(fill="x")
-            tb.Label(card, textvariable=value_var, font=("Arial", 18, "bold"), anchor="center").pack(fill="x")
-            tb.Label(card, textvariable=detail_var, style="Muted.TLabel", anchor="center").pack(fill="x")
+            detail_var = tk.StringVar(value="0%")
+            value = admin_label(value_var.get(), "Title")
+            value_var.changed.connect(value.setText)
+            detail = admin_label(detail_var.get())
+            detail_var.changed.connect(detail.setText)
+            detail.setAccessibleName("Porcentaje del total")
+            detail.setToolTip("Porcentaje del total de pacientes")
+            amount = QHBoxLayout()
+            amount.setSpacing(4)
+            amount.addWidget(value)
+            amount.addWidget(detail, 1, Qt.AlignVCenter)
+            metric.addWidget(admin_label(title))
+            metric.addLayout(amount)
+            metrics.addLayout(metric, 1)
             card_vars[key] = (value_var, detail_var)
 
-        preview_card = tb.Frame(cont, padding=6, style="Card.TFrame")
-        preview_card.pack(fill="both", expand=True)
-        tb.Label(preview_card, text="◉  Vista previa del reporte", font=("Arial", 11, "bold")).pack(
-            anchor="w", padx=4, pady=(0, 5)
-        )
+        preview_card = tb.Frame(cont)
+        layout.addWidget(preview_card, 1)
+        preview_layout = QVBoxLayout(preview_card)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setSpacing(5)
+        results_heading = QHBoxLayout()
+        results_heading.addWidget(admin_label("Resultados del reporte", "Section"), 1)
+        toggle_filters = QPushButton("Ocultar filtros")
+        toggle_filters.setCheckable(True)
+        toggle_filters.setChecked(True)
+        toggle_filters.setAccessibleName("Mostrar u ocultar los filtros del reporte")
+        results_heading.addWidget(toggle_filters)
+        preview_layout.addLayout(results_heading)
+        applied_scope = admin_label()
+        applied_scope.hide()
+        preview_layout.addWidget(applied_scope)
         vista = ttk.Treeview(
             preview_card,
             columns=("seccion", "concepto", "cantidad", "ars", "turno", "observacion"),
             show="headings",
-            height=7,
             style="Modern.Treeview",
         )
-        vista.pack(fill="both", expand=True)
+        vista.setMinimumHeight(112)
+        report_panels = AdmissionReportPanels(self, vista, lambda: generar(), win)
+
+        def _show_report_filters(visible):
+            panel.setVisible(visible)
+            toggle_filters.setText("Ocultar filtros" if visible else "Mostrar filtros")
+            layout.activate()
+
+        def _report_tab_changed(index):
+            cards.setVisible(index == 0)
+            toggle_filters.setChecked(index == 0)
+            layout.activate()
+
+        toggle_filters.toggled.connect(_show_report_filters)
+        report_panels.currentChanged.connect(_report_tab_changed)
+        preview_layout.addWidget(report_panels, 1)
         vista.heading("seccion", text="Sección")
         vista.heading("concepto", text="Concepto")
         vista.heading("cantidad", text="Cantidad")
         vista.heading("ars", text="ARS")
         vista.heading("turno", text="Turno")
         vista.heading("observacion", text="Observación")
-        for column, width in (
-            ("seccion", 145), ("concepto", 245), ("cantidad", 90),
-            ("ars", 120), ("turno", 160), ("observacion", 260),
-        ):
-            vista.column(column, width=width, anchor="center" if column in {"cantidad", "ars"} else "w")
+        vista.column("cantidad", anchor="center")
+        admin_table(vista, {0: 145, 2: 86, 5: 204}, stretch=1, hidden=(3, 4))
+        vista.setAccessibleName("Resultados del reporte estadístico")
 
-        estado_var = tk.StringVar(value="Seleccione filtros y presione Generar reporte.")
+        estado_var = tk.StringVar(value="Elige el alcance y genera el reporte para ver los resultados.")
         snapshot_store = ReportSnapshotStore()
         ultimo = {
             "dataset": None,
@@ -9626,6 +10343,11 @@ class App:
         }
         pdf_button = None
         excel_button = None
+        query_revision = 0
+        source_cache = {}
+        filter_timer = QTimer(win)
+        filter_timer.setSingleShot(True)
+        filter_timer.setInterval(200)
 
         def _selected_ars():
             return tuple(name for name, variable in ars_vars.items() if variable.get())
@@ -9636,12 +10358,84 @@ class App:
             return build_operational_period(periodo_var.get(), first, last)
 
         def _refresh_ars_search(*_):
-            visible = set(search_ars_catalog(ars_catalog, ars_search_var.get()))
+            historical_catalog = (
+                historical_turn["catalog"]
+                if turno_var.get() == "Turno seleccionado"
+                else None
+            )
+            catalog = (
+                full_ars_catalog if historical_catalog is None else historical_catalog
+            )
+            mode = ars_mode_var.get()
+            filter_enabled = mode != ARS_ALL
+            visible = set(search_ars_catalog((*catalog, *_selected_ars()), ars_search_var.get()))
             for name, checkbox in ars_checks.items():
-                if name in visible:
-                    checkbox.grid()
-                else:
-                    checkbox.grid_remove()
+                checkbox.setVisible(name in visible)
+            ars_search.setVisible(filter_enabled)
+            ars_canvas.setVisible(filter_enabled and bool(visible))
+            select_all_ars.setVisible(filter_enabled)
+            select_none_ars.setVisible(filter_enabled)
+            if filter_enabled:
+                selected_count = len(_selected_ars())
+                note = f"{selected_count} elegida(s)"
+                if not visible:
+                    note += (
+                        " · Sin coincidencias"
+                        if ars_search_var.get()
+                        else " · Sin ARS en el turno"
+                    )
+            else:
+                note = "Puedes incluir o excluir aseguradoras."
+                if historical_catalog is not None:
+                    note = f"{len(historical_catalog)} ARS registradas en este turno"
+            ars_summary.setText(note)
+
+        def _select_ars_visible(selected):
+            for name, checkbox in ars_checks.items():
+                if not selected or checkbox.isVisible():
+                    ars_vars[name].set(selected)
+
+        def _add_ars_options(names):
+            for name in names:
+                if name in ars_vars:
+                    continue
+                variable = tk.BooleanVar(value=False)
+                checkbox = tb.Checkbutton(
+                    ars_checks_frame, text=name, variable=variable, bootstyle=INFO
+                )
+                checks_layout.insertWidget(checks_layout.count() - 1, checkbox)
+                ars_vars[name] = variable
+                ars_checks[name] = checkbox
+                variable.changed.connect(_ars_filter_changed)
+
+        def _ars_filter_changed(*_):
+            _refresh_ars_search()
+            _mark_snapshot_stale()
+
+        def _reset_ars_filter():
+            ars_mode_var.set(ARS_ALL)
+            ars_search_var.set("")
+            for variable in ars_vars.values():
+                variable.set(False)
+
+        def _refresh_turn_controls(*_):
+            scope = turno_var.get()
+            use_dates = scope == "Todos los turnos"
+            for field in period_fields:
+                field.setVisible(use_dates)
+            selected = (
+                historical_turn["selection"] if scope == "Turno seleccionado" else None
+            )
+            if selected:
+                note = f"Turno #{selected['turn_id']} · {selected['display_name']} · Horario real del turno"
+            elif scope == "Turno seleccionado":
+                note = "Elige un turno en Historial de turnos."
+            else:
+                note = "Día operativo de 8:00 a. m. a 8:00 a. m."
+            turn_context.setText(note)
+            previous_turn.setEnabled(bool(selected))
+            next_turn.setEnabled(bool(selected))
+            _refresh_ars_search()
 
         def _load_dataset_into_ui(dataset):
             vista.delete(*vista.get_children())
@@ -9659,7 +10453,20 @@ class App:
             }
             for key, (count, percentage) in values.items():
                 card_vars[key][0].set(f"{int(count):,}")
-                card_vars[key][1].set(f"{float(percentage):.2f}% del total")
+                card_vars[key][1].set(f"{float(percentage):.2f}%")
+            mode = dataset.filters.ars_mode
+            selected = dataset.filters.selected_ars
+            ars_note = (
+                "Todas las ARS"
+                if mode == ARS_ALL
+                else f"{mode.capitalize()} {', '.join(selected)}"
+            )
+            scope = dataset.filters.period_label
+            applied_scope.setToolTip(f"{scope} · {ars_note}")
+            if mode != ARS_ALL and len(selected) > 3:
+                ars_note = f"{mode.capitalize()} {len(selected)} ARS"
+            applied_scope.setText(f"{scope} · {ars_note}")
+            applied_scope.show()
 
         def _set_export_enabled(enabled):
             state = "normal" if enabled else "disabled"
@@ -9668,16 +10475,24 @@ class App:
                     button.configure(state=state)
 
         def _mark_snapshot_stale(*_):
+            nonlocal query_revision
+            query_revision += 1
+            generate_button.setEnabled(True)
+            _refresh_turn_controls()
+            report_panels.invalidate()
             if not snapshot_store.mark_stale():
+                estado_var.set("Genera el reporte para aplicar los filtros.")
                 return
             _set_export_enabled(False)
             estado_var.set("Filtros modificados · genere nuevamente antes de exportar.")
+            if source_cache:
+                filter_timer.start()
 
         def _friendly_turn_label(scope, selected_turn, turn_period):
             if selected_turn is None:
                 return scope
             return (
-                f"{scope} · {turn_period.start_at:%d/%m/%Y %I:%M %p} → "
+                f"{scope} · {selected_turn.get('display_name', '')} · {turn_period.start_at:%d/%m/%Y %I:%M %p} → "
                 f"{turn_period.end_at:%d/%m/%Y %I:%M %p}"
             )
 
@@ -9705,35 +10520,68 @@ class App:
                 "No fue posible generar el archivo solicitado.",
             )
 
-        def generar():
+        def _read_report_source(historical, scope, period):
+            identity = historical or self.db.get_operational_station_snapshot() or {}
+            source_id = str(identity.get("operational_source_id") or "").strip()
+            if not source_id:
+                raise RuntimeError(
+                    "No existe una identidad operacional central activa."
+                )
+            if historical:
+                return source_id, self.db.load_historical_turn_report(historical)
+
+            current_turn_id = int(identity.get("turn_id") or 0)
+            if current_turn_id <= 0:
+                raise RuntimeError(
+                    "No existe un turno central activo para la consulta."
+                )
+            return source_id, self.db.load_statistical_report_source(
+                operational_source_id=source_id,
+                turn_scope=scope,
+                current_turn_id=current_turn_id,
+                start_at=period.start_at,
+                end_at=period.end_at,
+            )
+
+        def generar(use_cache=False):
             try:
                 period = _period_from_controls()
                 scope = turno_var.get()
+                historical = (
+                    dict(historical_turn["selection"] or {})
+                    if scope == "Turno seleccionado"
+                    else {}
+                )
+                if scope == "Turno seleccionado" and not historical:
+                    raise ValueError("Seleccione un turno desde Historial de turnos.")
                 ars_mode = ars_mode_var.get()
-                selected_ars = _selected_ars()
+                selected_ars = _selected_ars() if ars_mode != ARS_ALL else ()
+                if ars_mode != ARS_ALL and not selected_ars:
+                    ars_search.setFocus()
+                    raise ValueError(
+                        "Seleccione al menos una ARS para incluir o excluir."
+                    )
                 specialty = especialidad_var.get()
                 coverage = cobertura_var.get()
-                snapshot = dict(self.db.get_operational_station_snapshot() or {})
+                _mark_snapshot_stale()
+                filter_timer.stop()
+                request_revision = query_revision
+                generate_button.setEnabled(False)
                 estado_var.set("Cargando datos del reporte…")
                 self.set_status("Generando reporte en segundo plano…", "process")
-                win.update_idletasks()
+                cache_key = (scope, str(historical), period.start_at, period.end_at)
+                cached = source_cache.get(cache_key) if use_cache else None
+
                 def _trabajo():
-                    source_id = str(snapshot.get("operational_source_id") or "").strip()
-                    current_turn_id = int(snapshot.get("turn_id") or 0)
-                    if not source_id or current_turn_id <= 0:
-                        raise RuntimeError(
-                            "No existe una identidad operacional central activa."
-                        )
-                    source = self.db.load_statistical_report_source(
-                        operational_source_id=source_id,
-                        turn_scope=scope,
-                        current_turn_id=current_turn_id,
-                        start_at=period.start_at,
-                        end_at=period.end_at,
-                    )
+                    source_id, source = cached or _read_report_source(historical, scope, period)
                     turn_id = source.get("turn_id")
                     selected_turn = source.get("selected_turn")
-                    if selected_turn is not None:
+                    if historical:
+                        from admission_turn_history import historical_turn_period
+
+                        turn_period = historical_turn_period(selected_turn)
+                        start_at, end_at = turn_period.start_at, turn_period.end_at
+                    elif selected_turn is not None:
                         turn_period = build_turn_operational_period(
                             selected_turn.get("started_at"),
                             fallback_date=period.start_at.date(),
@@ -9770,17 +10618,35 @@ class App:
                         len(dataset.records),
                         dict(dataset.diagnostics),
                     )
-                    return dataset
+                    return dataset, source_id, source
 
-                def _ok(dataset):
+                def _ok(result):
+                    if not win.winfo_exists() or request_revision != query_revision:
+                        return
+                    dataset, source_id, source = result
+                    source_cache.clear()
+                    source_cache[cache_key] = (source_id, source)
+                    generate_button.setEnabled(True)
+                    if historical:
+                        historical_turn["catalog"] = dataset.available_ars
+                        _add_ars_options(dataset.available_ars)
+                        _refresh_ars_search()
                     snapshot_store.replace(dataset)
                     ultimo.update({"dataset": dataset, "pdf": "", "excel": ""})
                     _load_dataset_into_ui(dataset)
+                    report_panels.set_dataset(dataset, source.get("records") or ())
                     _set_export_enabled(bool(dataset.records))
                     total = int(dataset.summary["total_patients"])
-                    estado_var.set(f"Reporte listo · {total:,} paciente(s) del dataset canónico.")
+                    estado_var.set(
+                        f"{total:,} paciente(s) en el reporte."
+                        if total
+                        else "No hay pacientes para los filtros aplicados."
+                    )
                     self.set_status("Reporte cargado", "ok")
                 def _error(e):
+                    if not win.winfo_exists() or request_revision != query_revision:
+                        return
+                    generate_button.setEnabled(True)
                     code = getattr(e, "code", None) or (
                         "REPORT_DATA_ERROR"
                         if isinstance(e, (TypeError, ValueError))
@@ -9794,6 +10660,7 @@ class App:
                     )
                 self._ejecutar_en_segundo_plano("Generando reporte…", _trabajo, _ok, _error)
             except Exception as e:
+                generate_button.setEnabled(True)
                 estado_var.set("Error al generar reporte.")
                 messagebox.showerror("Reporte", f"No se pudo generar el reporte:\n{str(e)}", parent=win)
 
@@ -9847,24 +10714,85 @@ class App:
             self._ejecutar_en_segundo_plano("Exportando Excel…", _trabajo, _ok, _error)
 
         def limpiar_filtros():
+            _mark_snapshot_stale()
+            selected_turn = historical_turn["selection"]
             periodo_var.set("Diario")
-            turno_var.set("Turno actual")
+            turno_var.set("Turno seleccionado" if selected_turn else "Turno actual")
             especialidad_var.set(SPECIALTY_ALL)
             cobertura_var.set(COVERAGE_ALL)
-            ars_mode_var.set(ARS_ALL)
-            ars_search_var.set("")
+            _reset_ars_filter()
             establecer_fecha_selector(fecha_inicio, fecha_base_operativa_actual())
             establecer_fecha_selector(fecha_fin, fecha_base_operativa_actual())
-            for variable in ars_vars.values():
-                variable.set(False)
             snapshot_store.clear()
             ultimo.update({"dataset": None, "pdf": "", "excel": ""})
             _set_export_enabled(False)
             vista.delete(*vista.get_children())
+            applied_scope.hide()
+            _refresh_turn_controls()
+            filter_timer.stop()
             for value_var, detail_var in card_vars.values():
                 value_var.set("0")
-                detail_var.set("0% del total")
+                detail_var.set("0%")
             estado_var.set("Filtros restablecidos.")
+
+        def _apply_cached_filters():
+            if ars_mode_var.get() != ARS_ALL and not _selected_ars():
+                estado_var.set("Selecciona al menos una ARS para aplicar el filtro.")
+                return
+            generar(use_cache=True)
+
+        def _navigate_turn(direction):
+            selected = historical_turn["selection"]
+            if not selected:
+                return
+            revision = query_revision
+            previous_turn.setEnabled(False)
+            next_turn.setEnabled(False)
+            estado_var.set("Buscando el turno vecino…")
+
+            def loaded(turn):
+                if not win.winfo_exists() or revision != query_revision:
+                    return
+                _refresh_turn_controls()
+                if turn is None:
+                    estado_var.set("No hay otro turno en esa dirección.")
+                    (
+                        previous_turn if direction == "previous" else next_turn
+                    ).setEnabled(False)
+                    return
+                select_historical_turn(turn)
+
+            def failed(error):
+                if win.winfo_exists() and revision == query_revision:
+                    _refresh_turn_controls()
+                    estado_var.set(f"No se pudo consultar otro turno. {error}")
+
+            self._ejecutar_en_segundo_plano(
+                "Consultando otro turno…",
+                lambda: self.db.adjacent_report_turn(selected, direction),
+                loaded,
+                failed,
+            )
+
+        def _capture_view():
+            return dict(
+                period=periodo_var.get(),
+                specialty=especialidad_var.get(),
+                coverage=cobertura_var.get(),
+                ars_mode=ars_mode_var.get(),
+                selected_ars=list(_selected_ars()),
+            )
+
+        def _apply_view(view):
+            _reset_ars_filter()
+            _add_ars_options(view["selected_ars"])
+            periodo_var.set(view["period"])
+            especialidad_var.set(view["specialty"])
+            cobertura_var.set(view["coverage"])
+            for name in view["selected_ars"]:
+                ars_vars[name].set(True)
+            ars_mode_var.set(view["ars_mode"])
+            _apply_cached_filters()
 
         def _actualizar_fechas_por_periodo(*_):
             modo = periodo_var.get()
@@ -9906,35 +10834,180 @@ class App:
         fecha_inicio.bind("<KeyRelease>", _marcar_rango)
         fecha_fin.bind("<<DateEntrySelected>>", _marcar_rango)
         fecha_fin.bind("<KeyRelease>", _marcar_rango)
-        ars_search_var.changed.connect(lambda _value: _refresh_ars_search())
+        ars_search_var.changed.connect(_refresh_ars_search)
+        turno_var.changed.connect(_refresh_turn_controls)
+        ars_mode_var.changed.connect(_ars_filter_changed)
         for filter_variable in (
             periodo_var,
             turno_var,
             especialidad_var,
             cobertura_var,
-            ars_mode_var,
-            *ars_vars.values(),
         ):
-            filter_variable.changed.connect(lambda _value: _mark_snapshot_stale())
-        button_row = tb.Frame(barra, style="Card.TFrame")
-        button_row.pack(fill="x")
-        tb.Button(button_row, text="📊  Generar reporte", bootstyle=PRIMARY, command=generar, width=20).pack(side="left", padx=5, ipady=5)
-        pdf_button = tb.Button(button_row, text="📄  Crear / abrir PDF", bootstyle=SUCCESS, command=guardar_pdf, width=20)
-        pdf_button.pack(side="left", padx=5, ipady=5)
-        excel_button = tb.Button(button_row, text="📗  Exportar Excel", bootstyle=INFO, command=guardar_excel_reporte, width=18)
-        excel_button.pack(side="left", padx=5, ipady=5)
-        _set_export_enabled(False)
-        tb.Button(button_row, text="Limpiar filtros", bootstyle=SECONDARY, command=limpiar_filtros, width=16).pack(side="left", padx=5, ipady=5)
-        tb.Button(button_row, text="Cerrar", bootstyle=SECONDARY, command=win.destroy, width=12).pack(side="right", padx=5, ipady=5)
-        tb.Label(barra, textvariable=estado_var, style="Muted.TLabel").pack(
-            fill="x", padx=5, pady=(6, 0)
+            filter_variable.changed.connect(_mark_snapshot_stale)
+        history_button.configure(command=open_turn_history)
+        previous_turn.clicked.connect(lambda: _navigate_turn("previous"))
+        next_turn.clicked.connect(lambda: _navigate_turn("next"))
+        select_all_ars.clicked.connect(lambda: _select_ars_visible(True))
+        select_none_ars.clicked.connect(lambda: _select_ars_visible(False))
+        filter_timer.timeout.connect(_apply_cached_filters)
+        win.closing.connect(filter_timer.stop)
+
+        barra = tb.Frame(cont, style="Card.TFrame")
+        barra.setObjectName("AdminToolbar")
+        layout.addWidget(barra)
+        footer = QVBoxLayout(barra)
+        footer.setContentsMargins(10, 6, 10, 6)
+        footer.setSpacing(5)
+        status = admin_label(estado_var.get(), "Status")
+        estado_var.changed.connect(status.setText)
+        footer.addWidget(status)
+        actions = QHBoxLayout()
+        footer.addLayout(actions)
+        generate_button = tb.Button(
+            barra, text="Generar reporte", bootstyle=PRIMARY, command=generar
         )
+        clear_button = tb.Button(
+            barra, text="Limpiar filtros", bootstyle=SECONDARY, command=limpiar_filtros
+        )
+        pdf_button = tb.Button(
+            barra, text="Abrir PDF", bootstyle=SECONDARY, command=guardar_pdf
+        )
+        excel_button = tb.Button(
+            barra,
+            text="Exportar Excel",
+            bootstyle=SECONDARY,
+            command=guardar_excel_reporte,
+        )
+        close_button = tb.Button(
+            barra, text="Cerrar", bootstyle=SECONDARY, command=win.destroy
+        )
+        views_button = QPushButton("Vistas", barra)
+        views_button.setMenu(ReportViewsMenu(self, _capture_view, _apply_view, views_button))
+        for button in (generate_button, clear_button, pdf_button, excel_button):
+            actions.addWidget(button)
+        actions.addStretch(1)
+        actions.addWidget(views_button)
+        actions.addWidget(close_button)
+        for button in (
+            history_button,
+            generate_button,
+            clear_button,
+            pdf_button,
+            excel_button,
+            close_button,
+            previous_turn,
+            next_turn,
+            select_all_ars,
+            select_none_ars,
+            views_button,
+            toggle_filters,
+        ):
+            button.setMinimumHeight(32)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setAutoDefault(False)
+            button.show()
+        # The Tk compatibility widgets start hidden until placed in a layout.
+        for widget in (
+            panel,
+            filtros,
+            combo_turno,
+            combo_periodo,
+            fecha_inicio,
+            fecha_fin,
+            specialty_combo,
+            coverage_combo,
+            ars_panel,
+            ars_mode_combo,
+            ars_checks_frame,
+            cards,
+            preview_card,
+            vista,
+            barra,
+        ):
+            widget.show()
+        for surface in (panel, cards, barra):
+            surface.setAttribute(Qt.WA_StyledBackground)
+        _set_export_enabled(False)
+        _add_ars_options(full_ars_catalog)
+        _refresh_turn_controls()
+
+        def _refresh_report_theme():
+            palette = self._paleta_visual_actual()
+            dark = palette["mode"].startswith("oscuro")
+            for frame in (
+                panel,
+                filtros,
+                ars_panel,
+                ars_checks_frame,
+                cards,
+                preview_card,
+                barra,
+            ):
+                frame.setStyleSheet("")
+            buttons = (
+                history_button,
+                generate_button,
+                clear_button,
+                pdf_button,
+                excel_button,
+                close_button,
+            )
+            for button in buttons:
+                button.setStyleSheet("")
+            ars_search.setStyleSheet("")
+            cont.setStyleSheet(
+                admin_styles(dark)
+                + f"""
+                QTabWidget::pane {{
+                    background: {palette["card"]}; border: 1px solid {palette["border"]};
+                }}
+                QTabBar::tab {{
+                    background: {palette["card2"]}; color: {palette["text"]};
+                    border: 1px solid {palette["border"]}; padding: 6px 10px;
+                }}
+                QTabBar::tab:selected {{
+                    background: {palette["card"]}; border-bottom: 2px solid {palette["accent"]};
+                }}
+                QComboBox {{
+                    background: {palette["entry"]}; color: {palette["text"]};
+                    border: 1px solid {palette["border"]}; padding: 4px;
+                }}
+                QComboBox QAbstractItemView, QMenu {{
+                    background: {palette["card"]}; color: {palette["text"]};
+                    selection-background-color: {palette["selected_bg"]};
+                    selection-color: {palette["selected_fg"]};
+                }}
+                QLineEdit#AdminSearch {{
+                    background: {palette["entry"]}; color: {palette["text"]};
+                    border: 1px solid {palette["border"]}; border-radius: 4px;
+                    padding: 4px 8px;
+                }}
+                QLineEdit#AdminSearch:focus {{ border: 1px solid {palette["border_focus"]}; }}
+                QPushButton {{
+                    background: {palette["card2"]}; color: {palette["text"]};
+                    border: 1px solid {palette["border"]}; border-radius: 5px;
+                    padding: 4px 10px; font-weight: 600;
+                }}
+                QPushButton#StatReportGenerate {{ background: #1769AA; color: #FFFFFF; }}
+                QPushButton:enabled:hover, QPushButton:focus {{
+                    border: 2px solid {palette["border_focus"]}; padding: 3px 9px;
+                }}
+                QPushButton:disabled, QPushButton#StatReportGenerate:disabled {{
+                    background: {palette["card"]}; color: {palette["muted"]};
+                }}
+            """
+            )
+
+        generate_button.setObjectName("StatReportGenerate")
+        win._admission_theme_refresh = _refresh_report_theme
+        _refresh_report_theme()
         win.report_controls = {
             "period": combo_periodo,
             "turn": combo_turno,
             "specialty_var": especialidad_var,
             "coverage_var": cobertura_var,
             "ars_mode": ars_mode_combo,
+            "ars_mode_var": ars_mode_var,
             "ars_search": ars_search,
             "ars_vars": ars_vars,
             "cards": card_vars,
@@ -9946,6 +11019,19 @@ class App:
             "cards_frame": cards,
             "preview_card": preview_card,
             "generate": generar,
+            "panels": report_panels,
+            "toggle_filters": toggle_filters,
+            "previous_turn": previous_turn,
+            "next_turn": next_turn,
+            "select_all_ars": select_all_ars,
+            "select_none_ars": select_none_ars,
+            "views_button": views_button,
+            "generate_button": generate_button,
+            "turn_history_button": history_button,
+            "turn_context": turn_context,
+            "applied_scope": applied_scope,
+            "ars_summary": ars_summary,
+            "status": status,
             "clear": limpiar_filtros,
             "pdf_button": pdf_button,
             "excel_button": excel_button,
@@ -10477,6 +11563,40 @@ class App:
             self._date_after_id = self.root.after(0, self._actualizar_fecha_actual)
             self._summary_after_id = self.root.after(0, self._programar_refresco_resumen_en_vivo)
         self._retry_excel_export_jobs()
+        if not getattr(self, "_turn_print_recovery_started", False):
+            self._turn_print_recovery_started = True
+            self._resume_turn_excel_delivery()
+
+    def _resume_turn_excel_delivery(self):
+        from turn_excel_delivery import jobs
+
+        try:
+            pending = jobs(EXCEL_PRINT_QUEUE_PATH)
+            uncertain = jobs(EXCEL_PRINT_QUEUE_PATH, "SUBMITTING")
+        except Exception:
+            APP_LOG.exception("EXCEL_QUEUE_RECOVERY_FAILED")
+            self.set_status("No se pudo leer la cola de impresión. Puede continuar trabajando.", "warning")
+            return
+        for job in pending:
+            try:
+                self._run_turn_post_commit_effects(restore_turn_delivery_context(job["context"]))
+            except Exception:
+                APP_LOG.exception("EXCEL_JOB_RECOVERY_FAILED")
+        if uncertain:
+            self.set_status(
+                "Hay impresiones sin confirmar. Revise la cola de la impresora antes de repetirlas.",
+                "warning",
+            )
+            self._ejecutar_en_segundo_plano(
+                "Recuperar listados de turnos anteriores",
+                lambda: repair_unconfirmed_turn_listings(self.db),
+                on_success=lambda count: self.set_status(
+                    f"Listados recuperados: {count}. Revise la cola antes de imprimir otra vez.", "warning"
+                ),
+                on_error=lambda error: self.set_status(
+                    "La recuperación del listado sigue pendiente; puede continuar trabajando.", "warning"
+                ),
+            )
 
     def deactivate(self):
         """Pause presentation timers without ending session or application."""
@@ -10690,6 +11810,30 @@ class App:
         if len(current) > max_len:
             entry.delete(max_len, tk.END)
 
+    def _sincronizar_ginecologia(self):
+        if self._shutdown_complete:
+            return
+        if derivaciones_gineco.envio_activo(self.app_settings) and (
+            self._envio_gineco is None or not self._envio_gineco.is_alive()
+        ):
+            self._envio_gineco = self._start_worker(
+                self._entregar_ginecologia, name="envio-ginecologia"
+            )
+        self.root.after(5000, self._sincronizar_ginecologia)
+
+    def _entregar_ginecologia(self):
+        try:
+            if self.db.enviar_derivaciones_pendientes(
+                lambda: (
+                    not self._shutdown_complete
+                    and derivaciones_gineco.envio_activo(self.app_settings)
+                )
+            ):
+                self._post_to_ui(lambda: self.set_status("Admisiones entregadas a Ginecología.", "ok"))
+        except (OSError, ValueError, sqlite3.Error):
+            self._post_to_ui(lambda: self.set_status(
+                "Envío a Ginecología pendiente. Se reintentará automáticamente.", "warning"))
+
     def actualizar_embarazada(self):
         try:
             es_femenino = (self.var_sexo.get() == "Femenino")
@@ -10727,8 +11871,6 @@ class App:
     def _registro_afecta_excel_turno(self, atencion):
         if not atencion:
             return False
-        if (atencion.get("tipo_atencion") or "EMERGENCIA").strip().upper() in ("URGENCIA", "CONSULTA"):
-            return False
         return self._registro_esta_en_turno_actual(atencion)
 
     def _cambio_requiere_reconstruir_excel(self, antes: dict, despues: dict) -> bool:
@@ -10736,7 +11878,7 @@ class App:
         FASE 8: Reconstruir Excel SOLO si cambia un campo crítico.
         Campos críticos: nombre, hoja, ARS, tipo_atencion, fecha.
         Campos NO críticos: telefono, direccion, sexo, nacionalidad, cedula, edad, nss, hora.
-        URGENCIA nunca reconstruye.
+        Los cambios de tipo también invalidan el listado.
         """
         if not antes and not despues:
             return False
@@ -10748,9 +11890,6 @@ class App:
             despues.get("TipoAtencion", despues.get("tipo_atencion",
             antes.get("tipo_atencion", "EMERGENCIA"))) or "EMERGENCIA"
         ).strip().upper()
-
-        if tipo_despues in ("URGENCIA", "CONSULTA"):
-            return False
 
         campos_clave = [
             ("nombre", "Nombre"),
@@ -11208,7 +12347,7 @@ class App:
             self.entry_nacionalidad.delete(0, tk.END); self.entry_nacionalidad.insert(0, form.get("nacionalidad", ""))
             self.entry_ars.delete(0, tk.END);          self.entry_ars.insert(0, form.get("ars", ""))
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
-            self.var_sexo.set(form.get("sexo") or "Femenino")
+            self.var_sexo.set(form.get("sexo") or "")
             self.var_embarazada.set(form.get("embarazada", False))
             self.var_urgencia.set(form.get("urgencia", False))
 
@@ -11268,7 +12407,7 @@ class App:
         self._verified_cloud_identity = None
         self._local_patient_revision = 0
         self._final_revalidation_ready = False
-        self.var_sexo.set("Femenino")
+        self.var_sexo.set("")
         self.var_embarazada.set(False)
         try:
             self.var_urgencia.set(False)
@@ -11285,6 +12424,8 @@ class App:
         self.entry_nombre.focus_set()
 
     def _validar_campos_o_alertar(self):
+        from admission_registration_confirmation import registration_warnings
+
         nombre = (self.entry_nombre.get() or "").strip()
         telefono = (self.entry_telefono.get() or "").strip()
         cedula = (self.entry_cedula.get() or "").strip()
@@ -11331,7 +12472,10 @@ class App:
             if not (cedula.isdigit() and len(cedula) == 11):
                 self._highlight_error(self.entry_cedula, "La cédula debe tener 11 dígitos.")
                 return None
-        elif not bool(self.app_settings.get("validation_allow_missing_cedula", True)):
+        elif not bool(self.app_settings.get("validation_allow_missing_cedula", True)) and not (
+            derivaciones_gineco.requiere_envio(derivaciones_gineco.modo_efectivo(self.app_settings))
+            and self.determinar_hoja() == "GINECOLOGIA"
+        ):
             self._highlight_error(self.entry_cedula, "La cédula es obligatoria según las preferencias actuales.")
             return None
 
@@ -11365,20 +12509,10 @@ class App:
             self._highlight_error(self.entry_edad, "Edad inválida para determinar la hoja.")
             return None
 
-        avisos = []
-        if bool(self.app_settings.get("validation_warn_nss_incomplete", True)):
-            nss_digits = re.sub(r"\D", "", nss)
-            if nss_digits and len(nss_digits) < 8:
-                avisos.append("El NSS parece incompleto o demasiado corto.")
-
-        ars_canon_tmp = normalizar_seguro(ars, nss)
-        if bool(self.app_settings.get("validation_warn_ars_sin_seguro", True)) and ars_canon_tmp == "SIN SEGURO":
-            avisos.append("La ARS fue detectada como SIN SEGURO.")
-
-        if bool(self.app_settings.get("rn_warn", True)) and nombre_tiene_prefijo_rn(nombre):
-            avisos.append("El nombre tiene prefijo RN-. Según preferencias, puede guardarse sin RN- en la base de datos.")
-
-        if avisos:
+        avisos = registration_warnings(
+            self.app_settings, nss, newborn=nombre_tiene_prefijo_rn(nombre)
+        )
+        if avisos and normalizar_seguro(ars, nss) != "SIN SEGURO":
             if not messagebox.askyesno("Revisión de datos", "Revise estos datos antes de continuar:\n\n- " + "\n- ".join(avisos) + "\n\n¿Desea continuar?"):
                 return None
 
@@ -11415,11 +12549,16 @@ class App:
         ):
             return None
 
-        turno_cfg = cargar_turno_config()
+        turno_cfg = self._generation_turn_config()
         if not turno_cfg:
             return None
 
         inicio_turno, fin_turno = obtener_rango_turno_efectivo(turno_cfg)
+        from admission_visit_dates import duplicate_interval, visit_moment
+
+        inicio_turno, fin_turno = duplicate_interval(
+            inicio_turno, fin_turno, visit_moment(datos)
+        )
         contexto = self.db.obtener_contexto_turno(turno_cfg)
         return self.db.buscar_atencion_en_turno(
             nss,
@@ -11479,7 +12618,8 @@ class App:
             command=lambda: elegir("reingreso"),
         ).pack(side="left", padx=(0, 8))
         tb.Button(botones, text="Cancelar", command=lambda: elegir("cancelar")).pack(side="right")
-        win.protocol("WM_DELETE_WINDOW", lambda: elegir("cancelar"))
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.deiconify()
         win.wait_window()
         return resultado["accion"]
 
@@ -11727,6 +12867,8 @@ class App:
                     1,
                     int(self.app_settings.get("print_copies_hoja", 1) or 1),
                 ),
+                duplex=True,
+                propagar_error=True,
             ):
                 raise RuntimeError("No fue posible enviar la hoja a la impresora.")
             self._actualizar_trabajo_salida_seguro(
@@ -11825,35 +12967,45 @@ class App:
         errores = {}
         trabajo = self._obtener_trabajo_salida_seguro(atencion_id)
         output = None
-        should_print = self._should_print_immediate_attention(trabajo)
-        try:
-            output = self._render_immediate_attention_pdf(
-                atencion_id,
-                hoja,
-                datos_pdf,
-                should_open=abrir_pdf_final,
-                should_print=should_print,
-                flow_started_at=flow_started_at,
+        modo_gineco = self.db.modo_salida_gineco(atencion_id) if hoja == "GINECOLOGIA" else None
+        if modo_gineco != derivaciones_gineco.SOLO_ENVIAR:
+            should_print = self._should_print_immediate_attention(trabajo)
+            if modo_gineco in (derivaciones_gineco.SOLO_IMPRIMIR, derivaciones_gineco.ENVIAR_E_IMPRIMIR):
+                should_print = trabajo.get("impresion_estado") != "ENVIADO_A_IMPRESORA"
+            try:
+                output = self._render_immediate_attention_pdf(
+                    atencion_id,
+                    hoja,
+                    datos_pdf,
+                    should_open=abrir_pdf_final,
+                    should_print=should_print,
+                    flow_started_at=flow_started_at,
+                )
+            except Exception as exc:
+                errores["PDF"] = str(exc)
+                APP_LOG.exception("PDF_RENDER_ERROR attention_id=%s", atencion_id)
+                self._actualizar_trabajo_salida_seguro(
+                    atencion_id, "pdf", "FALLIDO", error=str(exc)
+                )
+
+            print_error = self._procesar_impresion_salida(
+                atencion_id, output, flow_started_at
             )
-            opened = self._open_immediate_attention_pdf(output)
+            if print_error:
+                errores["Impresión"] = print_error
+
+        if output:
+            # ShellExecute may wait for a cold PDF viewer. Send the print job
+            # first so neither the viewer nor Excel delays the printer.
+            try:
+                opened = self._open_immediate_attention_pdf(output)
+            except Exception:
+                opened = False
+                APP_LOG.exception("PDF_OPEN_ERROR attention_id=%s", atencion_id)
             self._post_to_ui(
                 lambda result=output, was_opened=opened:
                 self._apply_immediate_pdf_open_result(result, was_opened)
             )
-        except Exception as exc:
-            errores["PDF"] = str(exc)
-            APP_LOG.exception("PDF_RENDER_ERROR attention_id=%s", atencion_id)
-            self._actualizar_trabajo_salida_seguro(
-                atencion_id, "pdf", "FALLIDO", error=str(exc)
-            )
-
-        print_error = self._procesar_impresion_salida(
-            atencion_id, output, flow_started_at
-        )
-        if print_error:
-            errores["Impresión"] = print_error
-
-        if output:
             programar_limpieza_pdf_temporal(output.pdf_path, espera_segundos=90)
 
         excel_error = self._procesar_excel_salida(
@@ -11874,6 +13026,7 @@ class App:
             "errores": errores,
             "trabajo": trabajo,
             "output_created": bool(output),
+            "derivada": derivaciones_gineco.requiere_envio(modo_gineco),
         }
         APP_LOG.info(
             "PDF_OUTPUT_JOB_DONE attention_id=%s elapsed_ms=%.1f thread=%s",
@@ -11908,7 +13061,10 @@ class App:
             self._dialogo_salida_pendiente(atencion_id, None, errores)
         elif trabajo.get("excel_estado") == "COMPLETADO":
             self.db.notify_detail_sheet_generated(atencion_id)
-            if trabajo.get("impresion_estado") == "ENVIADO_A_IMPRESORA":
+            if resultado.get("derivada"):
+                self._notify_embedded_visual_event("pdf_complete")
+                self.set_status(f"Atención #{atencion_id} registrada para Ginecología.", "ok")
+            elif trabajo.get("impresion_estado") == "ENVIADO_A_IMPRESORA":
                 self.set_status("Hoja enviada a la impresora correctamente.", "ok")
             else:
                 self.set_status(
@@ -12078,7 +13234,77 @@ class App:
         tree.bind("<Double-1>", lambda _event: reintentar_seleccion())
         cargar()
 
+    def _begin_sheet_operational_validation(self):
+        runtime = getattr(self.db, "_runtime", None)
+        if runtime is None:
+            return False
+        if getattr(self, "_sheet_validation_running", False):
+            return True
+        if getattr(self, "_sheet_validation_ready", False):
+            self._sheet_validation_ready = False
+            return False
+        self._sheet_validation_running = True
+
+        def fetch():
+            if not runtime.offline:
+                runtime.refresh_operational_state(force_remote=True)
+            runtime.require_write()
+            return runtime.state()
+
+        def finish(state):
+            from admission_sheet_state import SheetOperationalError, validate_sheet_snapshot_identity
+
+            self._sheet_validation_running = False
+            try:
+                validate_sheet_snapshot_identity(state, runtime.state())
+            except SheetOperationalError as exc:
+                fail(exc)
+                return
+            self.apply_operational_snapshot(state)
+            self._sheet_validation_ready = True
+            self.generar_pdf()
+
+        def fail(exc):
+            self._sheet_validation_running = False
+            self.boton_generar_pdf.config(state=tk.NORMAL)
+            APP_LOG.warning(
+                "OPERATIONAL_VALIDATION decision=BLOCK reason=%s",
+                getattr(exc, "code", type(exc).__name__),
+            )
+            self.set_status("No se pudo validar la sesión operacional; no se guardó la atención.", "warning")
+
+        self._ejecutar_en_segundo_plano(
+            "Verificando turno central...", fetch, al_terminar=finish, al_error=fail,
+        )
+        return True
+
+    def _generation_turn_config(self):
+        from admission_sheet_state import SheetOperationalError, confirmed_turn_config
+
+        if not callable(getattr(self.db, "get_operational_station_snapshot", None)):
+            return cargar_turno_config()
+        snapshot = self._snapshot_operacional_integrado()
+        try:
+            config = confirmed_turn_config(snapshot)
+        except SheetOperationalError as exc:
+            APP_LOG.warning("OPERATIONAL_VALIDATION decision=BLOCK reason=%s", exc.code)
+            raise
+        self.apply_operational_snapshot(snapshot)
+        APP_LOG.info(
+            "OPERATIONAL_VALIDATION source=%s turn=%s generation=%s "
+            "representative_id=%s role=%s decision=ALLOW reason=CONFIRMED_SNAPSHOT",
+            snapshot.get("operational_source_id"), snapshot.get("turn_id"),
+            snapshot.get("generation"), snapshot.get("active_user_id"), snapshot.get("role"),
+        )
+        return config
+
     def generar_pdf(self):
+        from admission_registration_confirmation import (
+            needs_registration_confirmation,
+            registration_confirmation,
+            registration_warnings,
+        )
+
         salida_iniciada = False
         flow_started_at = _time.perf_counter()
         self._notify_embedded_visual_event("before_pdf")
@@ -12111,7 +13337,9 @@ class App:
 
             datos['Aseguradora (ARS)'] = ars_canon
 
-            turno_cfg = cargar_turno_config()
+            if self._begin_sheet_operational_validation():
+                return
+            turno_cfg = self._generation_turn_config()
             if not turno_cfg:
                 self.set_status("Debe abrir el turno operativo actual", "warning")
                 messagebox.showwarning(
@@ -12121,7 +13349,8 @@ class App:
                 )
                 self._dialogo_turno()
                 return
-            if not self._turno_pertenece_a_sesion(turno_cfg):
+            if (not callable(getattr(self.db, "get_operational_station_snapshot", None))
+                    and not self._turno_pertenece_a_sesion(turno_cfg)):
                 self.set_status("El turno pertenece a otro usuario", "warning")
                 self._asegurar_turno_de_sesion()
                 return
@@ -12138,28 +13367,26 @@ class App:
                     return
                 datos.update(reingreso)
 
-            if datos.get("EsReingreso"):
-                msg = (
-                    "Se registrará un reingreso autorizado y se conservará la referencia "
-                    f"a la atención #{datos.get('AtencionOrigenId')}.\n\n¿Desea continuar?"
-                )
-            elif es_sin_seguro:
-                msg = (
-                    "Este paciente será registrado como SIN SEGURO.\n\n"
-                    "Se guardará en el historial sin seguro, se agregará al Excel "
-                    "y quedará disponible para facturación."
-                )
-            else:
-                msg = "¿Guardar esta atención y actualizar el listado?"
+            avisos = registration_warnings(
+                self.app_settings, datos.get("NSS") or "",
+                newborn=nombre_tiene_prefijo_rn(datos.get("Nombre")),
+            ) if es_sin_seguro else []
+            msg = registration_confirmation(datos, uninsured=es_sin_seguro, warnings=avisos)
 
-            if bool(self.app_settings.get("validation_confirm_before_generate", True)):
+            modo_gineco = derivaciones_gineco.modo_efectivo(self.app_settings)
+            if hoja == "GINECOLOGIA" and derivaciones_gineco.requiere_envio(modo_gineco):
+                msg += "\n\nLa atención se enviará a Ginecología."
+                if not derivaciones_gineco.habilitada():
+                    msg += " El envío quedará pendiente hasta vincular esta estación."
+            if needs_registration_confirmation(
+                self.app_settings, uninsured=es_sin_seguro, warnings=avisos
+            ):
                 if not messagebox.askyesno("Confirmación", msg):
                     return
 
             datos_db = dict(datos)
-            if nombre_tiene_prefijo_rn(datos_db.get("Nombre", "")):
-                if bool(self.app_settings.get("rn_strip_db", True)):
-                    datos_db["Nombre"] = limpiar_nombre_rn_para_db(datos_db.get("Nombre", ""))
+            if hoja == "GINECOLOGIA":
+                datos_db[derivaciones_gineco.PREFERENCIA] = modo_gineco
 
             self.set_status("Guardando atención en la base de datos...", "process")
             save_started = _time.perf_counter()
@@ -12219,7 +13446,8 @@ class App:
             self.set_status(f"Error: {str(e)}", "error")
             messagebox.showerror("Error", str(e))
         finally:
-            if not salida_iniciada and not self._final_revalidation_in_progress:
+            if (not salida_iniciada and not self._final_revalidation_in_progress
+                    and not getattr(self, "_sheet_validation_running", False)):
                 self.boton_generar_pdf.config(state=tk.NORMAL)
 
     # ─── HISTORIALES ───────────────────────────────────────────────────────
@@ -12227,6 +13455,9 @@ class App:
         win = self._crear_toplevel_estable("Historial de Atenciones", "1160x720", "historial_win")
         if win is None:
             return
+        import admission_history_layout as history_layout
+
+        history_layout.fit_history_dialog(win)
         pal = self._paleta_visual_actual()
 
         # FASE 3: Constante para el caché del menú
@@ -12250,14 +13481,23 @@ class App:
         tb.Label(frm_bus, text="Buscar", font=("Arial", 10, "bold"), foreground=pal["text"], background=pal["card"]).pack(side="left", padx=(0, 8))
         self.var_bus = tk.StringVar()
         ent_bus = tb.Entry(frm_bus, textvariable=self.var_bus, width=44)
-        ent_bus.pack(side="left", ipady=4)
-        win.after(80, lambda: (ent_bus.focus_set(), ent_bus.icursor("end")))
+        ent_bus.setMinimumWidth(130)
+        ent_bus.pack(side="left", fill="x", expand=True, ipady=4)
+        win.after(80, lambda: (win.activateWindow(), ent_bus.focus_set(), ent_bus.icursor("end")))
 
         # El historial abre acotado al turno vigente registrado en la base.
         filtro_rapido_var = tk.StringVar(value="Este turno")
         ars_filtro_var = tk.StringVar(value="(Todas)")
         esp_filtro_var = tk.StringVar(value="(Todas)")
-        fecha_filtro = crear_selector_fecha(frm_bus, width=12)
+        fecha_frame = tb.Frame(cont, padding=6, style="Card.TFrame")
+        fecha_frame.pack(fill="x")
+        tb.Label(fecha_frame, text="Desde").pack(side="left", padx=4)
+        fecha_filtro = crear_selector_fecha(fecha_frame, width=12)
+        fecha_filtro.pack(side="left", padx=4)
+        fecha_hasta_label = tb.Label(fecha_frame, text="Hasta")
+        fecha_hasta_label.pack(side="left", padx=4)
+        fecha_hasta = crear_selector_fecha(fecha_frame, width=12)
+        fecha_hasta.pack(side="left", padx=4)
 
         tb.Label(frm_bus, text="Filtro", font=("Arial", 10, "bold"), foreground=pal["text"], background=pal["card"]).pack(side="left", padx=(10, 4))
 
@@ -12267,7 +13507,7 @@ class App:
             textvariable=filtro_label_var,
             relief="solid",
             bd=1,
-            width=24,
+            width=18,
             anchor="w",
             bg=pal["entry"],
             fg=pal["text"],
@@ -12335,11 +13575,6 @@ class App:
         win._admission_theme_refresh = _refresh_history_theme
         _refresh_history_theme()
 
-        try:
-            fecha_filtro.pack_forget()
-        except Exception:
-            pass
-
         turno_info_var = tk.StringVar(value="Turno seleccionado: cargando…")
         resultados_var = tk.StringVar(value="")
         turno_info = tb.Frame(cont, padding=(10, 6), style="Card.TFrame")
@@ -12378,12 +13613,10 @@ class App:
                 filtro_label_var.set(f"{modo}  ▾")
 
         def _actualizar_visibilidad_filtros(*_):
-            try:
-                fecha_filtro.pack_forget()
-            except Exception:
-                pass
-            if filtro_rapido_var.get() == "Por fecha":
-                fecha_filtro.pack(side="left", padx=4)
+            mode = filtro_rapido_var.get()
+            fecha_frame.setVisible(mode in {"Por fecha", "Entre fechas"})
+            fecha_hasta.setVisible(mode == "Entre fechas")
+            fecha_hasta_label.setVisible(mode == "Entre fechas")
             try:
                 _actualizar_texto_boton_filtro()
                 _resolver_turno_historial()
@@ -12409,6 +13642,11 @@ class App:
                 esp_filtro_var.set("(Todas)")
             _actualizar_visibilidad_filtros()
             _programar_busqueda_filtro()
+
+        def _seleccionar_ayer():
+            ayer = datetime.now().date() - timedelta(days=1)
+            fecha_filtro.insert(0, ayer.strftime("%d/%m/%Y"))
+            _seleccionar_filtro_simple("Por fecha")
 
         def _seleccionar_ars_filtro(valor):
             filtro_rapido_var.set("Por ARS")
@@ -12445,6 +13683,7 @@ class App:
                 filtro_menu.add_separator()
                 filtro_menu.add_command(label="Todos", command=lambda: _seleccionar_filtro_simple("Todos"))
                 filtro_menu.add_command(label="Hoy", command=lambda: _seleccionar_filtro_simple("Hoy"))
+                filtro_menu.add_command(label="Ayer", command=_seleccionar_ayer)
                 filtro_menu.add_command(label="Sin seguro", command=lambda: _seleccionar_filtro_simple("Sin seguro"))
                 filtro_menu.add_separator()
 
@@ -12475,6 +13714,7 @@ class App:
                 filtro_menu.add_cascade(label="Por especialidad", menu=esp_menu)
 
                 filtro_menu.add_command(label="Por fecha", command=lambda: _seleccionar_filtro_simple("Por fecha"))
+                filtro_menu.add_command(label="Entre fechas", command=lambda: _seleccionar_filtro_simple("Entre fechas"))
                 menu_state["last_build"] = ahora
             finally:
                 menu_state["busy"] = False
@@ -12492,6 +13732,7 @@ class App:
 
         cols = ("id", "fecha", "hora", "nombre", "hoja", "ars", "nss", "cedula", "tipo")
         tree = ttk.Treeview(cont, columns=cols, show="headings", height=10, style="Modern.Treeview")
+        tree.setMinimumHeight(history_layout.HISTORY_TABLE_MIN_HEIGHT)
         tree.pack(fill="both", expand=True, pady=(0, 10))
 
         cols_def = [
@@ -12520,6 +13761,7 @@ class App:
             "rows": [],
             "fingerprint": (),
         }
+        billing_rows = {}
 
         def _insertar_mensaje_tabla(mensaje):
             for i in tree.get_children():
@@ -12540,6 +13782,11 @@ class App:
                     deduplicadas.append(fila)
             return deduplicadas
 
+        def continuar_busqueda_pendiente():
+            pending = page_state.pop("pending", None)
+            if pending and win.winfo_exists():
+                win.after(0, lambda: cargar_pagina(reset=True, **pending))
+
         def cargar_pagina(
             reset=False,
             *,
@@ -12552,7 +13799,13 @@ class App:
                     "HISTORY_REFRESH_SKIPPED reason=page_busy source=%s",
                     "cache" if cache_only else "central",
                 )
-                if callable(completion):
+                if reset:
+                    page_state["pending"] = {
+                        "completion": completion,
+                        "cache_only": cache_only,
+                        "show_loading": show_loading,
+                    }
+                elif callable(completion):
                     completion(changed=False)
                 return
             page_state["loading"] = True
@@ -12578,6 +13831,8 @@ class App:
 
             limit = page_state["first_limit"] if reset else page_state["next_limit"]
             fecha_txt = obtener_fecha_selector(fecha_filtro) if filtro_rapido_var.get() == "Por fecha" else None
+            if filtro_rapido_var.get() == "Entre fechas":
+                fecha_txt = (obtener_fecha_selector(fecha_filtro), obtener_fecha_selector(fecha_hasta))
             modo_actual = filtro_rapido_var.get()
             turno_id_seleccionado = _resolver_turno_historial()
 
@@ -12589,13 +13844,14 @@ class App:
                 combined_rows = _deduplicar_filas_historial(combined_rows)
                 new_fingerprint = history_rows_fingerprint(combined_rows)
                 changed = new_fingerprint != page_state["fingerprint"]
-                if reset and changed:
+                if reset and (changed or not filas):
+                    billing_rows.clear()
                     for i in tree.get_children():
                         tree.delete(i)
                 rows_to_insert = filas if (not reset or changed) else ()
                 for f in rows_to_insert:
                     seguro_canon = normalizar_seguro(f.get("ars", ""), f.get("nss", ""))
-                    tree.insert(
+                    item_id = tree.insert(
                         "",
                         "end",
                         values=(
@@ -12610,12 +13866,12 @@ class App:
                             (f.get("tipo_atencion") or "EMERGENCIA")
                         )
                     )
+                    billing_rows[item_id] = dict(f)
                 if selected_attention_id and changed:
                     for item in tree.get_children():
                         values = tree.item(item, "values")
                         if values and str(values[0] or "") == selected_attention_id:
                             tree.selection_set(item)
-                            tree.focus(item)
                             break
                 if changed:
                     try:
@@ -12627,7 +13883,7 @@ class App:
                 page_state["offset"] = len(combined_rows)
                 if len(filas) < limit:
                     page_state["done"] = True
-                if reset and not filas and changed:
+                if reset and not filas:
                     tree.insert("", "end", values=("", "", "", "No se encontraron registros.", "", "", "", "", ""))
                 cantidad = len(combined_rows)
                 resultados_var.set(
@@ -12642,6 +13898,7 @@ class App:
                 )
                 if callable(completion):
                     completion(changed=changed, rows=cantidad)
+                continuar_busqueda_pendiente()
 
             def _error_carga(err):
                 if current_load != page_state["load_id"]:
@@ -12668,7 +13925,11 @@ class App:
                     self.set_status("Error cargando historial.", "error")
                 if callable(completion):
                     completion(changed=False, error=err)
+                continuar_busqueda_pendiente()
 
+            texto_actual = self.var_bus.get().strip()
+            ars_actual = ars_filtro_var.get()
+            especialidad_actual = esp_filtro_var.get()
             def _hacer_carga():
                 if page_state["done"] and not reset:
                     return []
@@ -12683,10 +13944,10 @@ class App:
                     return []
                 method_name = "listar_atenciones_filtradas"
                 method_values = {
-                    "filtro_texto": self.var_bus.get().strip(),
+                    "filtro_texto": texto_actual,
                     "modo": modo_actual,
-                    "ars": ars_filtro_var.get(),
-                    "especialidad": esp_filtro_var.get(),
+                    "ars": ars_actual,
+                    "especialidad": especialidad_actual,
                     "fecha_txt": fecha_txt,
                     "limite": limit,
                     "offset": page_state["offset"],
@@ -12696,11 +13957,14 @@ class App:
                 if modo_actual == "Sin seguro":
                     method_name = "listar_atenciones_sin_seguro"
                     method_values = {
-                        "filtro_texto": self.var_bus.get().strip(),
+                        "filtro_texto": texto_actual,
                         "limite": limit,
                         "offset": page_state["offset"],
                     }
-                if cache_only:
+                retry_gate = getattr(
+                    getattr(self.db, "_runtime", None), "_network_retry_gate", None
+                )
+                if cache_only or not getattr(retry_gate, "ready", True):
                     cache_reader = getattr(self.db, "list_history_cache_local", None)
                     if callable(cache_reader):
                         return cache_reader(method_name, **method_values)
@@ -12714,12 +13978,16 @@ class App:
             )
 
         history_refresh_gate = None
+        manual_search_pending = False
 
         def _start_history_refresh(_reason, done):
+            nonlocal manual_search_pending
+            query_central = manual_search_pending
+            manual_search_pending = False
             cargar_pagina(
                 reset=True,
                 completion=done,
-                cache_only=True,
+                cache_only=not query_central,
                 show_loading=False,
             )
 
@@ -12733,6 +14001,8 @@ class App:
         )
 
         def request_history_refresh(reason="manual", *, immediate=False):
+            nonlocal manual_search_pending
+            manual_search_pending = manual_search_pending or reason == "manual_search"
             return history_refresh_gate.request(reason, immediate=immediate)
 
         self.request_history_refresh = request_history_refresh
@@ -12747,8 +14017,10 @@ class App:
                 pass
 
         try:
-            fecha_filtro.bind("<<DateEntrySelected>>", lambda e: buscar())
-            fecha_filtro.bind("<Return>", lambda e: buscar())
+            fecha_filtro.calendarWidget().clicked.connect(lambda _date: buscar())
+            fecha_filtro.editingFinished.connect(buscar)
+            fecha_hasta.calendarWidget().clicked.connect(lambda _date: buscar())
+            fecha_hasta.editingFinished.connect(buscar)
         except Exception:
             pass
         tree.bind("<MouseWheel>", _al_mover_scroll)
@@ -12781,6 +14053,10 @@ class App:
         tb.Button(frm_btn, text="📄  Abrir hoja", bootstyle=SUCCESS, command=lambda: self.ver_pdf_seleccionado(tree)).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_EDIT_RECORDS):
             tb.Button(frm_btn, text="🖉  Editar atención", bootstyle=SECONDARY, command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar)).pack(side="left", padx=4, ipady=4)
+            tb.Button(
+                frm_btn, text="Reenviar a Ginecología", bootstyle=SECONDARY,
+                command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
+            ).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_VOID_RECORDS):
             tb.Button(frm_btn, text="Anular seleccionado", bootstyle=DANGER, command=lambda: self.eliminar_atencion_seleccionada(tree, reordenar_ids=True, refrescar_callback=buscar)).pack(side="left", padx=4, ipady=4)
         tb.Button(frm_btn, text="🛡  Historial sin seguros", bootstyle=WARNING, command=self.abrir_historial_sin_seguros).pack(side="left", padx=4, ipady=4)
@@ -12848,6 +14124,33 @@ class App:
 
         menu_historial = tk.Menu(win, tearoff=0)
 
+        def enviar_a_facturacion():
+            from billing_history_handoff import history_identity
+
+            selected = tree.selection()
+            row = billing_rows.get(selected[0]) if selected else None
+            if row is None:
+                self._mostrar_dialogo_modal_unico(
+                    "Facturación", "Seleccione una atención del Historial."
+                )
+                return
+            try:
+                identity = history_identity(row)
+            except ValueError as exc:
+                self._mostrar_dialogo_modal_unico("Facturación", str(exc))
+                return
+            self.event_bus.billing_requested.emit(identity)
+            win.destroy()
+
+        if getattr(self.event_bus, "billing_requested", None) is not None:
+            tb.Button(
+                cont, text="Enviar a Facturación", bootstyle=SUCCESS,
+                command=enviar_a_facturacion,
+            ).pack(side="bottom", anchor="e", pady=(0, 8))
+            menu_historial.add_command(
+                label="Enviar a Facturación", command=enviar_a_facturacion
+            )
+
         def _seleccionar_fila_click_derecho(event):
             item = tree.identify_row(event.y)
             if item:
@@ -12880,7 +14183,13 @@ class App:
 
         if self._puede(CAP_EDIT_RECORDS):
             menu_historial.add_command(label="🖉 Editar atención", command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar))
+            menu_historial.add_command(
+                label="Reenviar a Ginecología",
+                command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
+            )
+        if self._puede(CAP_EDIT_PATIENT):
             menu_historial.add_command(label="⚙ Editar datos del paciente", command=_editar_paciente_desde_historial)
+        if self._puede(CAP_EDIT_RECORDS) or self._puede(CAP_EDIT_PATIENT):
             menu_historial.add_separator()
         menu_historial.add_command(label="📄 Abrir hoja", command=lambda: self.ver_pdf_seleccionado(tree))
         if self._puede(CAP_VOID_RECORDS):
@@ -12892,6 +14201,31 @@ class App:
 
         tree.bind("<Button-3>", _mostrar_menu_historial)
         tree.bind("<Double-1>", lambda e: self.ver_pdf_seleccionado(tree))
+
+    def reenviar_ginecologia_seleccionada(self, tree, rows=None):
+        if not self._exigir_permiso(CAP_EDIT_RECORDS, "reenviar a Ginecología"):
+            return
+        selected = tree.selection()
+        row = (rows or {}).get(selected[0]) if selected else None
+        if not selected or (rows is not None and row is None):
+            self._mostrar_dialogo_modal_unico("Ginecología", "Seleccione una atención.")
+            return
+        identity = int(row["id"] if row is not None else tree.item(selected[0], "values")[0])
+        global_id = str((row or {}).get("global_attention_id") or "")
+        preferences = dict(self.app_settings)
+        actor = self._actor_actual()
+
+        def completed(_result):
+            self._mostrar_notificacion("Reenvío a Ginecología pendiente de entrega.")
+
+        self._ejecutar_en_segundo_plano(
+            "Preparando reenvío a Ginecología…",
+            lambda: self.db.reenviar_a_ginecologia(
+                identity, preferencias=preferences, usuario=actor, global_attention_id=global_id,
+            ),
+            al_terminar=completed,
+            al_error=lambda error: self._mostrar_dialogo_modal_unico("Ginecología", str(error)),
+        )
 
     def cargar_tabla(self, tree, filtro):
         for i in tree.get_children():
@@ -12927,7 +14261,7 @@ class App:
             "Hora": atencion["hora"],
             "Nombre": atencion["nombre"],
             "Sexo": atencion.get("sexo", "") or "Femenino",
-            "Edad_num": int(atencion.get("edad_num") or 0),
+            "Edad_num": atencion.get("edad_num"),
             "Unidad": atencion.get("unidad", "Años"),
             "Cédula": atencion.get("cedula", ""),
             "Teléfono": atencion.get("telefono", "") or "",
@@ -12940,7 +14274,10 @@ class App:
 
     def _crear_hoja_temporal_atencion(self, atencion_id, mostrar_error=True):
         """Reconstruye la hoja desde los datos actuales sin usar PDFs archivados."""
-        atencion = self.db.obtener_atencion_por_id(int(atencion_id))
+        leer_atencion = getattr(
+            self.db, "obtener_atencion_documental", self.db.obtener_atencion_por_id
+        )
+        atencion = leer_atencion(int(atencion_id))
         if not atencion:
             if mostrar_error:
                 messagebox.showerror("Historial", "No se encontró la atención seleccionada.")
@@ -12960,12 +14297,18 @@ class App:
         finally:
             programar_limpieza_pdf_temporal(ruta_temporal)
 
-    def _imprimir_hoja_temporal_atencion(self, atencion_id, copias=1, mostrar_error=False):
-        ruta_temporal = self._crear_hoja_temporal_atencion(atencion_id, mostrar_error=mostrar_error)
+    def _imprimir_hoja_temporal_atencion(
+        self, atencion_id, copias=1, mostrar_error=False
+    ):
+        ruta_temporal = self._crear_hoja_temporal_atencion(
+            atencion_id, mostrar_error=mostrar_error
+        )
         if not ruta_temporal:
             return False
         try:
-            return imprimir_pdf(ruta_temporal, copias=copias, mostrar_error=mostrar_error)
+            return imprimir_pdf(
+                ruta_temporal, copias=copias, mostrar_error=mostrar_error, duplex=True
+            )
         finally:
             programar_limpieza_pdf_temporal(ruta_temporal, espera_segundos=90)
 
@@ -13218,6 +14561,7 @@ class App:
         tb.Button(frm_btn, text="📄  Abrir hoja", bootstyle=SUCCESS, command=lambda: self.ver_pdf_seleccionado(tree)).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_EDIT_RECORDS):
             tb.Button(frm_btn, text="🖉  Editar atención", bootstyle=SECONDARY, command=lambda: self._abrir_editor_atencion_desde_tree(tree, cargar)).pack(side="left", padx=4, ipady=4)
+        if self._puede(CAP_EDIT_PATIENT):
             tb.Button(frm_btn, text="⚙ Editar paciente", bootstyle=INFO, command=lambda: self._abrir_edicion_paciente(prefill_identidad=(tree.item(tree.selection()[0], "values")[6] or tree.item(tree.selection()[0], "values")[7]) if tree.selection() else "")).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_VOID_RECORDS):
             tb.Button(frm_btn, text="Anular seleccionado", bootstyle=DANGER, command=lambda: self.eliminar_atencion_seleccionada(tree, reordenar_ids=False, refrescar_callback=cargar)).pack(side="left", padx=4, ipady=4)
@@ -13248,7 +14592,9 @@ class App:
 
         if self._puede(CAP_EDIT_RECORDS):
             menu_sin_seguro.add_command(label="🖉 Editar atención", command=lambda: self._abrir_editor_atencion_desde_tree(tree, cargar))
+        if self._puede(CAP_EDIT_PATIENT):
             menu_sin_seguro.add_command(label="⚙ Editar datos del paciente", command=_editar_paciente_ss)
+        if self._puede(CAP_EDIT_RECORDS) or self._puede(CAP_EDIT_PATIENT):
             menu_sin_seguro.add_separator()
         menu_sin_seguro.add_command(label="📄 Abrir hoja", command=lambda: self.ver_pdf_seleccionado(tree))
         if self._puede(CAP_VOID_RECORDS):
@@ -13363,7 +14709,8 @@ class App:
                 ent = tb.Combobox(form, textvariable=var, state="readonly", values=tipos_atencion)
                 ent.after_idle(lambda ent=ent, v=valor_tipo, tipos=tipos_atencion: ent.current(tipos.index(v)))
             elif kind == "sexo":
-                val_sexo = value if value in ["Masculino", "Femenino"] else "Femenino"
+                # Un registro sin sexo queda vacío hasta que el personal lo elija.
+                val_sexo = value if value in ["Masculino", "Femenino"] else ""
                 var = tk.StringVar(value=val_sexo)
                 ent = tb.Combobox(
                     form,
@@ -13371,11 +14718,12 @@ class App:
                     state="readonly",
                     values=["Femenino", "Masculino"],
                 )
-                ent.after_idle(
-                    lambda ent=ent, v=val_sexo: ent.current(
-                        ["Femenino", "Masculino"].index(v)
+                if val_sexo:
+                    ent.after_idle(
+                        lambda ent=ent, v=val_sexo: ent.current(
+                            ["Femenino", "Masculino"].index(v)
+                        )
                     )
-                )
             else:
                 ent = tb.Entry(form)
                 ent.insert(0, value or "")
@@ -13410,6 +14758,11 @@ class App:
                 campos["Edad"].focus_set()
                 return
 
+            if _get("Sexo") not in ("Masculino", "Femenino"):
+                messagebox.showerror("Validación", "Seleccione el sexo del paciente.")
+                campos["Sexo"].focus_set()
+                return
+
             hoja = _get("Hoja").upper().strip()
             # FASE 11: La hoja no puede quedar vacía
             if not hoja or hoja not in ["GENERAL", "PEDIATRIA", "GINECOLOGIA"]:
@@ -13438,7 +14791,7 @@ class App:
 
             nuevos = {
                 "Nombre": _get("Nombre"),
-                "Sexo": _get("Sexo") or "Femenino",
+                "Sexo": _get("Sexo"),
                 "Fecha": _get("Fecha"),
                 "Hora": _get("Hora"),
                 "Hoja": hoja,
@@ -13451,6 +14804,8 @@ class App:
                 "Teléfono": tel,
                 "Dirección": _get("Dirección"),
                 "Nacionalidad": _get("Nacionalidad"),
+                derivaciones_gineco.PREFERENCIA: derivaciones_gineco.modo_configurado(self.app_settings),
+                derivaciones_gineco.PREFERENCIA_ENVIO: derivaciones_gineco.envio_activo(self.app_settings),
             }
 
             motivo_rectificacion = simpledialog.askstring(
@@ -13550,7 +14905,7 @@ class App:
         """
         Ventana independiente y ligera para editar pacientes.
         """
-        if not self._exigir_permiso(CAP_EDIT_RECORDS, "modificar los datos de un paciente"):
+        if not self._exigir_permiso(CAP_EDIT_PATIENT, "modificar los datos de un paciente"):
             return
         win = self._crear_toplevel_estable("Editar paciente", "1160x760", "edicion_paciente_win")
         if win is None:
@@ -13686,10 +15041,22 @@ class App:
             justify="left"
         ).grid(row=row_base + len(filas), column=0, columnspan=4, sticky="w", padx=5, pady=(8, 0))
 
+        receipt_editor = getattr(self.db, "abrir_recibo_ultima_edicion_paciente", None)
+        receipt_reader = getattr(self.db, "recibos_ultima_edicion_paciente", lambda: [])
+        btn_editar_recibo = tb.Button(
+            patient_card,
+            text="Editar recibo",
+            command=receipt_editor,
+            state=tk.DISABLED,
+        )
+        btn_editar_recibo.grid(row=row_base + len(filas) + 1, column=0, columnspan=4, sticky="w", padx=5, pady=6)
         original_identidad = {"valor": "", "paciente_id": None}
 
         def _llenar_formulario_paciente(data, ident):
-            original_identidad["valor"] = ident
+            btn_editar_recibo.configure(state=tk.DISABLED)
+            original_identidad["valor"] = (
+                f"P:{int(data['paciente_id'])}" if data.get("paciente_id") else ident
+            )
             original_identidad["paciente_id"] = data.get("paciente_id")
             valores = {
                 "Nombre": data.get("nombre", ""),
@@ -13741,6 +15108,7 @@ class App:
                         resultados_tree.insert(
                             "",
                             "end",
+                            iid=f"P:{int(r['paciente_id'])}",
                             values=(
                                 r.get("id", ""),
                                 r.get("fecha", ""),
@@ -13752,11 +15120,12 @@ class App:
                         )
 
                     primero = resultados[0]
-                    ident_carga = (
-                        f"A:{primero.get('id')}" if primero.get("id")
-                        else str(primero.get("nss") or primero.get("cedula") or ident)
-                    )
-                    _llenar_formulario_paciente(primero, ident_carga)
+                    ident_carga = f"P:{int(primero['paciente_id'])}"
+                    ficha_actual = self.db.buscar_paciente_para_edicion(ident_carga)
+                    if not ficha_actual:
+                        estado_var.set("La ficha del paciente ya no está disponible. Vuelva a buscar.")
+                        return
+                    _llenar_formulario_paciente(ficha_actual, ident_carga)
                     estado_var.set(f"{len(resultados)} coincidencia(s). Seleccione una fila para cargar otra.")
                 except Exception as e:
                     estado_var.set("Error al buscar paciente.")
@@ -13771,8 +15140,9 @@ class App:
             sel = resultados_tree.selection()
             if not sel:
                 return
-            vals = resultados_tree.item(sel[0], "values")
-            ident = f"A:{vals[0]}" if vals[0] else (vals[3] or vals[4])
+            ident = str(sel[0])
+            if not ident.startswith("P:"):
+                return
             data = self.db.buscar_paciente_para_edicion(str(ident))
             if data:
                 _llenar_formulario_paciente(data, str(ident))
@@ -13887,22 +15257,11 @@ class App:
                 return
 
             try:
-                alcance = messagebox.askyesnocancel(
-                    "Alcance de la modificación",
-                    "¿Desea actualizar también la ficha actual del paciente?\n\n"
-                    "Sí: esta atención y la ficha actual\n"
-                    "No: solamente esta atención\n"
-                    "Cancelar: no guardar",
-                    parent=win,
-                )
-                if alcance is None:
-                    return
-                actualizar_ficha = alcance is True
                 snapshot_paciente = self.db.buscar_paciente_para_edicion(original_identidad["valor"])
                 at_count, pac_count = self.db.actualizar_datos_paciente_por_identidad(
                     original_identidad["valor"],
                     nuevos,
-                    actualizar_ficha=actualizar_ficha,
+                    actualizar_ficha=True,
                 )
 
                 def _undo_edit_paciente():
@@ -13919,14 +15278,14 @@ class App:
                         "Aseguradora (ARS)": snapshot_paciente.get("ars", ""),
                     }
                     ident_undo = (
-                        snapshot_paciente.get("nss")
-                        or snapshot_paciente.get("cedula")
-                        or f"A:{snapshot_paciente.get('id')}"
+                        f"P:{snapshot_paciente.get('paciente_id')}"
+                        if snapshot_paciente.get("paciente_id")
+                        else f"A:{snapshot_paciente.get('id')}"
                     )
                     self.db.actualizar_datos_paciente_por_identidad(
                         str(ident_undo),
                         anteriores,
-                        actualizar_ficha=actualizar_ficha,
+                        actualizar_ficha=True,
                     )
                     self._reconstruir_excel_si_necesario("deshacer edición paciente", antes=nuevos, despues=anteriores, forzar=False)
                     self._invalidar_caches_datos()
@@ -13940,10 +15299,22 @@ class App:
                 self._ars_catalogo = self._obtener_catalogo_ars()
                 self._refrescar_resumen_en_vivo()
 
-                estado_var.set(f"Guardado: {at_count} atención(es) y {pac_count} ficha(s) actualizada(s).")
+                estado_var.set(
+                    f"Guardado: {pac_count} ficha(s) actualizada(s); "
+                    f"{at_count} atención(es) modificada(s)."
+                )
                 self.set_status("Datos del paciente actualizados", "ok")
                 self._mostrar_notificacion("Datos del paciente actualizados. Ctrl+Z para deshacer.", on_undo=_undo_edit_paciente, autohide_ms=5000)
-                messagebox.showinfo("Guardado", "Datos actualizados correctamente. No se generó una hoja nueva.")
+                linked_receipts = receipt_reader()
+                btn_editar_recibo.configure(
+                    state=tk.NORMAL if linked_receipts else tk.DISABLED
+                )
+                receipt_notice = (
+                    "\nEl paciente ya tiene recibo(s). Usa «Editar recibo» para revisar su ARS."
+                    if linked_receipts
+                    else ""
+                )
+                messagebox.showinfo("Guardado", "Datos actualizados correctamente. No se generó una hoja nueva." + receipt_notice)
             except PermissionError:
                 messagebox.showwarning(
                     "Excel abierto",
@@ -14142,10 +15513,7 @@ class App:
             except Exception:
                 pass
 
-        try:
-            ent_buscar.focus_set()
-        except Exception:
-            pass
+        win.after(80, ent_buscar.focus_set)
 
     def _abrir_configuracion_interna(self, prefill_identidad=None):
         if not self._exigir_permiso(CAP_INTERNAL_CONFIG, "abrir la configuración interna"):
@@ -14242,6 +15610,7 @@ class App:
                 ent_nueva = tb.Entry(tab_ars, textvariable=ars_nueva_var)
                 ent_nueva.grid(row=3, column=1, sticky="ew", padx=5, pady=(0, 6), ipady=4)
 
+                ars_originales = {}
                 def cargar_ars():
                     for i in tree_ars.get_children():
                         tree_ars.delete(i)
@@ -14258,8 +15627,12 @@ class App:
                             return
                         rows, catalogo = resultado
                         tree_ars.delete(*tree_ars.get_children())
+                        ars_originales.clear()
                         for ars, cantidad in rows:
-                            tree_ars.insert("", "end", values=(seguro_para_mostrar(ars), cantidad))
+                            item = tree_ars.insert(
+                                "", "end", values=(seguro_para_mostrar(ars), cantidad)
+                            )
+                            ars_originales[item] = ars
                         self._ars_catalogo = catalogo
                         self._invalidar_cache_ars()
                         info_ars.set("Seleccione una ARS para corregirla o use las acciones de limpieza.")
@@ -14280,7 +15653,7 @@ class App:
                     if not sel:
                         return
                     vals = tree_ars.item(sel[0], "values")
-                    ars_actual_var.set(vals[0])
+                    ars_actual_var.set(ars_originales.get(sel[0], vals[0]))
 
                 def reemplazar_ars():
                     actual = ars_actual_var.get().strip()
@@ -14337,26 +15710,55 @@ class App:
 
                 menu_ars = tk.Menu(win, tearoff=0)
                 menu_ars.add_command(label="✏ Cargar para reemplazar", command=seleccionar_ars)
+                ars_delete_state = {"busy": False}
                 def eliminar_ars_sel():
+                    if ars_delete_state["busy"]:
+                        return
                     sel = tree_ars.selection()
                     if not sel:
                         messagebox.showwarning("ARS", "Seleccione una ARS para eliminar."); return
-                    actual = tree_ars.item(sel[0], "values")[0]
+                    actual = ars_originales.get(sel[0], tree_ars.item(sel[0], "values")[0])
                     if not messagebox.askyesno(
                         "Eliminar ARS",
                         f"¿Convertir las fichas actuales de '{actual}' a SIN SEGURO?\n\n"
                         "Las atenciones históricas no se modificarán.",
                     ):
                         return
-                    total = self.db.eliminar_ars_global(actual)
-                    self.security.audit(
-                        "ARS_CURRENT_RECORDS_REMOVED",
-                        actor=self._admin_authorized_actor or self._actor_actual(),
-                        success=True,
-                        detail=f"ars={actual}; fichas={total}",
+                    ars_delete_state["busy"] = True
+                    info_ars.set("Eliminando ARS de las fichas actuales…")
+                    actor = self._admin_authorized_actor or self._actor_actual()
+
+                    def operation():
+                        total = self.db.eliminar_ars_global(actual)
+                        self.security.audit(
+                            "ARS_CURRENT_RECORDS_REMOVED",
+                            actor=actor,
+                            success=True,
+                            detail=f"ars={actual}; fichas={total}",
+                        )
+                        return total
+
+                    def completed(total):
+                        ars_delete_state["busy"] = False
+                        if win.winfo_exists():
+                            cargar_ars()
+                            self._actualizar_resumen_turno_panel()
+                            messagebox.showinfo(
+                                "ARS", f"Fichas actuales actualizadas: {total}"
+                            )
+
+                    def failed(error):
+                        ars_delete_state["busy"] = False
+                        if win.winfo_exists():
+                            info_ars.set("No se completó el cambio de ARS.")
+                            messagebox.showerror("ARS", str(error))
+
+                    self._ejecutar_en_segundo_plano(
+                        "Eliminando ARS…",
+                        operation,
+                        al_terminar=completed,
+                        al_error=failed,
                     )
-                    cargar_ars(); self._actualizar_resumen_turno_panel()
-                    messagebox.showinfo("ARS", f"Registros convertidos a SIN SEGURO: {total}")
                 menu_ars.add_command(label="🗑 Eliminar ARS (pasar a SIN SEGURO)", command=eliminar_ars_sel)
                 def mostrar_menu_ars(event):
                     item = tree_ars.identify_row(event.y)
@@ -14903,7 +16305,7 @@ class App:
                 tab_usuarios.rowconfigure(1, weight=1)
 
                 usuarios_estado = tk.StringVar(
-                    value="Cargando usuarios activos del sistema…"
+                    value=""
                 )
                 tb.Label(
                     tab_usuarios,
@@ -15235,6 +16637,12 @@ class App:
                         and str(representante.username or "").casefold()
                         == str(actual.get("username") or "").casefold()
                     )
+                    if sin_conexion_representantes():
+                        seleccion_var.set(
+                            "La corrección del representante requiere conexión central."
+                        )
+                        corregir_turno_btn.configure(state="disabled")
+                        return
                     if not es_admin:
                         seleccion_var.set(
                             "Solo un Administrador puede corregir el representante del turno."
@@ -15285,6 +16693,15 @@ class App:
                         )
                     actualizar_seleccion()
 
+                def sin_conexion_representantes():
+                    runtime = getattr(self.db, "_runtime", None)
+                    if runtime is not None:
+                        return bool(runtime.offline)
+                    return (
+                        os.environ.get("HOSPITAL_OFFLINE", "").strip().casefold()
+                        in {"1", "true", "yes", "si", "sí", "on"}
+                    )
+
                 def cargar_usuarios():
                     if rep_load_state["in_flight"]:
                         APP_LOG.info(
@@ -15321,6 +16738,17 @@ class App:
                         self.main_app_gateway, "cached_representatives", None
                     )
                     cached = list(cache_provider() or ()) if callable(cache_provider) else []
+                    if sin_conexion_representantes():
+                        rep_load_state["finished"] = True
+                        rep_load_state["in_flight"] = False
+                        _mostrar_representantes(cached)
+                        usuarios_estado.set(
+                            "Sin conexión central. Se muestran los últimos usuarios consultados."
+                            if cached
+                            else "Sin conexión central. Pulsa Reintentar cuando se restablezca."
+                        )
+                        rep_retry_button.configure(state="normal")
+                        return
                     if cached:
                         APP_LOG.info(
                             "CONFIG_USERS_CACHE_USED count=%s thread=%s",
@@ -15342,11 +16770,7 @@ class App:
                             (_time.perf_counter() - started) * 1000.0,
                             threading.current_thread().name,
                         )
-                        if os.environ.get("HOSPITAL_OFFLINE", "").strip().casefold() in {
-                            "1", "true", "yes", "si", "sí", "on",
-                        }:
-                            if cached:
-                                return cached
+                        if sin_conexion_representantes():
                             raise RuntimeError("Sin conexión para actualizar los usuarios del sistema.")
                         representatives = list(self.main_app_gateway.list_representatives())
                         APP_LOG.info(
@@ -15397,7 +16821,9 @@ class App:
                             exc_info=(type(exc), exc, exc.__traceback__),
                         )
                         usuarios_estado.set(
-                            "No fue posible cargar los usuarios del sistema."
+                            "Sin conexión central. Pulsa Reintentar cuando se restablezca."
+                            if sin_conexion_representantes()
+                            else "No fue posible cargar los usuarios del sistema."
                         )
                         rep_retry_button.configure(state="normal")
 
@@ -15737,6 +17163,9 @@ class App:
                 excel_orientation_var = tk.StringVar(value=pref.get("print_excel_orientation", "Horizontal"))
                 print_behavior_var = tk.StringVar(value=pref.get("print_behavior_hoja", "Imprimir y abrir PDF"))
 
+                gineco_modo_var = tk.StringVar(value=derivaciones_gineco.modo_configurado(pref))
+                gineco_envio_var = tk.BooleanVar(value=derivaciones_gineco.envio_activo(pref))
+
                 confirm_var = tk.BooleanVar(value=bool(pref.get("validation_confirm_before_generate", True)))
                 warn_nss_var = tk.BooleanVar(value=bool(pref.get("validation_warn_nss_incomplete", True)))
                 warn_ars_var = tk.BooleanVar(value=bool(pref.get("validation_warn_ars_sin_seguro", True)))
@@ -15745,10 +17174,7 @@ class App:
                 allow_phone_var = tk.BooleanVar(value=bool(pref.get("validation_allow_missing_phone", False)))
                 warn_dup_var = tk.BooleanVar(value=bool(pref.get("validation_warn_duplicate_turno", True)))
 
-                rn_strip_var = tk.BooleanVar(value=bool(pref.get("rn_strip_db", True)))
-                rn_show_pdf_var = tk.BooleanVar(value=bool(pref.get("rn_show_pdf", True)))
                 rn_warn_var = tk.BooleanVar(value=bool(pref.get("rn_warn", True)))
-                rn_format_var = tk.StringVar(value=pref.get("rn_format_display", "RN- NOMBRE DE LA MADRE"))
 
                 button_size_var = tk.StringVar(value=pref.get("button_size", "Normal"))
                 table_row_height_var = tk.StringVar(value=str(pref.get("table_row_height", 29)))
@@ -15794,6 +17220,33 @@ class App:
                 add_labeled_entry(p_print, 8, "Copias (Excel):", copies_excel_var)
                 add_labeled_combo(p_print, 9, "Orientación Excel:", excel_orientation_var, ["Horizontal", "Vertical"], 18)
 
+                p_gineco = tb.Frame(pref_nb, padding=14, style="Card.TFrame")
+                pref_nb.add(p_gineco, text="Ginecología")
+                p_gineco.columnconfigure(1, weight=1)
+                tb.Checkbutton(
+                    p_gineco, text="Habilitar envío a Ginecología", variable=gineco_envio_var,
+                ).grid(row=0, column=0, columnspan=2, sticky="w", padx=6, pady=6)
+                selector_gineco = add_labeled_combo(
+                    p_gineco, 1, "Al guardar una atención:", gineco_modo_var,
+                    derivaciones_gineco.MODOS, 26,
+                )
+
+                def actualizar_selector_gineco(*_args):
+                    selector_gineco.configure(
+                        state="readonly" if gineco_envio_var.get() else "disabled"
+                    )
+
+                gineco_envio_var.trace_add("write", actualizar_selector_gineco)
+                actualizar_selector_gineco()
+                tb.Label(
+                    p_gineco,
+                    text=(
+                        "Con el envío apagado, las nuevas atenciones se imprimen y los envíos "
+                        "pendientes quedan en pausa. El envío requiere vincular esta estación con Ginecología."
+                    ),
+                    wraplength=440,
+                ).grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=8)
+
                 p_val = tb.Frame(pref_nb, padding=14, style="Card.TFrame")
                 pref_nb.add(p_val, text="Validación")
                 checks_val = [
@@ -15810,10 +17263,9 @@ class App:
 
                 p_rn = tb.Frame(pref_nb, padding=14, style="Card.TFrame")
                 pref_nb.add(p_rn, text="Recién nacido")
-                tb.Checkbutton(p_rn, text="No guardar RN- en la base de datos", variable=rn_strip_var).grid(row=0, column=0, sticky="w", padx=6, pady=6)
-                tb.Checkbutton(p_rn, text="Mostrar RN- solo en el PDF", variable=rn_show_pdf_var).grid(row=1, column=0, sticky="w", padx=6, pady=6)
+                tb.Label(p_rn, text="Historial y PDF: RN- seguido del nombre de la madre.").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+                tb.Label(p_rn, text="Autocompletar utiliza la ficha de la madre.").grid(row=1, column=0, sticky="w", padx=6, pady=6)
                 tb.Checkbutton(p_rn, text="Mostrar aviso cuando el nombre tenga RN-", variable=rn_warn_var).grid(row=2, column=0, sticky="w", padx=6, pady=6)
-                add_labeled_combo(p_rn, 3, "Formato visual:", rn_format_var, ["RN- NOMBRE DE LA MADRE", "RN DE NOMBRE DE LA MADRE", "RECIÉN NACIDO DE NOMBRE"], 32)
 
                 p_visual = tb.Frame(pref_nb, padding=14, style="Card.TFrame")
                 pref_nb.add(p_visual, text="Visual")
@@ -15893,6 +17345,8 @@ class App:
                         "print_pdf_orientation": pdf_orientation_var.get(),
                         "print_excel_orientation": excel_orientation_var.get(),
                         "print_behavior_hoja": print_behavior_var.get(),
+                        derivaciones_gineco.PREFERENCIA: gineco_modo_var.get(),
+                        derivaciones_gineco.PREFERENCIA_ENVIO: bool(gineco_envio_var.get()),
 
                         "validation_confirm_before_generate": bool(confirm_var.get()),
                         "validation_warn_nss_incomplete": bool(warn_nss_var.get()),
@@ -15902,10 +17356,7 @@ class App:
                         "validation_allow_missing_phone": bool(allow_phone_var.get()),
                         "validation_warn_duplicate_turno": bool(warn_dup_var.get()),
 
-                        "rn_strip_db": bool(rn_strip_var.get()),
-                        "rn_show_pdf": bool(rn_show_pdf_var.get()),
                         "rn_warn": bool(rn_warn_var.get()),
-                        "rn_format_display": rn_format_var.get(),
 
                         "button_size": button_size_var.get(),
                         "table_row_height": _int_pref(table_row_height_var, 29, 20),
@@ -15937,12 +17388,13 @@ class App:
                     if not self._host_theme_controlled:
                         updates["theme"] = theme_var.get()
                         updates["window_size"] = autosize_var.get()
-                    self.app_settings.update(updates)
+                    preferencias_actualizadas = {**self.app_settings, **updates}
 
-                    if not guardar_app_settings(self.app_settings):
+                    if not guardar_app_settings(preferencias_actualizadas):
                         messagebox.showwarning("Preferencias", "No se pudieron guardar las preferencias en disco.")
                         return
 
+                    self.app_settings.update(updates)
                     self._aplicar_preferencias_en_vivo(win)
                     self._actualizar_resumen_turno_panel()
                     pref_estado_var.set("Preferencias guardadas y aplicadas.")
@@ -16098,6 +17550,7 @@ class App:
         except Exception:
             pass
         allowed, _reason_code, _message = self.can_change_admission_turn()
+        App._refresh_turn_change_button(self, allowed)
         try:
             self.change_turn_menu_action.setEnabled(bool(allowed))
         except Exception:
@@ -16125,6 +17578,11 @@ class App:
         except Exception:
             pass
 
+    def _refresh_turn_change_button(self, allowed):
+        button = getattr(self, "boton_cambiar_turno", None)
+        if button is not None:
+            button.configure(state="normal" if allowed else "disabled")
+
     def can_change_admission_turn(self, *, allow_open_dialog=False):
         if (
             (self._turn_change_in_progress and not allow_open_dialog)
@@ -16145,7 +17603,8 @@ class App:
                 "Se requiere conexión central para cambiar el turno.",
             )
         snapshot = dict(runtime.state() or {})
-        if not bool(snapshot.get("can_change_turn")):
+        policy_allowed = bool(runtime.can_change_admission_turn())
+        if not policy_allowed:
             is_primary = str(snapshot.get("role") or "").upper() == "PRIMARY"
             return (
                 False,
@@ -16175,7 +17634,15 @@ class App:
     def request_change_admission_turn(self, *_):
         """Canonical entry point used by the button, menu and F5."""
         if self._turn_change_in_progress:
-            return "break"
+            dialog = getattr(self, "turno_win", None)
+            if self._turn_change_committing or self._ventana_activa(dialog):
+                if self._ventana_activa(dialog):
+                    self._enfocar_ventana(dialog)
+                return "break"
+            # No dialog and no commit: the flag outlived its dialog.  Before,
+            # every later click returned here silently ("no permite").
+            APP_LOG.warning("TURN_CHANGE_STALE_FLAG_RELEASED")
+            self._turn_change_in_progress = False
         allowed, _reason_code, reason = self.can_change_admission_turn()
         if not allowed:
             messagebox.showwarning("Cambiar turno", reason, parent=self.root)
@@ -16228,10 +17695,22 @@ class App:
         snapshot = self._snapshot_operacional_integrado()
         if str(snapshot.get("role") or "").strip().upper() == "SECONDARY":
             self.apply_operational_snapshot(snapshot)
+            requested = bool(getattr(self, "_turn_change_in_progress", False))
             self._turn_change_in_progress = False
+            if not requested:
+                return
+            # The operator pressed «Cambiar turno»: leaving the button
+            # disabled here made every later attempt look dead.
+            self._set_turn_change_controls_enabled(True)
+            messagebox.showwarning(
+                "Cambiar turno",
+                "Esta estación quedó como SECUNDARIA. Solo la estación "
+                "PRIMARY activa puede cambiar el turno.",
+                parent=self.root,
+            )
             return
 
-        win = self._crear_toplevel_estable("Configurar turno", "680x460", "turno_win")
+        win = self._crear_toplevel_estable("Configurar turno", "680x510", "turno_win")
         if win is None:
             self._turn_change_in_progress = False
             self._set_turn_change_controls_enabled(True)
@@ -16240,11 +17719,18 @@ class App:
         def release_turn_action(event=None):
             if event is not None and getattr(event, "widget", None) is not win:
                 return
+            if aplicando.active:
+                # The commit is still running; aplicar_una_vez releases the
+                # turn action when it ends so a second change cannot start.
+                return
             self._turn_change_in_progress = False
             self._turn_change_committing = False
             self._set_turn_change_controls_enabled(True)
 
         win.bind("<Destroy>", release_turn_action, add="+")
+        from admission_history_layout import bind_dialog_close
+
+        bind_dialog_close(win, release_turn_action)
 
         self._bind_esc_cerrar(win)
 
@@ -16261,11 +17747,12 @@ class App:
             getattr(self.session_context, "display_name", "")
             or getattr(self.session_context, "username", "")
         )
-        subtitulo_turno = (
-            "Confirma el horario. El usuario autenticado asumirá el nuevo turno."
-            if relevo_formal
-            else "Selecciona el horario. El representante operacional actual se conserva."
+        subtitulo_turno = "Selecciona la operación y confirma el horario del turno."
+        administrative_var = tk.BooleanVar(value=False)
+        responsable_var = tk.StringVar(
+            value=usuario_autenticado if relevo_formal else "Relevo no disponible"
         )
+        operacion_detalle_var = tk.StringVar(value="")
         self._crear_header_ventana(
             cont,
             "Configurar turno",
@@ -16291,20 +17778,15 @@ class App:
         ).pack(anchor="w")
         tb.Label(
             rep_box,
-            text=(usuario_autenticado if relevo_formal else usuario_sesion)
-            or "Representante no configurado",
+            textvariable=responsable_var,
             font=("Arial", 13, "bold"),
             foreground="#FFFFFF",
             background="#0E1B2B",
         ).pack(anchor="w", pady=(3, 2))
         tb.Label(
             rep_box,
-            text=(
-                "Relevo formal: al confirmar, este usuario será el responsable del "
-                "nuevo turno y se cerrará la sesión secundaria del responsable saliente."
-                if relevo_formal
-                else "El cambio de horario no modifica al representante operacional actual."
-            ),
+            textvariable=operacion_detalle_var,
+            height=3,
             wraplength=560,
             justify="left",
             foreground="#BDD6F4",
@@ -16366,11 +17848,27 @@ class App:
             return mapa.get(texto_combo, "8AM_8AM")
 
         def actualizar_vista_previa():
+            correccion = bool(administrative_var.get())
+            responsable_var.set(
+                usuario_sesion if correccion else (
+                    usuario_autenticado if relevo_formal else "Relevo no disponible"
+                )
+            )
+            operacion_detalle_var.set(
+                "Corregir horario: conserva el turno, su inicio y todos sus pacientes. "
+                "El representante y el equipo principal no cambian."
+                if correccion else
+                "Relevo formal: el usuario autenticado recibirá el nuevo turno. "
+                "Debe ser diferente del representante actual."
+            )
             turno_codigo = normalizar_turno_desde_combo(combo_turno.get())
             datos_turno = obtener_datos_turno_visual(fecha_base, turno_codigo)
             vista_turno_var.set(datos_turno["turno_label"])
             vista_fecha_var.set(datos_turno["fecha_label"])
-            vista_inicio_real_var.set(datetime.now().strftime("%d/%m/%Y %I:%M %p"))
+            vista_inicio_real_var.set(
+                str(snapshot_turno.get("turn_started_at") or "Se conserva el inicio original")
+                if correccion else datetime.now().strftime("%d/%m/%Y %I:%M %p")
+            )
 
         def refrescar_turnos():
             combo_turno.configure(values=[
@@ -16379,15 +17877,18 @@ class App:
                 "8:00 PM → 8:00 AM",
             ])
             aviso_var.set(
-                (
-                    "El nuevo conteo quedará separado y el usuario autenticado asumirá "
-                    "el nuevo turno. Los tres turnos canónicos están disponibles todos los días."
-                    if relevo_formal
-                    else "El nuevo conteo quedará separado y conservará al representante "
-                    "operacional actual. Los tres turnos canónicos están disponibles todos los días."
-                )
+                "El horario no elige la operación. "
+                "Los tres turnos canónicos están disponibles todos los días."
             )
             actualizar_vista_previa()
+
+        if normalize_role(self.session_context.role) == ROLE_ADMIN:
+            tb.Checkbutton(
+                form_card,
+                text="Corregir horario del turno actual (conservar pacientes)",
+                variable=administrative_var,
+                command=actualizar_vista_previa,
+            ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 8))
 
         combo_turno.bind("<<ComboboxSelected>>", lambda e: actualizar_vista_previa())
         refrescar_turnos()
@@ -16419,9 +17920,7 @@ class App:
                 "inicio_real": format_datetime_local(momento_cambio),
                 "inicio_real_dt": momento_cambio,
             }
-            administrative_override = not turno_config_es_vigente(
-                candidato, momento=momento_cambio
-            )
+            administrative_override = bool(administrative_var.get())
             relevo_formal_actual = bool(
                 runtime_actual is not None
                 and runtime_actual.is_primary_shift_handover()
@@ -16455,15 +17954,15 @@ class App:
                 if normalize_role(self.session_context.role) != ROLE_ADMIN:
                     messagebox.showwarning(
                         "Cambio de turno",
-                        "Solo un Administrador puede aplicar una corrección de turno fuera de horario.",
+                        "Solo un Administrador puede aplicar una corrección de turno.",
                         parent=win,
                     )
                     return
                 if not messagebox.askyesno(
                     "Corrección administrativa de turno",
-                    "Este turno no coincide con el horario que correspondería "
-                    "automáticamente en este momento.\n\n"
-                    "El representante y PRIMARY no cambiarán.\n\n"
+                    "Ha seleccionado una corrección administrativa. "
+                    "Se ajustará únicamente el horario del turno actual.\n\n"
+                    "Se conservarán su inicio, representante y todos sus pacientes.\n\n"
                     "¿Desea aplicarlo como corrección administrativa?",
                     parent=win,
                 ):
@@ -16482,12 +17981,46 @@ class App:
                 candidato["administrative_override"] = True
                 candidato["override_reason"] = override_reason
 
+            outgoing_context = None
+            if not administrative_override:
+                if not turno_saliente:
+                    messagebox.showerror(
+                        "Cambio de turno",
+                        "No se pudo capturar el turno saliente. El relevo no se ejecutó.",
+                        parent=win,
+                    )
+                    return
+                try:
+                    outgoing_context = capture_outgoing_turn_context(
+                        turno_saliente,
+                        snapshot_actual,
+                        momento_cambio,
+                    )
+                except Exception as exc:
+                    APP_LOG.exception(
+                        "TURN_CLOSURE_CONTEXT_CAPTURE_FAILED error_type=%s",
+                        type(exc).__name__,
+                    )
+                    messagebox.showerror(
+                        "Cambio de turno",
+                        "No se pudo fijar la identidad del turno saliente. "
+                        "El relevo no se ejecutó.",
+                        parent=win,
+                    )
+                    return
+
+            # Disk, PostgreSQL and SQLite work runs off the GUI thread: a slow
+            # backup, network or write lock used to freeze every window.
             try:
-                self.db.backup_manager.create(
-                    "cierre_turno",
-                    label=(
-                        f"representante={representante}; "
-                        f"momento={momento_cambio.isoformat(timespec='seconds')}"
+                run_without_freezing(
+                    win,
+                    "Creando respaldo previo al cambio de turno…",
+                    lambda: self.db.backup_manager.create(
+                        "cierre_turno",
+                        label=(
+                            f"representante={representante}; "
+                            f"momento={momento_cambio.isoformat(timespec='seconds')}"
+                        ),
                     ),
                 )
             except Exception as exc:
@@ -16499,54 +18032,103 @@ class App:
                 )
                 return
 
-            transition = self.db.perform_explicit_turn_handoff(
-                shift_metadata=candidato
+            transition = run_without_freezing(
+                win,
+                "Confirmando el cambio de turno con el servidor central…",
+                lambda: self.db.perform_explicit_turn_handoff(
+                    shift_metadata=candidato
+                ),
             )
             committed = bool(getattr(transition, "committed", False))
             if not committed:
                 raise RuntimeError("La transición central no fue confirmada.")
+            aplicando.mark_committed()
             changed_session = getattr(transition, "operational_session", None)
             central_turn_id = int(getattr(changed_session, "turn_id", 0) or 0)
             if central_turn_id <= 0:
                 raise RuntimeError("La transición central no devolvió un turn_id válido.")
             transition_id = str(getattr(transition, "transition_id", "") or "")
             if not transition_id:
-                import uuid
-                transition_id = str(uuid.uuid4())
+                raise RuntimeError(
+                    "La transición central confirmada no devolvió su transition_id."
+                )
 
             # Desde aquí la operación central está confirmada. Ninguna
             # actualización de Excel/PDF/impresión puede convertirla en FAIL.
             post_commit_warnings = []
             turno_cfg_nuevo = None
             nuevo_turno_local_id = None
+            if outgoing_context is not None:
+                try:
+                    outgoing_context = bind_outgoing_turn_transition(
+                        outgoing_context, transition
+                    )
+                except Exception:
+                    post_commit_warnings.append("OUTGOING_CONTEXT")
+                    outgoing_context = None
+                    APP_LOG.exception(
+                        "Turno central confirmado; contexto de cierre pendiente "
+                        "transition=%s turn_id=%s",
+                        transition_id,
+                        central_turn_id,
+                    )
+
+            if turno_saliente and not administrative_override:
+                try:
+                    run_without_freezing(
+                        win,
+                        "Cerrando el turno saliente…",
+                        lambda: self.db.cerrar_turno_existente(
+                            turno_saliente,
+                            momento_cambio,
+                            actor=self.session_context.username,
+                            actor_role=self.session_context.role,
+                            session_id=self.session_context.session_id,
+                        ),
+                    )
+                except Exception:
+                    post_commit_warnings.append("BILLING_SHIFT_CLOSURE")
+                    APP_LOG.exception(
+                        "Turno central confirmado; cierre de Facturación pendiente "
+                        "transition=%s old_turn_id=%s",
+                        transition_id,
+                        getattr(transition, "old_turn_id", None),
+                    )
             try:
+                inicio_espejo = momento_cambio
+                fecha_espejo = fecha_base
+                if administrative_override:
+                    inicio_espejo = changed_session.turn_started_at
+                    if isinstance(inicio_espejo, str):
+                        inicio_espejo = datetime.fromisoformat(inicio_espejo.replace("Z", "+00:00"))
+                    if inicio_espejo.tzinfo is not None:
+                        inicio_espejo = inicio_espejo.astimezone().replace(tzinfo=None)
+                    fecha_espejo = inicio_espejo.date()
                 saved = guardar_turno_config(
                     representante,
                     turno_codigo,
-                    fecha_base,
-                    inicio_real=momento_cambio,
+                    fecha_espejo,
+                    inicio_real=inicio_espejo,
                     administrative_override=administrative_override,
                     override_reason=override_reason,
                 )
                 if not saved:
                     raise RuntimeError("No se pudo guardar el espejo de configuración.")
-                if turno_saliente and not administrative_override:
-                    self.db.cerrar_turno_existente(
-                        turno_saliente,
-                        momento_cambio,
-                        actor=self.session_context.username,
-                        actor_role=self.session_context.role,
-                        session_id=self.session_context.session_id,
-                    )
                 guardar_representante_catalogo(representante, self.db)
-                turno_cfg_nuevo = cargar_turno_config(
-                    permitir_vencido=administrative_override
+                turno_cfg_nuevo = (
+                    self._generation_turn_config()
+                    if runtime_actual is not None and not administrative_override
+                    else cargar_turno_config(permitir_vencido=administrative_override)
                 )
                 if not turno_cfg_nuevo:
                     raise TurnoNoVigenteError("El espejo del turno no quedó disponible.")
-                nuevo_turno_local_id = self.db.obtener_o_crear_turno(
-                    turno_cfg_nuevo,
-                    administrative_override=administrative_override,
+                nuevo_turno_local_id = run_without_freezing(
+                    win,
+                    "Registrando el nuevo turno…",
+                    lambda: self.db.obtener_o_crear_turno(
+                        turno_cfg_nuevo,
+                        administrative_override=administrative_override,
+                    ),
                 )
             except Exception:
                 post_commit_warnings.append("LOCAL_MIRROR")
@@ -16556,6 +18138,12 @@ class App:
                     central_turn_id,
                 )
 
+            try:
+                if not administrative_override:
+                    enqueue_turn_excel_delivery(self, outgoing_context)
+            except Exception:
+                post_commit_warnings.append("EXCEL_PRINT_QUEUE")
+                APP_LOG.exception("Turno confirmado; solicitud de impresión pendiente de registrar")
             try:
                 if turno_cfg_nuevo:
                     enqueue_excel_export_job(
@@ -16595,13 +18183,13 @@ class App:
                 )
             else:
                 try:
-                    if turno_cfg_nuevo:
-                        self.root.after(
-                            0,
-                            lambda saliente=turno_saliente, nuevo=turno_cfg_nuevo, momento=momento_cambio: (
-                                self._run_turn_post_commit_effects(saliente, nuevo, momento)
-                            ),
-                        )
+                    schedule_turn_closure_post_commit(
+                        self.root,
+                        self._run_turn_post_commit_effects,
+                        outgoing_context,
+                        turno_cfg_nuevo,
+                        post_commit_warnings,
+                    )
                 except Exception:
                     post_commit_warnings.append("POST_COMMIT_SCHEDULE")
                     APP_LOG.exception("Turno confirmado; efectos post-commit pendientes")
@@ -16633,7 +18221,8 @@ class App:
                     "Cambio aplicado",
                     (
                         "Corrección administrativa de turno aplicada correctamente.\n\n"
-                        "El representante y PRIMARY se conservaron. No se generó reporte de cierre."
+                        "El turno conserva su inicio y todos sus pacientes. "
+                        "El cierre se generará al realizar el relevo al siguiente usuario."
                         if administrative_override
                         else (
                             "Relevo formal aplicado correctamente.\n\n"
@@ -16651,10 +18240,12 @@ class App:
                 APP_LOG.exception("Turno confirmado; no se pudo mostrar el aviso final")
             return True
 
-        aplicando = {"activo": False}
+        from admission_handoff_ui import HandoffSubmission
+
+        aplicando = HandoffSubmission()
 
         def aplicar_una_vez():
-            if aplicando["activo"]:
+            if aplicando.blocked:
                 return
             allowed, _reason_code, reason = self.can_change_admission_turn(
                 allow_open_dialog=True
@@ -16662,7 +18253,8 @@ class App:
             if not allowed:
                 messagebox.showwarning("Cambiar turno", reason, parent=win)
                 return
-            aplicando["activo"] = True
+            if not aplicando.begin():
+                return
             self._turn_change_committing = True
             aplicar_btn.configure(state="disabled", text="Aplicando cambio...")
             aviso_var.set("Aplicando cambio...")
@@ -16670,24 +18262,33 @@ class App:
                 _aplicar_cambio()
             except Exception as exc:
                 APP_LOG.exception("Falló la transición del turno principal")
-                if win.winfo_exists():
-                    messagebox.showerror(
-                        "No se pudo aplicar",
-                        "El cambio no se confirmó. Revise el error e intente nuevamente.\n\n"
-                        + str(exc),
-                        parent=win,
-                    )
+                messagebox.showerror(
+                    "No se pudo aplicar",
+                    ("El relevo ya se confirmó. Quedó pendiente actualizar la pantalla o el reporte.\n\n"
+                     if aplicando.committed else
+                     "El cambio no se confirmó. Revise el error e intente nuevamente.\n\n")
+                    + str(exc),
+                    parent=win if win.winfo_exists() else self.root,
+                )
             finally:
                 self._turn_change_committing = False
+                retry_allowed = aplicando.finish()
                 if win.winfo_exists():
-                    aplicando["activo"] = False
-                    aplicar_btn.configure(state="normal", text="Aplicar")
+                    aplicar_btn.configure(
+                        state="normal" if retry_allowed else "disabled",
+                        text="Aplicar" if retry_allowed else "Cambio aplicado",
+                    )
+                else:
+                    # The dialog closed while the commit ran: its close
+                    # handler deferred the release to this point.
+                    self._turn_change_in_progress = False
+                    self._set_turn_change_controls_enabled(True)
 
         aplicar_btn = tb.Button(
             form_card, text="Aplicar", bootstyle=SUCCESS, command=aplicar_una_vez
         )
-        aplicar_btn.grid(row=6, column=0, pady=12)
-        tb.Button(form_card, text="Cancelar", bootstyle=SECONDARY, command=win.destroy).grid(row=6, column=1, sticky="w", pady=12)
+        aplicar_btn.grid(row=7, column=0, pady=12)
+        tb.Button(form_card, text="Cancelar", bootstyle=SECONDARY, command=win.destroy).grid(row=7, column=1, sticky="w", pady=12)
 
     def run(self):
         if not self._standalone:

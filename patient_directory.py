@@ -28,6 +28,11 @@ from sqlite_write_coordinator import (
 PATIENT_DIRECTORY_SCHEMA_VERSION = 1
 PATIENT_ENTITY_TYPE = "patient"
 
+
+class PatientDirectoryConflict(RuntimeError):
+    """The patient changed elsewhere or a document belongs to another patient."""
+
+
 POSTGRES_PATIENT_DIRECTORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS admission_patient_directory(
   global_patient_id UUID PRIMARY KEY,
@@ -83,8 +88,6 @@ CREATE TABLE IF NOT EXISTS admission_patient_directory_events(
   payload_json JSONB NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_admission_patient_directory_events_cursor
-  ON admission_patient_directory_events(sequence);
 CREATE INDEX IF NOT EXISTS idx_admission_patient_directory_events_patient
   ON admission_patient_directory_events(global_patient_id,server_revision);
 CREATE TABLE IF NOT EXISTS admission_replication_event_floors(
@@ -183,6 +186,12 @@ class CentralPatientDirectoryRepository:
                     if part.strip()
                 ):
                     con.execute(statement)
+            from event_stream_order import (
+                PATIENT_DIRECTORY_EVENTS,
+                install_commit_ordered_sequences,
+            )
+
+            install_commit_ordered_sequences(con, PATIENT_DIRECTORY_EVENTS)
 
     @staticmethod
     def _payload(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -219,8 +228,16 @@ class CentralPatientDirectoryRepository:
         )
 
     @staticmethod
-    def _insert_event(con: Any, row: Mapping[str, Any], operation: str) -> None:
+    def _insert_event(
+        con: Any,
+        row: Mapping[str, Any],
+        operation: str,
+        *,
+        audit: Mapping[str, Any] | None = None,
+    ) -> None:
         payload = CentralPatientDirectoryRepository._payload(row)
+        if audit:
+            payload["audit"] = dict(audit)
         con.execute(
             """INSERT INTO admission_patient_directory_events(
                    event_uuid,global_patient_id,operation,server_revision,payload_json
@@ -295,6 +312,175 @@ class CentralPatientDirectoryRepository:
                 )
             rows = self._find_by_document(con, nss=normalized)
         return self._payload(rows[0]) if len(rows) == 1 else None
+
+    @staticmethod
+    def _validate_changed_documents(con, patient_id, current, desired):
+        changed = {
+            field: desired[field + "_normalized"]
+            for field in ("cedula", "nss")
+            if desired[field + "_normalized"] != normalize_patient_document(current[field])
+        }
+        if not any(changed.values()):
+            return
+        for document_key in sorted(set(changed.values()) - {""}):
+            con.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                (f"admission-patient-document:{document_key}",),
+            )
+        cedula, nss = changed.get("cedula", ""), changed.get("nss", "")
+        duplicate = con.execute(
+            """SELECT global_patient_id::TEXT
+                 FROM admission_patient_directory
+                WHERE is_deleted=FALSE AND global_patient_id<>%s::UUID
+                  AND ((%s<>'' AND cedula_normalized=%s)
+                       OR (%s<>'' AND nss_normalized=%s))
+                LIMIT 1""",
+            (patient_id, cedula, cedula, nss, nss),
+        ).fetchone()
+        if duplicate:
+            raise PatientDirectoryConflict(
+                "La cédula o el NSS indicado ya pertenece a otro paciente. "
+                "Revise el identificador modificado; no se combinaron las fichas."
+            )
+
+    def update_patient(
+        self,
+        global_patient_id: str,
+        changes: Mapping[str, Any],
+        *,
+        expected_revision: int = 0,
+        actor_user: str,
+        actor_role: str,
+        propagate_recent: bool = False,
+    ) -> dict[str, Any]:
+        """Update one central patient without altering any attention identity."""
+        patient_id = _uuid_or_empty(global_patient_id)
+        if not patient_id:
+            raise ValueError("El paciente no posee una identidad global válida.")
+        requested = dict(changes or {})
+        with self.connection_factory() as con:
+            if propagate_recent:
+                from admission_demographics import lock_recent_attentions
+
+                lock_recent_attentions(con, patient_id)
+            row = con.execute(
+                """SELECT * FROM admission_patient_directory
+                     WHERE global_patient_id=%s::UUID FOR UPDATE""",
+                (patient_id,),
+            ).fetchone()
+            if row is None or bool(_mapping(row).get("is_deleted")):
+                raise ValueError("El paciente ya no está disponible para edición.")
+            current = self._payload(_mapping(row))
+            desired = {
+                **current,
+                "nombre": str(
+                    requested.get(
+                        "patient_name", requested.get("nombre", current["nombre"])
+                    )
+                    or ""
+                ).strip(),
+                "cedula": str(requested.get("cedula", current["cedula"]) or "").strip(),
+                "nss": str(requested.get("nss", current["nss"]) or "").strip(),
+                "telefono": str(
+                    requested.get(
+                        "phone", requested.get("telefono", current["telefono"])
+                    )
+                    or ""
+                ).strip(),
+                "direccion": str(
+                    requested.get(
+                        "address", requested.get("direccion", current["direccion"])
+                    )
+                    or ""
+                ).strip(),
+                "nacionalidad": str(
+                    requested.get(
+                        "nationality",
+                        requested.get("nacionalidad", current["nacionalidad"]),
+                    )
+                    or ""
+                ).strip(),
+                "ars": str(
+                    requested.get("canonical_ars", requested.get("ars", current["ars"]))
+                    or ""
+                ).strip(),
+            }
+            if not desired["nombre"]:
+                raise ValueError("El nombre del paciente no puede quedar vacío.")
+            desired["cedula_normalized"] = normalize_patient_document(desired["cedula"])
+            desired["nss_normalized"] = normalize_patient_document(desired["nss"])
+            field_names = (
+                ("nombre", "patient_name"),
+                ("cedula", "cedula"),
+                ("nss", "nss"),
+                ("telefono", "phone"),
+                ("direccion", "address"),
+                ("nacionalidad", "nationality"),
+                ("ars", "canonical_ars"),
+            )
+            changed_fields = [
+                audit_name
+                for field, audit_name in field_names
+                if desired[field] != current[field]
+            ]
+            if not changed_fields:
+                return current
+            current_revision = int(current.get("server_revision") or 1)
+            if expected_revision and int(expected_revision) != current_revision:
+                raise PatientDirectoryConflict(
+                    "El paciente fue modificado en otra estación. Recargue los datos e intente de nuevo."
+                )
+            self._validate_changed_documents(con, patient_id, current, desired)
+            next_revision = current_revision + 1
+            updated = con.execute(
+                """UPDATE admission_patient_directory SET
+                       patient_name=%s,cedula=%s,cedula_normalized=%s,nss=%s,
+                       nss_normalized=%s,phone=%s,address=%s,nationality=%s,
+                       canonical_ars=%s,server_revision=%s,updated_at=NOW()
+                     WHERE global_patient_id=%s::UUID
+                     RETURNING *""",
+                (
+                    desired["nombre"],
+                    desired["cedula"],
+                    desired["cedula_normalized"],
+                    desired["nss"],
+                    desired["nss_normalized"],
+                    desired["telefono"],
+                    desired["direccion"],
+                    desired["nacionalidad"],
+                    desired["ars"],
+                    next_revision,
+                    patient_id,
+                ),
+            ).fetchone()
+            audit = {
+                "operation": "PATIENT_UPDATE",
+                "actor_user": str(actor_user or "").strip()[:160],
+                "actor_role": str(actor_role or "").strip()[:80],
+                "patient_id": patient_id,
+                "fields_changed": changed_fields,
+                "timestamp": _timestamp(),
+            }
+            self._insert_event(con, _mapping(updated), "PATIENT_UPDATED", audit=audit)
+            result = self._payload(_mapping(updated))
+            if propagate_recent:
+                from admission_demographics import correct_recent_attentions, changed_demographic_patch
+
+                result["corrected_attentions"] = correct_recent_attentions(
+                    con,
+                    changed_demographic_patch(result, field_names, changed_fields),
+                    edited_at=_mapping(updated).get("updated_at") or _timestamp(),
+                )
+                from admission_receipt_sync import synchronize_patient_receipts
+
+                result["linked_receipts"] = synchronize_patient_receipts(
+                    con,
+                    result,
+                    changed_fields,
+                    actor_user,
+                    _mapping(updated).get("updated_at"),
+                )
+        return result
 
     def upsert_patient(
         self,
@@ -470,8 +656,8 @@ class CentralPatientDirectoryRepository:
         with self.connection_factory() as con:
             row = con.execute(
                 """SELECT f.minimum_available_sequence,f.checkpoint_sequence,
-                          COALESCE((SELECT MAX(e.sequence)
-                                      FROM admission_patient_directory_events e),0)
+                          GREATEST(f.checkpoint_sequence,COALESCE((SELECT MAX(e.sequence)
+                                      FROM admission_patient_directory_events e),0))
                               AS latest_sequence
                      FROM admission_replication_event_floors f
                     WHERE f.stream_name='PATIENT_DIRECTORY'
@@ -485,6 +671,31 @@ class CentralPatientDirectoryRepository:
             "checkpoint_sequence": int(data.get("checkpoint_sequence") or 0),
             "latest_sequence": int(data.get("latest_sequence") or 0),
         }
+
+    def event_headers_after(self, sequence: int, *, limit: int = 500):
+        with self.connection_factory() as con:
+            rows = con.execute(
+                """SELECT sequence,global_patient_id::TEXT
+                   FROM admission_patient_directory_events
+                   WHERE sequence>%s ORDER BY sequence LIMIT %s""",
+                (max(0, int(sequence)), max(1, min(int(limit), 500))),
+            ).fetchall()
+        return [_mapping(row) for row in rows]
+
+    def snapshots_for_ids(self, patient_ids):
+        if not patient_ids:
+            return []
+        with self.connection_factory() as con:
+            rows = con.execute(
+                """SELECT global_patient_id,patient_name,cedula,cedula_normalized,
+                          nss,nss_normalized,phone,address,deleted_at,
+                          nationality,canonical_ars,legacy_source_instance_id,
+                          legacy_patient_id,server_revision,is_deleted,updated_at
+                   FROM admission_patient_directory
+                   WHERE global_patient_id=ANY(%s::uuid[])""",
+                (list(patient_ids),),
+            ).fetchall()
+        return [self._payload(_mapping(row)) for row in rows]
 
     def snapshot_page(
         self, *, after_global_patient_id: str = "", limit: int = 500
@@ -526,6 +737,9 @@ def upsert_patient_from_attention_connection(
     server_revision: int,
 ) -> None:
     """Mantiene el directorio al materializar un evento de atención cloud."""
+    from admission_demographics import patient_autocomplete_name
+
+    patient_name = patient_autocomplete_name(patient_name)
     patient_uuid = _uuid_or_empty(global_patient_id)
     if not patient_uuid:
         return
@@ -632,7 +846,9 @@ class LocalPatientDirectory:
         """Avoid schema DDL in the patient lookup/save hot path when V15 prepared it."""
         try:
             with closing(
-                sqlite3.connect(f"file:{Path(self.database).resolve()}?mode=ro", uri=True)
+                sqlite3.connect(
+                    f"file:{Path(self.database).resolve()}?mode=ro", uri=True
+                )
             ) as con:
                 row = con.execute(
                     "SELECT valor FROM app_metadata "
@@ -667,7 +883,9 @@ class LocalPatientDirectory:
                     ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if name not in columns:
-                        con.execute(f"ALTER TABLE pacientes ADD COLUMN {name} {definition}")
+                        con.execute(
+                            f"ALTER TABLE pacientes ADD COLUMN {name} {definition}"
+                        )
                 con.execute(
                     "CREATE INDEX IF NOT EXISTS idx_pacientes_global_patient_id "
                     "ON pacientes(global_patient_id)"
@@ -764,6 +982,10 @@ class LocalPatientDirectory:
                 tuple(fields.values()),
             )
             patient_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        con.execute(
+            "DELETE FROM paciente_identificadores WHERE paciente_id=? AND tipo IN ('CEDULA','NSS')",
+            (patient_id,),
+        )
         for kind, value in (
             ("CEDULA", fields["cedula_clean"]),
             ("NSS", fields["nss_clean"]),
@@ -834,6 +1056,14 @@ class LocalPatientDirectory:
             ).fetchone()
         return int(row[0] or 0) if row else 0
 
+    def cached_patient_ids(self) -> set[str]:
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as con:
+            rows = con.execute(
+                "SELECT global_patient_id FROM pacientes WHERE global_patient_id IS NOT NULL"
+            ).fetchall()
+        return {value for row in rows if (value := _uuid_or_empty(row[0]))}
+
     def set_patient_cursor(self, sequence: int) -> None:
         self.initialize()
         with connect_local_sqlite(
@@ -862,10 +1092,12 @@ class PatientDirectoryService:
         connection_factory: Callable[[], Any],
         *,
         is_online: Callable[[], bool] | None = None,
+        cache_only: bool = False,
     ):
         self.local = LocalPatientDirectory(database)
         self.central = CentralPatientDirectoryRepository(connection_factory)
         self.is_online = is_online or (lambda: True)
+        self.cache_only = cache_only
 
     def find_by_cedula(self, cedula: str) -> dict[str, Any] | None:
         local = self.local.find_local(cedula=cedula)
@@ -897,6 +1129,32 @@ class PatientDirectoryService:
         self.local.hydrate(central)
         return dict(central)
 
+    def update_patient(
+        self,
+        global_patient_id: str,
+        changes: Mapping[str, Any],
+        *,
+        expected_revision: int = 0,
+        actor_user: str,
+        actor_role: str,
+        propagate_recent: bool = False,
+    ) -> dict[str, Any]:
+        """Commit centrally, then refresh the local cache with the same revision."""
+        if not self.is_online():
+            raise RuntimeError(
+                "La edición de pacientes requiere conexión central; no se guardó ningún cambio."
+            )
+        updated = self.central.update_patient(
+            global_patient_id,
+            changes,
+            expected_revision=expected_revision,
+            actor_user=actor_user,
+            actor_role=actor_role,
+            propagate_recent=propagate_recent,
+        )
+        self.local.hydrate(updated)
+        return dict(updated)
+
     def search_patient(self, identifier: str) -> dict[str, Any] | None:
         normalized = normalize_patient_document(identifier)
         if not normalized:
@@ -904,6 +1162,11 @@ class PatientDirectoryService:
         return self.find_by_cedula(normalized) or self.find_by_nss(normalized)
 
     def pull_incremental(self, *, limit: int = 500) -> int:
+        if self.cache_only:
+            return self._pull_cached_incremental(limit=limit)
+        return self._pull_full_incremental(limit=limit)
+
+    def _pull_full_incremental(self, *, limit: int) -> int:
         cursor = self.local.patient_cursor()
         window_loader = getattr(self.central, "event_window", None)
         window: dict[str, Any] = {}
@@ -926,6 +1189,37 @@ class PatientDirectoryService:
             payloads.append(dict(payload))
         final_sequence = max(int(event.get("sequence") or cursor) for event in events)
         return self.local.hydrate_many(payloads, final_sequence=final_sequence)
+
+    def _refresh_cached_ids(self, patient_ids, checkpoint):
+        ids = sorted(patient_ids)
+        total = 0
+        for start in range(0, len(ids), 100):
+            requested = ids[start:start + 100]
+            rows = self.central.snapshots_for_ids(requested)
+            found = {_uuid_or_empty(row.get("global_patient_id")) for row in rows}
+            if found != set(requested):
+                raise RuntimeError("El directorio central no devolvió todas las identidades solicitadas.")
+            total += self.local.hydrate_many(rows)
+        # A failed page never acknowledges the remaining stream. Replaying
+        # already committed cache pages is safe because hydration is versioned.
+        self.local.hydrate_many([], final_sequence=checkpoint)
+        return total
+
+    def _pull_cached_incremental(self, *, limit):
+        cursor = self.local.patient_cursor()
+        window = self.central.event_window()
+        latest = int(window.get("latest_sequence") or 0)
+        if latest <= cursor:
+            return 0
+        cached = self.local.cached_patient_ids()
+        if cursor == 0 or cursor < int(window.get("minimum_available_sequence") or 0):
+            return self._refresh_cached_ids(cached, latest)
+        headers = self.central.event_headers_after(cursor, limit=limit)
+        if not headers:
+            return 0
+        changed = {str(row["global_patient_id"]) for row in headers} & cached
+        checkpoint = int(headers[-1]["sequence"])
+        return self._refresh_cached_ids(changed, checkpoint)
 
     def bootstrap_from_projection(
         self,
@@ -1003,6 +1297,7 @@ __all__ = [
     "POSTGRES_PATIENT_DIRECTORY_SCHEMA",
     "CentralPatientDirectoryRepository",
     "LocalPatientDirectory",
+    "PatientDirectoryConflict",
     "PatientDirectoryService",
     "PatientSeedResult",
     "normalize_patient_document",

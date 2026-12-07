@@ -11,6 +11,7 @@ import pytest
 from sigeh_product import APP_VERSION, GITHUB_REPOSITORY, PRODUCT_ID
 from sigeh_update import (
     LATEST_RELEASE_API,
+    manifest_signature_name,
     UpdateError,
     get_latest_release,
     is_newer,
@@ -32,7 +33,23 @@ from updater import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _release(repository=GITHUB_REPOSITORY, version="1.0.10"):
+@pytest.fixture
+def sign(monkeypatch):
+    """Pin an ephemeral Ed25519 key and return a signer for manifest bytes."""
+    import base64
+
+    import sigeh_product
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from release_signing import public_key_text
+
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(
+        sigeh_product, "UPDATE_SIGNING_PUBLIC_KEYS", (public_key_text(key),)
+    )
+    return lambda payload: base64.b64encode(key.sign(payload))
+
+
+def _release(repository=GITHUB_REPOSITORY, version="1.1.2"):
     archive, checksum, manifest = release_asset_names(version)
     return {
         "tag_name": f"v{version}",
@@ -42,16 +59,18 @@ def _release(repository=GITHUB_REPOSITORY, version="1.0.10"):
         "prerelease": False,
         "html_url": f"https://github.com/{repository}/releases/tag/v{version}",
         "assets": [
-            {"name": archive, "browser_download_url": f"https://download/{archive}"},
-            {"name": checksum, "browser_download_url": f"https://download/{checksum}"},
-            {"name": manifest, "browser_download_url": f"https://download/{manifest}"},
+            {
+                "name": name,
+                "browser_download_url": f"https://github.com/{repository}/releases/download/v{version}/{name}",
+            }
+            for name in (archive, checksum, manifest, manifest_signature_name(version))
         ],
     }
 
 
 def test_product_and_channel_are_sigeh_only():
     assert PRODUCT_ID == "SIGEH"
-    assert APP_VERSION == "1.0.10"
+    assert APP_VERSION == "1.3.19"
     assert LATEST_RELEASE_API.endswith(f"/{GITHUB_REPOSITORY}/releases/latest")
     assert "Hospital-Contreras-Facturacion1" not in LATEST_RELEASE_API
 
@@ -64,10 +83,12 @@ def test_tracked_version_metadata_matches_compiled_version():
 
 def test_release_parser_accepts_complete_sigeh_release():
     release = parse_release(_release())
-    assert release.version == "1.0.10"
-    assert release.archive_name == "SIGEH-1.0.10-windows-x64.zip"
+    assert release.version == "1.1.2"
+    assert release.archive_name == "SIGEH-1.1.2-windows-x64.zip"
     assert not is_newer(release.version, APP_VERSION)
-    assert is_newer("1.0.11", APP_VERSION)
+    assert not is_newer("1.3.3", APP_VERSION)
+    assert is_newer("1.3.10", "1.3.9")
+    assert is_newer(APP_VERSION, "1.1.2")
     assert not is_newer(APP_VERSION, APP_VERSION)
 
 
@@ -112,7 +133,7 @@ class _Response:
         return self.payload
 
 
-def test_remote_release_manifest_and_checksum_are_cross_validated(monkeypatch):
+def test_remote_release_manifest_and_checksum_are_cross_validated(monkeypatch, sign):
     data = _release()
     parsed = parse_release(data)
     digest = "a" * 64
@@ -132,6 +153,7 @@ def test_remote_release_manifest_and_checksum_are_cross_validated(monkeypatch):
         ).encode(),
         parsed.checksum_url: f"{digest} *{parsed.archive_name}\n".encode(),
     }
+    responses[parsed.signature_url] = sign(responses[parsed.manifest_url])
     monkeypatch.setattr(
         "urllib.request.urlopen",
         lambda request, timeout: _Response(responses[request.full_url]),
@@ -160,7 +182,7 @@ def test_update_channel_rejects_redirects_invalid_json_and_network_errors(monkey
         get_latest_release()
 
 
-def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch):
+def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch, sign):
     draft = _release()
     draft["draft"] = True
     with pytest.raises(UpdateError, match="no es estable"):
@@ -170,8 +192,10 @@ def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch):
     checksum = "b" * 64
 
     def install(manifest, checksum_text=None):
+        payload = json.dumps(manifest).encode()
         responses = {
-            release.manifest_url: json.dumps(manifest).encode(),
+            release.manifest_url: payload,
+            release.signature_url: sign(payload),
             release.checksum_url: (
                 checksum_text or f"{checksum} *{release.archive_name}\n"
             ).encode(),
@@ -208,6 +232,54 @@ def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch):
         resolve_release_payload(release)
 
 
+def test_update_preserves_env_configuration_in_both_install_locations(tmp_path):
+    backup = tmp_path / "backup"
+    install = tmp_path / "install"
+    for relative in (Path(".env"), Path("_internal") / ".env"):
+        source = backup / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("DATABASE_URL=postgresql://synthetic\n", encoding="utf-8")
+    install.mkdir()
+    merge_preserved(backup, install)
+    for relative in (Path(".env"), Path("_internal") / ".env"):
+        assert (install / relative).read_bytes() == (backup / relative).read_bytes()
+
+
+@pytest.mark.parametrize(
+    "relative,writer_name",
+    [
+        (Path("database_url.bundle"), "write_bundled_database_url"),
+        (Path("_internal/database_url.bundle"), "write_bundled_database_url"),
+        (Path("database_url.protected"), "write_sealed_database_url"),
+        (Path("_internal/database_url.protected"), "write_sealed_database_url"),
+    ],
+)
+def test_private_configuration_remains_usable_after_two_updates(
+    tmp_path, relative, writer_name
+):
+    import database_config
+
+    previous = tmp_path / "configured"
+    target = previous / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    expected = "postgresql://synthetic:secret@central.example/hospital"
+    getattr(database_config, writer_name)(target, expected)
+    original_bytes = target.read_bytes()
+    for version in ("first-update", "second-update"):
+        current = tmp_path / version
+        current.mkdir()
+        merge_preserved(previous, current)
+        assert database_config.resolve_database_url(current, environment={}) == expected
+        if writer_name == "write_bundled_database_url":
+            # Audit S4: the first launch replaces the legacy bundle with a DPAPI seal.
+            assert not (current / relative).exists()
+            sealed = current / database_config.SEALED_DATABASE_FILE
+            assert database_config.read_sealed_database_url(sealed) == expected
+        else:
+            assert (current / relative).read_bytes() == original_bytes
+        previous = current
+
+
 def test_onedir_update_preserves_local_data_and_private_config(tmp_path):
     backup = tmp_path / "backup"
     install = tmp_path / "install"
@@ -235,6 +307,11 @@ def test_onedir_update_replaces_program_and_preserves_local_state(
     (install / "_internal" / "data").mkdir(parents=True)
     (install / "_internal" / "data" / "pacientes.db").write_bytes(b"history")
     (install / "_internal" / "database_url.bundle").write_bytes(b"private")
+    configured_url = "postgresql://synthetic:secret@central.example/hospital"
+    (install / ".env").write_text(f"DATABASE_URL={configured_url}\n", encoding="utf-8")
+    (install / "_internal" / ".env").write_text(
+        f"DATABASE_URL={configured_url}\n", encoding="utf-8"
+    )
     (install / "old.txt").write_text("old", encoding="utf-8")
     (payload / "_internal").mkdir(parents=True)
     for executable in ("CALCULOS_QT.exe", "SIGEH.exe", "SIGEH_Updater.exe"):
@@ -261,6 +338,12 @@ def test_onedir_update_replaces_program_and_preserves_local_state(
     assert (install / "CALCULOS_QT.exe").read_bytes() == b"new"
     assert (install / "_internal" / "data" / "pacientes.db").read_bytes() == b"history"
     assert (install / "_internal" / "database_url.bundle").read_bytes() == b"private"
+    from database_config import resolve_database_url
+
+    assert resolve_database_url(install, environment={}) == configured_url
+    assert (install / "_internal" / ".env").read_bytes() == (
+        install / ".env"
+    ).read_bytes()
     assert not (install / "old.txt").exists()
 
 

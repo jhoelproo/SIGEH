@@ -13,6 +13,12 @@ from openpyxl import Workbook, load_workbook
 import CALCULOS_QT as app
 from admission_bridge import AdmissionReadOnlyRepository
 from admission_contract import READINESS_INCOMPLETE, READINESS_READY
+from admission_hybrid import (
+    AdmissionCloudRepository,
+    AdmissionSyncService,
+    OperationalSession,
+    SyncEvent,
+)
 from private_insurance_exporter import create_private_ars_workbook
 
 
@@ -149,6 +155,142 @@ class IntegralEmergencyToMonthlyListTests(unittest.TestCase):
         finally:
             self.temp_dir.cleanup()
 
+    def test_missing_projection_is_rebuilt_before_billing_and_cancellation(self):
+        operational_session_id = str(uuid.uuid4())
+        operational_source_id = str(uuid.uuid4())
+        global_attention_id = str(uuid.uuid4())
+        global_patient_id = str(uuid.uuid4())
+        device_id = "PC-PROJECTION-QA"
+        with app.db_connect() as connection:
+            connection.execute(
+                """INSERT INTO admission_operational_sessions(
+                       operational_session_id,active_username,active_user_id,
+                       active_user_display_name,primary_device_id,
+                       primary_login_session_id,turn_id,turn_started_at,
+                       operational_source_id,status,generation
+                   ) VALUES(%s,'ADMIN','7','Administrador',%s,'projection-login',
+                            77,'2026-09-11 08:00:00',%s,'ACTIVE',1)""",
+                (operational_session_id, device_id, operational_source_id),
+            )
+            connection.execute(
+                """INSERT INTO admission_operational_devices(
+                       operational_session_id,device_id,login_session_id,
+                       device_name,station_role
+                   ) VALUES(%s,%s,'projection-login','QA','PRIMARY')""",
+                (operational_session_id, device_id),
+            )
+        event = SyncEvent(
+            event_uuid=str(uuid.uuid4()),
+            entity_type="attention",
+            entity_uuid=global_attention_id,
+            operation="RECONCILE",
+            payload={
+                "event_type": "ATTENTION_RECONCILED",
+                "attention_id": 468,
+                "global_attention_id": global_attention_id,
+                "patient_id": 2468,
+                "global_patient_id": global_patient_id,
+                "turn_id": 77,
+                "name": "PACIENTE PROYECCION QA",
+                "ars": "SENASA CONTRIBUTIVO",
+                "nss": "090673433",
+                "cedula": "40200000000",
+                "detail_sheet": "GENERAL",
+                "service_date": "2026-09-11",
+                "service_time": "10:28:00",
+                "service_type": "EMERGENCIA",
+                "source_status": "ACTIVA",
+                "source_instance_id": "source-projection-qa",
+                "operational_source_id": operational_source_id,
+                "operational_session_id": operational_session_id,
+                "generation": 1,
+                "origin_device_id": device_id,
+                "admission_username": "ADMIN",
+                "captured_by_username": "ADMIN",
+                "origin_user_id": "7",
+                "created_at_device": "2026-09-11T10:28:00+00:00",
+                "created_at_effective_utc": "2026-09-11T10:28:00+00:00",
+                "device_local_sequence": 1,
+                "version": 1,
+                "reconciliation_status": "LEGACY_RECOVERY",
+            },
+            operational_session_id=operational_session_id,
+            generation=1,
+            device_id=device_id,
+            created_at="2026-09-11T10:28:00+00:00",
+            operational_source_id=operational_source_id,
+            turn_id=77,
+            origin_user_id="7",
+            origin_username="ADMIN",
+            created_at_device="2026-09-11T10:28:00+00:00",
+            created_at_effective_utc="2026-09-11T10:28:00+00:00",
+            device_local_sequence=1,
+        )
+        repository = AdmissionCloudRepository(app.db_connect)
+        self.assertIn(event.event_uuid, repository.push_events([event]))
+
+        class LocalReplica:
+            def __init__(self):
+                self.deleted = False
+
+            @staticmethod
+            def last_cloud_cursor():
+                return 0
+
+            def hydrate_remote_events(self, events):
+                self.deleted = bool(events and events[-1]["payload_json"]["is_deleted"])
+
+            def get_attention_by_global_id(self, *_args, **_kwargs):
+                return {
+                    "global_attention_id": global_attention_id,
+                    "is_deleted": self.deleted,
+                }
+
+        replica = LocalReplica()
+        service = AdmissionSyncService(replica, repository)
+        with app.db_connect() as connection:
+            connection.execute(
+                "DELETE FROM admission_attention_projection WHERE global_attention_id=%s",
+                (global_attention_id,),
+            )
+        self.assertEqual(
+            repository.missing_projection_entity_ids([global_attention_id]),
+            [global_attention_id],
+        )
+        self.assertTrue(service.ensure_attention_projected(global_attention_id))
+        self.assertTrue(repository.projection_has_attention(global_attention_id))
+
+        with app.db_connect() as connection:
+            connection.execute(
+                "DELETE FROM admission_attention_projection WHERE global_attention_id=%s",
+                (global_attention_id,),
+            )
+        session = OperationalSession(
+            operational_session_id=operational_session_id,
+            active_username="ADMIN",
+            active_user_id="7",
+            active_user_display_name="Administrador",
+            primary_device_id=device_id,
+            primary_login_session_id="projection-login",
+            turn_id=77,
+            operational_source_id=operational_source_id,
+            status="ACTIVE",
+            generation=1,
+        )
+        cancelled = service.cancel_attention(
+            global_attention_id,
+            current_user={"id": 7, "username": "ADMIN", "role": app.ROLE_ADMIN},
+            reason="Registro duplicado de prueba",
+            operational_session=session,
+            device_id=device_id,
+            online=True,
+        )
+        self.assertTrue(cancelled["is_deleted"])
+        central = repository.get_attention_by_global_id(
+            global_attention_id, include_deleted=True
+        )
+        self.assertTrue(central["is_deleted"])
+
     def test_emergency_to_audit_to_monthly_ars_list(self):
         repository = AdmissionReadOnlyRepository(self.sqlite_path)
 
@@ -241,7 +383,7 @@ class IntegralEmergencyToMonthlyListTests(unittest.TestCase):
                 )
             ],
             "ASEGURADO",
-            "AUT-E2E-001",
+            "000001",
             ready,
             billing_session_id,
         )
@@ -321,9 +463,9 @@ class IntegralEmergencyToMonthlyListTests(unittest.TestCase):
         self.assertEqual(float(rows[0]["total_snapshot"]), 300.0)
         self.assertEqual(rows[0]["document_type_snapshot"], "NSS")
         self.assertEqual(rows[0]["document_number_snapshot"], "123456789")
-        self.assertEqual(rows[0]["authorization_snapshot"], "AUT-E2E-001")
+        self.assertEqual(rows[0]["authorization_snapshot"], "000001")
         self.assertEqual(rows[0]["service_date_snapshot"], "2026-07-20")
-        self.assertIsNone(rows[0]["specialty_snapshot"])
+        self.assertEqual(rows[0]["specialty_snapshot"], "EMERGENCIOLOGÍA")
 
         with app.db_connect() as connection:
             connection.execute(
@@ -371,7 +513,7 @@ class IntegralEmergencyToMonthlyListTests(unittest.TestCase):
             receipt_id,
             document_type="CÉDULA",
             document_number="00100000011",
-            authorization="AUT-CORREGIDA-001",
+            authorization="000002",
             specialty="EMERGENCIOLOGÍA",
             user=actor,
         )
@@ -433,7 +575,7 @@ class IntegralEmergencyToMonthlyListTests(unittest.TestCase):
             )
             self.assertEqual(
                 workbook["Relación Emergencias"]["E15"].value,
-                "AUT-CORREGIDA-001",
+                "000002",
             )
             self.assertTrue(
                 str(workbook["Factura Global"]["C19"].value).startswith(
@@ -732,6 +874,99 @@ class IntegralEmergencyToMonthlyListTests(unittest.TestCase):
         )
         self.assertTrue(
             all(row["candidate_kind"] == "RECEIPT" for row in unlimited)
+        )
+
+    def test_manual_august_receipts_include_invoiced_without_duplicate_batches(self):
+        actor = {"username": "admin", "role": app.ROLE_ADMIN}
+        batch_id = app.create_monthly_billing_batch(2026, 10, "MONUMENTAL", actor)
+        receipt_ids = []
+        with app.db_connect() as connection:
+            for index in range(11):
+                service_date = "2026-08-01" if index < 6 else "2026-08-28"
+                status = app.BILLING_PENDING if index < 6 else app.BILLING_INVOICED
+                row = connection.execute(
+                    """INSERT INTO recibos(numero,nombre,fecha,ars,total,created_at,
+                           estado_facturacion,receipt_origin,tipo_cobertura,service_type)
+                       VALUES(%s,%s,%s,'MONUMENTAL',100,
+                           '2026-10-03 12:00:00',%s,'MANUAL_PRIVILEGED','ASEGURADO','EMERGENCIA')
+                       RETURNING id""",
+                    (
+                        993000 + index,
+                        f"PACIENTE FICTICIO {index}",
+                        service_date,
+                        status,
+                    ),
+                ).fetchone()
+                receipt_ids.append(int(row["id"]))
+            for index, service_date in enumerate(("2026-07-31", "2026-08-29")):
+                connection.execute(
+                    """INSERT INTO recibos(numero,nombre,fecha,ars,total,created_at,
+                           estado_facturacion,receipt_origin)
+                       VALUES(%s,'FUERA DEL RANGO',%s,'MONUMENTAL',100,
+                           '2026-08-10 12:00:00','FACTURADO','MANUAL_PRIVILEGED')""",
+                    (993100 + index, service_date),
+                )
+        bounds = {"date_from": "2026-08-01", "date_to": "2026-08-28"}
+        candidates = app.obtener_candidatos_listado_ars(batch_id, **bounds)
+        self.assertEqual(
+            {int(row["recibo_id"]) for row in candidates}, set(receipt_ids)
+        )
+        self.assertEqual(
+            app.add_receipts_to_monthly_batch(batch_id, receipt_ids, actor, **bounds),
+            11,
+        )
+        included = app.list_monthly_batch_receipts(batch_id)
+        self.assertEqual(len(included), 11)
+        self.assertEqual(
+            {row["service_date_snapshot"] for row in included},
+            {"2026-08-01", "2026-08-28"},
+        )
+        self.assertEqual(
+            sum(row["estado_facturacion"] == app.BILLING_INVOICED for row in included),
+            5,
+        )
+        another_batch = app.create_monthly_billing_batch(2026, 10, "MONUMENTAL", actor)
+        self.assertEqual(
+            app.obtener_candidatos_listado_ars(another_batch, **bounds), []
+        )
+        with self.assertRaisesRegex(ValueError, "ya pertenece"):
+            app.add_receipts_to_monthly_batch(
+                another_batch, [receipt_ids[-1]], actor, **bounds
+            )
+
+    def test_insurance_candidates_exclude_self_pay_cancelled_and_wrong_ars(self):
+        actor = {"username": "admin", "role": app.ROLE_ADMIN}
+        batch_id = app.create_monthly_billing_batch(2026, 10, "MONUMENTAL", actor)
+        with app.db_connect() as connection:
+            for index, (ars, coverage, origin, status, deleted) in enumerate(
+                (
+                    ("MONUMENTAL", "EXTRANJERO", "SELF_PAY", "FACTURADO", 0),
+                    ("MONUMENTAL", "NO_ASEGURADO", "SELF_PAY", "PENDIENTE", 0),
+                    ("MONUMENTAL", "ASEGURADO", "MANUAL_PRIVILEGED", "NO_FACTURADO", 0),
+                    ("MONUMENTAL", "ASEGURADO", "MANUAL_PRIVILEGED", "FACTURADO", 1),
+                    ("HUMANO", "ASEGURADO", "MANUAL_PRIVILEGED", "FACTURADO", 0),
+                )
+            ):
+                connection.execute(
+                    """INSERT INTO recibos(numero,nombre,fecha,ars,total,created_at,
+                           tipo_cobertura,receipt_origin,estado_facturacion,is_deleted)
+                       VALUES(%s,%s,'2026-08-10',%s,100,
+                           '2026-10-03 12:00:00',%s,%s,%s,%s)""",
+                    (
+                        993200 + index,
+                        f"EXCLUSIÓN QA {index}",
+                        ars,
+                        coverage,
+                        origin,
+                        status,
+                        deleted,
+                    ),
+                )
+        self.assertEqual(
+            app.obtener_candidatos_listado_ars(
+                batch_id, date_from="2026-08-01", date_to="2026-08-28"
+            ),
+            [],
         )
 
     def test_saved_batches_migration_is_idempotent(self):

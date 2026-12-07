@@ -198,9 +198,12 @@ def test_import_progress_is_monotonic_and_apply_reuses_the_same_task(tmp_path):
     database = tmp_path / "patients.db"
     database.touch()
     percentages = {"ANALYZE": [], "APPLY": []}
-    manager.task_state_changed.connect(
-        lambda state: percentages.setdefault(state["operation"], []).append(state["percent"])
-    )
+    update_threads = []
+    def record_state(state):
+        update_threads.append(threading.get_ident())
+        percentages.setdefault(state["operation"], []).append(state["percent"])
+
+    manager.task_state_changed.connect(record_state)
     manager.start_analysis(database, "MERGE")
     _wait_until(lambda: manager.snapshot()["status"] == "ANALYZED")
     _wait_until(lambda: not manager.is_running())
@@ -212,6 +215,7 @@ def test_import_progress_is_monotonic_and_apply_reuses_the_same_task(tmp_path):
     assert percentages["ANALYZE"] == sorted(percentages["ANALYZE"])
     assert percentages["APPLY"] == sorted(percentages["APPLY"])
     assert percentages["APPLY"][-1] == 100
+    assert set(update_threads) == {gui_thread_id}
     assert importer.progress_updates
     assert importer.analyze_thread_id != gui_thread_id
     assert importer.apply_thread_id != gui_thread_id
@@ -236,6 +240,13 @@ def test_seed_and_merge_complete_analyze_then_apply_without_an_operational_turn(
     assert importer.analyze_thread_id is not None
     assert importer.apply_thread_id is not None
     assert qt_app is not None
+
+
+def test_idle_import_manager_ignores_worker_finished():
+    manager = _manager(_Importer())
+    manager._worker_finished()
+    assert not manager.is_running()
+    assert manager.snapshot()["status"] == "IDLE"
 
 
 def test_schema_setup_error_is_not_persisted_as_a_failed_import(tmp_path):

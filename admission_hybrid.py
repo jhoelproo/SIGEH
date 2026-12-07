@@ -7,6 +7,9 @@ usados por las dos interfaces de Admisi\u00f3n y probados sin una ventana abiert
 
 from __future__ import annotations
 
+from admission_specialty import resolve_specialty
+from network_retry import is_service_restriction, raise_service_restriction
+
 import hashlib
 import json
 import logging
@@ -27,6 +30,7 @@ from admission_contract import (
     assess_coverage,
     normalize_service_type,
 )
+from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, patient_autocomplete_name, restore_attention_demographics
 from patient_directory import (
     POSTGRES_PATIENT_DIRECTORY_SCHEMA,
     upsert_patient_from_attention_connection,
@@ -97,8 +101,65 @@ class AdmissionWriteBlocked(AdmissionHybridError):
     code = "ADMISSION_WRITE_BLOCKED"
 
 
+class TransitionIdCollision(AdmissionWriteBlocked):
+    code = "TRANSITION_ID_COLLISION"
+
+
 class SyncConflict(AdmissionHybridError):
     code = "SYNC_CONFLICT"
+
+
+BILLED_ATTENTION_REASONS = {
+    "ATTENTION_BILLED": (
+        "La atención tiene un recibo vinculado; anule primero el recibo en Facturación."
+    ),
+    "ATTENTION_CLAIMED_BY_BILLING": (
+        "Facturación tiene la atención reservada; intente después."
+    ),
+}
+
+
+def reject_delete_of_billed_attention(con: Any, global_attention_id: str) -> None:
+    """Admission may not void an attention that Billing has invoiced or reserved.
+
+    Same rule as billing_historical_cancellation. The two tables are locked so
+    that a receipt or a claim cannot appear between this check and the commit.
+    """
+    present = con.execute(
+        """SELECT to_regclass('public.recibos') IS NOT NULL
+                  AND to_regclass('public.admission_billing_claims') IS NOT NULL"""
+    ).fetchone()
+    if not present or not present[0]:
+        return
+    con.execute(
+        "LOCK TABLE admission_billing_claims,recibos IN SHARE ROW EXCLUSIVE MODE"
+    )
+    row = con.execute(
+        """SELECT
+             EXISTS(SELECT 1 FROM recibos r
+                     WHERE r.is_deleted=0
+                       AND (r.admission_global_attention_id=p.global_attention_id
+                            OR (r.admission_atencion_id=p.attention_id
+                                AND COALESCE(r.admission_source_instance_id,'LEGACY')
+                                    =p.source_instance_id))),
+             EXISTS(SELECT 1 FROM admission_billing_claims c
+                     WHERE c.source_instance_id=p.source_instance_id
+                       AND c.attention_id=p.attention_id
+                       AND (c.receipt_id IS NOT NULL
+                            OR (c.processed_at IS NULL AND c.expires_at>NOW())))
+           FROM admission_attention_projection p
+          WHERE p.global_attention_id=%s::UUID""",
+        (str(global_attention_id),),
+    ).fetchone()
+    if not row or not (row[0] or row[1]):
+        return
+    code = "ATTENTION_BILLED" if row[0] else "ATTENTION_CLAIMED_BY_BILLING"
+    raise SyncConflict(
+        json.dumps(
+            {"reason_code": code, "message": BILLED_ATTENTION_REASONS[code]},
+            ensure_ascii=False,
+        )
+    )
 
 
 class StationRole(str, Enum):
@@ -266,6 +327,7 @@ def evaluate_admission_access(
                 "reason_code",
                 "active_user_id",
                 "active_username",
+                "turn_id",
             )
         }
     )
@@ -747,6 +809,78 @@ class PrimaryTransitionResult:
     old_username: str = ""
     new_username: str = ""
     warnings: tuple[str, ...] = ()
+    idempotent_replay: bool = False
+    recovered_after_commit: bool = False
+
+
+HANDOFF_TRANSITION_EVENT = "TURN_HANDOFF_TRANSITION"
+HANDOFF_TRANSITION_COMMITTED = "COMMITTED"
+HANDOFF_TRANSITION_REQUESTED = "REQUESTED"
+HANDOFF_TRANSITION_TYPE = "PRIMARY_USER_HANDOFF"
+ADMIN_TURN_OVERRIDE_TRANSITION_TYPE = "ADMIN_TURN_OVERRIDE"
+HANDOFF_CONTRACT_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffTransitionRequest:
+    transition_id: str
+    transition_type: str
+    operational_session_id: str
+    operational_source_id: str
+    previous_turn_id: int | None
+    previous_generation: int
+    expected_operational_revision: int
+    current_representative_id: str
+    target_representative_id: str
+    actor_user_id: str
+    actor_username: str
+    primary_device_id: str
+    target_login_session_id: str
+    requested_turn_id: int | None
+    allocate_central_turn_id: bool
+    new_turn_code: str
+    trigger: str
+    reason: str
+    invalidate_secondaries: bool
+    invalidate_only_previous_user_secondaries: bool
+
+    def as_mapping(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "HandoffTransitionRequest":
+        return cls(
+            transition_id=str(value.get("transition_id") or ""),
+            transition_type=str(value.get("transition_type") or ""),
+            operational_session_id=str(value.get("operational_session_id") or ""),
+            operational_source_id=str(value.get("operational_source_id") or ""),
+            previous_turn_id=_as_int_or_none(value.get("previous_turn_id")),
+            previous_generation=int(value.get("previous_generation") or 0),
+            expected_operational_revision=int(
+                value.get("expected_operational_revision") or 0
+            ),
+            current_representative_id=str(
+                value.get("current_representative_id") or ""
+            ),
+            target_representative_id=str(
+                value.get("target_representative_id") or ""
+            ),
+            actor_user_id=str(value.get("actor_user_id") or ""),
+            actor_username=str(value.get("actor_username") or ""),
+            primary_device_id=str(value.get("primary_device_id") or ""),
+            target_login_session_id=str(
+                value.get("target_login_session_id") or ""
+            ),
+            requested_turn_id=_as_int_or_none(value.get("requested_turn_id")),
+            allocate_central_turn_id=bool(value.get("allocate_central_turn_id")),
+            new_turn_code=str(value.get("new_turn_code") or ""),
+            trigger=str(value.get("trigger") or ""),
+            reason=str(value.get("reason") or ""),
+            invalidate_secondaries=bool(value.get("invalidate_secondaries")),
+            invalidate_only_previous_user_secondaries=bool(
+                value.get("invalidate_only_previous_user_secondaries")
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -782,6 +916,23 @@ class SyncEvent:
                 "global_attention_id": self.entity_uuid,
             }
         )
+
+
+def _remote_reentry_fields(connection, payload, patient_id, clinical_day):
+    from admission_reentry import local_reentry_fields
+
+    try:
+        return local_reentry_fields(connection, payload, patient_id, clinical_day)
+    except ValueError as exc:
+        raise SyncConflict(str(exc)) from exc
+
+
+def _remote_visit_metadata(connection, payload, patient_id, configured_day_id):
+    from admission_visit_dates import remote_clinical_day_id
+
+    clinical_day = remote_clinical_day_id(connection, configured_day_id, payload)
+    reentry = _remote_reentry_fields(connection, payload, patient_id, clinical_day)
+    return clinical_day, reentry
 
 
 def _utc_now() -> datetime:
@@ -915,15 +1066,43 @@ def select_effective_turn_interval(
     return selected
 
 
+_TEMPORARY_CONNECTION_TOKENS = (
+    "connection refused", "could not connect", "timeout", "timed out",
+    "network is unreachable", "server closed the connection",
+    "could not translate host", "name or service not known", "ssl syscall",
+)
+_PERMANENT_CONNECTION_TOKENS = (
+    "password authentication failed", "no pg_hba.conf entry", "does not exist",
+    "invalid dsn", "invalid connection option",
+)
+# SQLSTATE 08xxx: connection exception; 57P01-57P03: server shutdown or
+# restart; 53300: connection slots exhausted.
+_TEMPORARY_SQLSTATE_PREFIXES = ("08", "57P0", "53300")
+
+
+def _is_driver_disconnect(exc: BaseException) -> bool:
+    """Classify psycopg2 transport failures by type, not by message wording."""
+    try:
+        import psycopg2
+    except ImportError:
+        return False
+    if isinstance(exc, psycopg2.InterfaceError):
+        return True
+    if not isinstance(exc, psycopg2.OperationalError):
+        return False
+    sqlstate = str(getattr(exc, "pgcode", "") or "")
+    if sqlstate:
+        return sqlstate.startswith(_TEMPORARY_SQLSTATE_PREFIXES)
+    text = str(exc or "").casefold()
+    return not any(token in text for token in _PERMANENT_CONNECTION_TOKENS)
+
+
 def is_temporary_connection_error(exc: BaseException) -> bool:
     """No confunde una configuraci\u00f3n ausente con una ca\u00edda transitoria."""
+    if is_service_restriction(exc) or _is_driver_disconnect(exc):
+        return True
     text = str(exc or "").casefold()
-    temporary_tokens = (
-        "connection refused", "could not connect", "timeout", "timed out",
-        "network is unreachable", "server closed the connection",
-        "could not translate host", "name or service not known", "ssl syscall",
-    )
-    return any(token in text for token in temporary_tokens)
+    return any(token in text for token in _TEMPORARY_CONNECTION_TOKENS)
 
 
 def connection_state_from_error(exc: BaseException, *, configured: bool) -> ConnectivityState:
@@ -1078,8 +1257,6 @@ CREATE TABLE IF NOT EXISTS admission_sync_events(
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_admission_sync_events_cursor
-  ON admission_sync_events(sequence);
 CREATE INDEX IF NOT EXISTS idx_admission_sync_events_entity
   ON admission_sync_events(entity_type, entity_uuid, resulting_version);
 CREATE TABLE IF NOT EXISTS admission_replication_event_floors(
@@ -1152,6 +1329,9 @@ CREATE TABLE IF NOT EXISTS admission_operational_turn_intervals(
 );
 CREATE INDEX IF NOT EXISTS idx_admission_turn_intervals_effective
   ON admission_operational_turn_intervals(operational_session_id,started_at,ended_at);
+CREATE INDEX IF NOT EXISTS idx_admission_turn_intervals_closed_turn
+  ON admission_operational_turn_intervals(production_epoch_id,turn_id,ended_at)
+  WHERE ended_at IS NOT NULL AND turn_id IS NOT NULL;
 ALTER TABLE admission_operational_turn_intervals
   ADD COLUMN IF NOT EXISTS nominal_ends_at TIMESTAMPTZ;
 ALTER TABLE admission_operational_turn_intervals
@@ -1174,8 +1354,6 @@ CREATE INDEX IF NOT EXISTS idx_admission_projection_active_turn
   ON admission_attention_projection(turn_id,source_status,is_deleted);
 CREATE INDEX IF NOT EXISTS idx_admission_projection_global_deleted
   ON admission_attention_projection(global_attention_id,is_deleted,server_revision);
-CREATE INDEX IF NOT EXISTS idx_admission_sync_events_event_uuid
-  ON admission_sync_events(event_uuid);
 CREATE INDEX IF NOT EXISTS idx_admission_sync_events_entity_revision
   ON admission_sync_events(entity_uuid,resulting_version DESC);
 CREATE TABLE IF NOT EXISTS admission_central_seeds(
@@ -1644,7 +1822,15 @@ def install_central_hybrid_schema(connection: Any) -> None:
     else:
         for statement in (part.strip() for part in POSTGRES_HYBRID_SCHEMA.split(";") if part.strip()):
             connection.execute(statement)
+    from event_stream_order import install_commit_ordered_sequences
+
+    install_commit_ordered_sequences(connection)
     ensure_admission_import_progress_schema(connection)
+    from admission_urgency_repair import repair_urgency_projection
+    from admission_authorship import repair_admission_authorship
+
+    repair_urgency_projection(connection)
+    repair_admission_authorship(connection)
 
 
 class OfflineAdmissionStore:
@@ -1734,6 +1920,12 @@ class OfflineAdmissionStore:
             self._add_column(con, "pacientes", "origin_device_id", "TEXT")
             self._add_column(con, "atenciones", "global_attention_id", "TEXT")
             self._add_column(con, "atenciones", "global_patient_id", "TEXT")
+            self._add_column(
+                con, "atenciones", "es_reingreso", "INTEGER NOT NULL DEFAULT 0"
+            )
+            self._add_column(con, "atenciones", "atencion_origen_id", "INTEGER")
+            self._add_column(con, "atenciones", "motivo_reingreso", "TEXT")
+            self._add_column(con, "atenciones", "autorizado_por", "TEXT")
             self._add_column(con, "atenciones", "version", "INTEGER NOT NULL DEFAULT 1")
             self._add_column(con, "atenciones", "origin_device_id", "TEXT")
             self._add_column(con, "atenciones", "operational_source_id", "TEXT")
@@ -1745,6 +1937,7 @@ class OfflineAdmissionStore:
             self._add_column(con, "atenciones", "device_local_sequence", "INTEGER")
             self._add_column(con, "atenciones", "captured_by_user_id", "TEXT")
             self._add_column(con, "atenciones", "captured_by_username", "TEXT")
+            self._add_column(con, "atenciones", "admission_username", "TEXT")
             self._add_column(con, "atenciones", "is_deleted", "INTEGER NOT NULL DEFAULT 0")
             self._add_column(con, "atenciones", "deleted_at", "TEXT")
             self._add_column(con, "atenciones", "deleted_by_user_id", "TEXT")
@@ -1813,6 +2006,19 @@ class OfflineAdmissionStore:
                     "FROM pacientes p WHERE p.id=atenciones.paciente_id) "
                     "WHERE global_patient_id IS NULL OR TRIM(global_patient_id)=''"
                 )
+                con.execute("""UPDATE atenciones SET admission_username=(
+                    SELECT json_extract(o.payload_json,'$.admission_username')
+                    FROM sync_outbox o
+                    WHERE o.entity_uuid=atenciones.global_attention_id
+                      AND o.operation='CREATE'
+                    ORDER BY o.rowid LIMIT 1
+                ) WHERE NULLIF(admission_username,'') IS NULL""")
+                if "atenciones_auditoria" in tables:
+                    con.execute("""UPDATE atenciones SET admission_username=(
+                        SELECT usuario FROM atenciones_auditoria audit
+                        WHERE audit.atencion_id=atenciones.id AND audit.accion='CREACION'
+                        ORDER BY audit.id LIMIT 1
+                    ) WHERE NULLIF(admission_username,'') IS NULL""")
                 self._install_attention_outbox_triggers(con)
             con.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_atenciones_global_attention "
@@ -1921,6 +2127,7 @@ class OfflineAdmissionStore:
                      device_local_sequence=(SELECT last_sequence FROM sync_device_sequence WHERE singleton=1),
                      captured_by_user_id=COALESCE(NULLIF((SELECT actor_user_id FROM sync_runtime_context WHERE singleton=1),''),(SELECT active_user_id FROM sync_runtime_context WHERE singleton=1)),
                      captured_by_username=COALESCE(NULLIF((SELECT actor_username FROM sync_runtime_context WHERE singleton=1),''),(SELECT active_username FROM sync_runtime_context WHERE singleton=1)),
+                     admission_username=(SELECT active_username FROM sync_runtime_context WHERE singleton=1),
                      reconciliation_status='DIRECT',
                      is_deleted=0,
                      sync_state='LOCAL_NEW',
@@ -1944,6 +2151,12 @@ class OfflineAdmissionStore:
                               'ars',a.ars,'nss',a.nss,'detail_sheet',a.hoja,
                               'service_date',a.fecha,'service_time',a.hora,
                               'service_type',a.tipo_atencion,
+                              'is_reentry',a.es_reingreso,
+                              'reentry_origin_global_attention_id',(
+                                  SELECT original.global_attention_id FROM atenciones original
+                                  WHERE original.id=a.atencion_origen_id),
+                              'reentry_reason',a.motivo_reingreso,
+                              'reentry_authorized_by',a.autorizado_por,
                               'source_status',a.estado,'version',a.version,
                               'source_instance_id',COALESCE(
                                   (SELECT valor FROM app_metadata
@@ -1952,6 +2165,7 @@ class OfflineAdmissionStore:
                               'origin_device_id',a.origin_device_id,
                               'admission_username',c.active_username,
                               'operational_representative_user_id',c.active_user_id,
+                              'operational_username',c.active_username,
                               'captured_by_username',COALESCE(NULLIF(c.actor_username,''),c.active_username),
                               'origin_user_id',COALESCE(NULLIF(c.actor_user_id,''),c.active_user_id),
                               'created_at_device',a.created_at_device,
@@ -1974,7 +2188,8 @@ class OfflineAdmissionStore:
             END;
             CREATE TRIGGER trg_admission_sync_attention_update
             AFTER UPDATE OF nombre,sexo,edad_num,unidad,cedula,telefono,direccion,nacionalidad,
-                            ars,hoja,fecha,hora,tipo_atencion,estado,nss,turno_id
+                            ars,hoja,fecha,hora,tipo_atencion,estado,nss,turno_id,
+                            es_reingreso,atencion_origen_id,motivo_reingreso,autorizado_por
             ON atenciones
             WHEN EXISTS (SELECT 1 FROM sync_runtime_context WHERE singleton=1)
              AND NOT EXISTS (SELECT 1 FROM sync_apply_context WHERE singleton=1)
@@ -1983,8 +2198,6 @@ class OfflineAdmissionStore:
                  SET last_sequence=last_sequence+1 WHERE singleton=1;
               UPDATE atenciones SET
                   version=COALESCE(version,1)+1,
-                  origin_device_id=(SELECT device_id FROM sync_runtime_context WHERE singleton=1),
-                  operational_source_id=(SELECT operational_source_id FROM sync_runtime_context WHERE singleton=1),
                   operational_session_id=(SELECT operational_session_id FROM sync_runtime_context WHERE singleton=1),
                   generation=(SELECT generation FROM sync_runtime_context WHERE singleton=1),
                   base_server_revision=COALESCE(server_revision,0),
@@ -2033,7 +2246,7 @@ class OfflineAdmissionStore:
                                       THEN 'ATTENTION_VOIDED'
                                   ELSE 'ATTENTION_RECTIFIED' END,
                               'patient_id',a.paciente_id,'global_patient_id',a.global_patient_id,
-                              'turn_id',COALESCE(c.operational_turn_id,a.turno_id),
+                              'turn_id',COALESCE(a.operational_turn_id,a.turno_id),
                               'local_turn_id',a.turno_id,'name',a.nombre,'sex',a.sexo,
                               'age',a.edad_num,'age_unit',a.unidad,
                               'cedula',a.cedula,'phone',a.telefono,
@@ -2041,22 +2254,25 @@ class OfflineAdmissionStore:
                               'ars',a.ars,'nss',a.nss,'detail_sheet',a.hoja,
                               'service_date',a.fecha,'service_time',a.hora,
                               'service_type',a.tipo_atencion,
+                              'is_reentry',a.es_reingreso,
+                              'reentry_origin_global_attention_id',(
+                                  SELECT original.global_attention_id FROM atenciones original
+                                  WHERE original.id=a.atencion_origen_id),
+                              'reentry_reason',a.motivo_reingreso,
+                              'reentry_authorized_by',a.autorizado_por,
                               'source_status',a.estado,'version',a.version,
                               'source_instance_id',COALESCE(
                                   (SELECT valor FROM app_metadata
                                    WHERE clave='integration.source_instance_id'),''),
                               'operational_source_id',a.operational_source_id,
                               'origin_device_id',a.origin_device_id,
-                              'admission_username',c.active_username,
+                              'admission_username',COALESCE(a.admission_username,''),
                               'operational_representative_user_id',c.active_user_id,
-                              'captured_by_username',COALESCE(NULLIF(c.actor_username,''),c.active_username),
-                              'origin_user_id',COALESCE(NULLIF(c.actor_user_id,''),c.active_user_id),
-                              'created_at_device',strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-                              'created_at_effective_utc',strftime(
-                                '%Y-%m-%dT%H:%M:%fZ','now',
-                                printf('%+.3f seconds',COALESCE((
-                                  SELECT CAST(valor AS REAL)/1000.0 FROM app_metadata
-                                  WHERE clave='sync.server_time_offset_ms'),0))),
+                              'operational_username',c.active_username,
+                              'captured_by_username',COALESCE(a.captured_by_username,''),
+                              'origin_user_id',COALESCE(a.captured_by_user_id,''),
+                              'created_at_device',a.created_at_device,
+                              'created_at_effective_utc',a.created_at_effective_utc,
                               'device_local_sequence',(SELECT last_sequence FROM sync_device_sequence WHERE singleton=1),
                               'is_deleted',a.is_deleted,'deleted_at',a.deleted_at,
                               'deleted_by_user_id',a.deleted_by_user_id,
@@ -2336,7 +2552,14 @@ class OfflineAdmissionStore:
                 event_turn_id=runtime["operational_turn_id"],
                 existing_turn_id=data.get("turno_id"),
             )
+            from admission_reentry import reentry_payload
+
             payload = {
+                **{
+                    field: data.get(column)
+                    for field, column in ATTENTION_DEMOGRAPHIC_FIELDS.items()
+                },
+                **reentry_payload(con, data),
                 "event_type": "DETAIL_SHEET_GENERATED",
                 "attention_id": int(data.get("id") or 0),
                 "global_attention_id": str(data.get("global_attention_id") or ""),
@@ -2418,28 +2641,10 @@ class OfflineAdmissionStore:
             rows = con.execute(
                 """SELECT * FROM sync_outbox WHERE sync_status IN ('PENDING','RETRY')
                    ORDER BY created_at_effective_utc,device_local_sequence,event_uuid
-                   LIMIT ?""", (max(1, min(int(limit), 500)),)
+                   LIMIT ?""",
+                (max(1, min(int(limit), 500)),),
             ).fetchall()
-        return [
-            SyncEvent(
-                event_uuid=str(row["event_uuid"]), entity_type=str(row["entity_type"]),
-                entity_uuid=str(row["entity_uuid"]), operation=str(row["operation"]),
-                payload=json.loads(row["payload_json"]),
-                operational_session_id=str(row["operational_session_id"]),
-                generation=int(row["generation"]), device_id=str(row["device_id"]),
-                created_at=str(row["created_at"]), base_version=int(row["base_version"] or 0),
-                operational_source_id=str(row["operational_source_id"] or ""),
-                turn_id=_as_int_or_none(row["turn_id"]),
-                origin_user_id=str(row["origin_user_id"] or ""),
-                origin_username=str(row["origin_username"] or ""),
-                created_at_device=str(row["created_at_device"] or row["created_at"]),
-                created_at_effective_utc=str(
-                    row["created_at_effective_utc"] or row["created_at"]
-                ),
-                device_local_sequence=int(row["device_local_sequence"] or 0),
-                server_time_offset_ms=int(row["server_time_offset_ms"] or 0),
-            ) for row in rows
-        ]
+        return [self._sync_event_from_outbox_row(row) for row in rows]
 
     def pending_count(self) -> int:
         self.initialize()
@@ -2497,11 +2702,13 @@ class OfflineAdmissionStore:
         *,
         limit: int = 100,
         central_seed_id: str = "",
+        global_attention_id: str = "",
     ) -> int:
         """Recupera atenciones legacy sin outbox, en lotes acotados e idempotentes."""
         self.initialize()
         queued = 0
         seed_id = str(central_seed_id or "").strip()
+        target_id = self._normalize_repair_attention_id(global_attention_id)
         with self.connection() as con:
             runtime = con.execute(
                 "SELECT * FROM sync_runtime_context WHERE singleton=1"
@@ -2525,7 +2732,19 @@ class OfflineAdmissionStore:
                 if "representante" in turn_columns
                 else ""
             )
-            if seed_id:
+            if target_id:
+                rows = con.execute(
+                    f"""SELECT a.*,p.global_patient_id AS patient_global_id,
+                               {legacy_representative} AS legacy_turn_representative
+                       FROM atenciones a
+                       LEFT JOIN pacientes p ON p.id=a.paciente_id
+                       {turn_join}
+                       WHERE REPLACE(LOWER(a.global_attention_id),'-','')=
+                             REPLACE(LOWER(?),'-','')
+                       ORDER BY a.id DESC LIMIT 1""",
+                    (target_id,),
+                ).fetchall()
+            elif seed_id:
                 rows = con.execute(
                     f"""SELECT a.*,p.global_patient_id AS patient_global_id,
                                {legacy_representative} AS legacy_turn_representative
@@ -2583,14 +2802,19 @@ class OfflineAdmissionStore:
                 created_at_effective = str(
                     data.get("created_at_effective_utc") or created_at_device
                 )
-                event_identity = (
-                    f"hospital-admission-seed:{seed_id}:{entity_uuid}"
-                    if seed_id
-                    else f"hospital-admission-reconcile:{entity_uuid}:{version}"
+                event_uuid = self._recovery_event_uuid(
+                    seed_id=seed_id,
+                    target_id=target_id,
+                    entity_uuid=entity_uuid,
+                    version=version,
+                    operational_session_id=str(runtime["operational_session_id"]),
+                    generation=int(runtime["generation"]),
                 )
-                event_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, event_identity))
                 is_deleted = bool(data.get("is_deleted"))
+                from admission_reentry import reentry_payload
+
                 payload = {
+                    **reentry_payload(con, data),
                     "event_type": (
                         "ATTENTION_DELETED" if is_deleted else "ATTENTION_RECONCILED"
                     ),
@@ -2602,7 +2826,7 @@ class OfflineAdmissionStore:
                         or data.get("patient_global_id")
                         or ""
                     ),
-                    "turn_id": int(data.get("turno_id") or runtime["operational_turn_id"] or 0),
+                    "turn_id": self._recovery_projection_turn_id(data, runtime),
                     "local_turn_id": int(data.get("turno_id") or 0),
                     "name": str(data.get("nombre") or ""),
                     "sex": str(data.get("sexo") or ""),
@@ -2623,12 +2847,16 @@ class OfflineAdmissionStore:
                         data.get("is_deleted")
                         or str(data.get("estado") or "").upper() == "ANULADA"
                     ),
-                    "deleted_at": str(data.get("deleted_at") or data.get("anulada_at") or ""),
+                    "deleted_at": str(
+                        data.get("deleted_at") or data.get("anulada_at") or ""
+                    ),
                     "deleted_by_user_id": str(
                         data.get("deleted_by_user_id") or data.get("anulada_por") or ""
                     ),
                     "delete_event_uuid": str(data.get("delete_event_uuid") or ""),
-                    "delete_reason": str(data.get("delete_reason") or data.get("anulada_motivo") or ""),
+                    "delete_reason": str(
+                        data.get("delete_reason") or data.get("anulada_motivo") or ""
+                    ),
                     "version": version,
                     "source_instance_id": source_instance_id,
                     "operational_source_id": str(
@@ -2647,18 +2875,22 @@ class OfflineAdmissionStore:
                     "origin_device_id": str(
                         data.get("origin_device_id") or runtime["device_id"] or ""
                     ),
-                    "admission_username": str(runtime["active_username"] or ""),
+                    "admission_username": self._recovery_admission_username(
+                        data, runtime
+                    ),
                     "captured_by_username": str(
                         data.get("captured_by_username")
                         or data.get("legacy_turn_representative")
                         or runtime["active_username"]
                         or ""
                     ),
-                    "origin_user_id": str(runtime["active_user_id"] or ""),
+                    "origin_user_id": self._recovery_origin_user_id(data, runtime),
                     "created_at_device": created_at_device,
                     "created_at_effective_utc": created_at_effective,
                     "device_local_sequence": local_sequence,
-                    "updated_at": str(data.get("updated_at") or data.get("created_at") or ""),
+                    "updated_at": str(
+                        data.get("updated_at") or data.get("created_at") or ""
+                    ),
                     "reconciliation_status": (
                         "CENTRAL_SEED" if seed_id else "LEGACY_RECOVERY"
                     ),
@@ -2680,36 +2912,38 @@ class OfflineAdmissionStore:
                         str(runtime["operational_session_id"]),
                         str(runtime["operational_source_id"]),
                         int(runtime["generation"]),
-                        int(data.get("operational_turn_id") or data.get("turno_id") or 0),
+                        int(
+                            data.get("operational_turn_id") or data.get("turno_id") or 0
+                        ),
                         str(runtime["device_id"]),
                         str(runtime["active_user_id"] or ""),
                         str(runtime["active_username"] or ""),
                         created_at_device,
                         created_at_effective,
                         local_sequence,
-                        int((con.execute(
-                            "SELECT valor FROM app_metadata "
-                            "WHERE clave='sync.server_time_offset_ms'"
-                        ).fetchone() or [0])[0] or 0),
+                        int(
+                            (
+                                con.execute(
+                                    "SELECT valor FROM app_metadata "
+                                    "WHERE clave='sync.server_time_offset_ms'"
+                                ).fetchone()
+                                or [0]
+                            )[0]
+                            or 0
+                        ),
                         0,
                         _timestamp(),
                     ),
                 )
                 inserted = int(con.execute("SELECT changes()").fetchone()[0] or 0)
-                if seed_id:
-                    con.execute(
-                        """UPDATE sync_outbox
-                              SET sync_status='PENDING',sent_at=NULL,last_error=NULL
-                            WHERE event_uuid=?""",
-                        (event_uuid,),
-                    )
-                    con.execute(
-                        """INSERT OR IGNORE INTO sync_seed_entities(
-                               central_seed_id,entity_uuid,event_uuid,queued_at
-                           ) VALUES(?,?,?,?)""",
-                        (seed_id, entity_uuid, event_uuid, _timestamp()),
-                    )
-                queued += inserted
+                queued += self._finalize_recovery_outbox(
+                    con,
+                    seed_id=seed_id,
+                    target_id=target_id,
+                    entity_uuid=entity_uuid,
+                    event_uuid=event_uuid,
+                    inserted=inserted,
+                )
         return queued
 
     def recent_attention_entity_ids(self, *, limit: int = 100) -> list[str]:
@@ -2977,6 +3211,8 @@ class OfflineAdmissionStore:
                    WHERE REPLACE(LOWER(COALESCE(global_patient_id,'')),'-','')=
                          REPLACE(LOWER(?),'-','')
                      AND COALESCE(operational_turn_id,turno_id)=?
+                     AND dia_operativo_id=?
+                     AND COALESCE(es_reingreso,0)=0 AND ?=0
                      AND UPPER(TRIM(COALESCE(nombre,'')))=UPPER(TRIM(?))
                      AND COALESCE(is_deleted,0)=0
                    ORDER BY id
@@ -2986,6 +3222,8 @@ class OfflineAdmissionStore:
                     _as_int_or_none(values.get("operational_turn_id"))
                     or _as_int_or_none(values.get("turno_id"))
                     or 0,
+                    int(operational_day_id),
+                    values.get("es_reingreso", 0),
                     str(values.get("nombre") or ""),
                 ),
             ).fetchall()
@@ -3100,7 +3338,7 @@ class OfflineAdmissionStore:
             if not attention_columns or not patient_columns:
                 raise SyncConflict("La base local de Admisión no está inicializada.")
             existing = con.execute(
-                """SELECT id,version,server_revision,sync_state,is_deleted FROM atenciones
+                """SELECT id,version,server_revision,sync_state,is_deleted,dia_operativo_id FROM atenciones
                    WHERE REPLACE(LOWER(global_attention_id),'-','')=
                          REPLACE(LOWER(?),'-','')
                       OR id=(
@@ -3259,7 +3497,7 @@ class OfflineAdmissionStore:
                         con,
                         "pacientes",
                         {
-                            "nombre": str(payload.get("name") or "SIN NOMBRE"),
+                            "nombre": patient_autocomplete_name(payload.get("name")) or "SIN NOMBRE",
                             "sexo": str(payload.get("sex") or ""),
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
@@ -3280,14 +3518,10 @@ class OfflineAdmissionStore:
 
                 if existing:
                     updates = {
+                        **_remote_reentry_fields(con, payload, patient_id, int(existing[5])),
                         "nombre": str(payload.get("name") or "SIN NOMBRE"),
-                        "sexo": str(payload.get("sex") or ""),
-                        "edad_num": _as_int_or_none(payload.get("age")),
-                        "unidad": str(payload.get("age_unit") or "Años"),
+                        "admission_username": str(payload.get("admission_username") or ""),
                         "cedula": str(payload.get("cedula") or ""),
-                        "telefono": str(payload.get("phone") or ""),
-                        "direccion": str(payload.get("address") or ""),
-                        "nacionalidad": str(payload.get("nationality") or ""),
                         "ars": str(payload.get("ars") or ""),
                         "nss": str(payload.get("nss") or ""),
                         "hoja": str(payload.get("detail_sheet") or ""),
@@ -3316,23 +3550,30 @@ class OfflineAdmissionStore:
                         ),
                         "generation": _as_int_or_none(event.get("generation")),
                         "operational_turn_id": _as_int_or_none(
-                            event.get("turn_id") or payload.get("turn_id")
+                            payload.get("turn_id") or event.get("turn_id")
                         ),
                         "created_at_device": created_at_device,
                         "created_at_effective_utc": created_at_effective,
                         "device_local_sequence": local_sequence,
                         "captured_by_user_id": str(
-                            event.get("origin_user_id")
-                            or payload.get("origin_user_id")
+                            payload.get("origin_user_id")
+                            or event.get("origin_user_id")
                             or ""
                         ),
                         "captured_by_username": str(
-                            event.get("origin_username")
+                            payload.get("captured_by_username")
                             or payload.get("admission_username")
+                            or event.get("origin_username")
                             or ""
                         ),
                         "reconciliation_status": reconciliation_status,
                     }
+                    updates.update({
+                        column: (_as_int_or_none(payload[field]) if field == "age"
+                                 else str(payload[field] or ""))
+                        for field, column in ATTENTION_DEMOGRAPHIC_FIELDS.items()
+                        if field in payload
+                    })
                     selected = [
                         (key, value) for key, value in updates.items() if key in attention_columns
                     ]
@@ -3353,14 +3594,19 @@ class OfflineAdmissionStore:
                         raise SyncConflict(
                             "No existe un turno local abierto para materializar la atención remota."
                         )
+                    clinical_day, reentry_fields = _remote_visit_metadata(
+                        con, payload, patient_id, int(turn[1])
+                    )
                     self._insert_remote_attention_or_alias(
                         con,
                         {
+                            **reentry_fields,
                             "paciente_id": patient_id,
-                            "dia_operativo_id": int(turn[1]),
+                            "dia_operativo_id": clinical_day,
                             "turno_id": int(turn[0]),
                             "nss": str(payload.get("nss") or ""),
                             "nombre": str(payload.get("name") or "SIN NOMBRE"),
+                            "admission_username": str(payload.get("admission_username") or ""),
                             "sexo": str(payload.get("sex") or ""),
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
@@ -3390,19 +3636,20 @@ class OfflineAdmissionStore:
                             ),
                             "generation": _as_int_or_none(event.get("generation")),
                             "operational_turn_id": _as_int_or_none(
-                                event.get("turn_id") or payload.get("turn_id")
+                                payload.get("turn_id") or event.get("turn_id")
                             ),
                             "created_at_device": created_at_device,
                             "created_at_effective_utc": created_at_effective,
                             "device_local_sequence": local_sequence,
                             "captured_by_user_id": str(
-                                event.get("origin_user_id")
-                                or payload.get("origin_user_id")
+                                payload.get("origin_user_id")
+                                or event.get("origin_user_id")
                                 or ""
                             ),
                             "captured_by_username": str(
-                                event.get("origin_username")
+                                payload.get("captured_by_username")
                                 or payload.get("admission_username")
+                                or event.get("origin_username")
                                 or ""
                             ),
                             "reconciliation_status": reconciliation_status,
@@ -3422,7 +3669,7 @@ class OfflineAdmissionStore:
                         },
                         attention_columns,
                         entity_uuid,
-                        int(turn[1]),
+                        clinical_day,
                         patient_id,
                     )
                 if is_restore:
@@ -3593,6 +3840,11 @@ class OfflineAdmissionStore:
                         """INSERT OR IGNORE INTO sync_applied_events(event_uuid,applied_at)
                            VALUES(?,?)""",
                         (event_uuid, _timestamp()),
+                    )
+                    con.execute(
+                        """UPDATE sync_conflicts SET resolved_at=?,resolution='MATERIALIZATION_RETRIED'
+                           WHERE event_uuid=? AND resolved_at IS NULL""",
+                        (_timestamp(), event_uuid),
                     )
                     applied += 1
                     OPERATIONAL_LOG.info(
@@ -3766,6 +4018,141 @@ class OfflineAdmissionStore:
         )
         return dict(current) if current else None
 
+    @staticmethod
+    def _sync_event_from_outbox_row(row: Mapping[str, Any]) -> SyncEvent:
+        return SyncEvent(
+            event_uuid=str(row["event_uuid"]),
+            entity_type=str(row["entity_type"]),
+            entity_uuid=str(row["entity_uuid"]),
+            operation=str(row["operation"]),
+            payload=json.loads(row["payload_json"]),
+            operational_session_id=str(row["operational_session_id"]),
+            generation=int(row["generation"]),
+            device_id=str(row["device_id"]),
+            created_at=str(row["created_at"]),
+            base_version=int(row["base_version"] or 0),
+            operational_source_id=str(row["operational_source_id"] or ""),
+            turn_id=_as_int_or_none(row["turn_id"]),
+            origin_user_id=str(row["origin_user_id"] or ""),
+            origin_username=str(row["origin_username"] or ""),
+            created_at_device=str(row["created_at_device"] or row["created_at"]),
+            created_at_effective_utc=str(
+                row["created_at_effective_utc"] or row["created_at"]
+            ),
+            device_local_sequence=int(row["device_local_sequence"] or 0),
+            server_time_offset_ms=int(row["server_time_offset_ms"] or 0),
+        )
+
+    @staticmethod
+    def _normalize_repair_attention_id(value: Any) -> str:
+        if not value:
+            return ""
+        try:
+            return str(uuid.UUID(str(value)))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("global_attention_id no es válido.") from exc
+
+    @staticmethod
+    def _recovery_event_uuid(
+        *,
+        seed_id: str,
+        target_id: str,
+        entity_uuid: str,
+        version: int,
+        operational_session_id: str,
+        generation: int,
+    ) -> str:
+        if seed_id:
+            identity = f"hospital-admission-seed:{seed_id}:{entity_uuid}"
+        elif target_id:
+            identity = (
+                "hospital-admission-selected-repair:"
+                f"{entity_uuid}:{version}:{operational_session_id}:{generation}"
+            )
+        else:
+            identity = f"hospital-admission-reconcile:{entity_uuid}:{version}"
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+
+    @staticmethod
+    def _recovery_projection_turn_id(
+        data: Mapping[str, Any], runtime: Mapping[str, Any]
+    ) -> int:
+        return int(
+            data.get("operational_turn_id")
+            or data.get("turno_id")
+            or runtime["operational_turn_id"]
+            or 0
+        )
+
+    @staticmethod
+    def _recovery_admission_username(
+        data: Mapping[str, Any], runtime: Mapping[str, Any]
+    ) -> str:
+        return str(
+            data.get("admission_username")
+            or data.get("captured_by_username")
+            or data.get("legacy_turn_representative")
+            or runtime["active_username"]
+            or ""
+        )
+
+    @staticmethod
+    def _recovery_origin_user_id(
+        data: Mapping[str, Any], runtime: Mapping[str, Any]
+    ) -> str:
+        return str(
+            data.get("captured_by_user_id") or runtime["active_user_id"] or ""
+        )
+
+    @staticmethod
+    def _finalize_recovery_outbox(
+        con: sqlite3.Connection,
+        *,
+        seed_id: str,
+        target_id: str,
+        entity_uuid: str,
+        event_uuid: str,
+        inserted: int,
+    ) -> int:
+        if target_id or seed_id:
+            reactivated = con.execute(
+                """UPDATE sync_outbox
+                      SET sync_status='PENDING',sent_at=NULL,last_error=NULL
+                    WHERE event_uuid=? AND sync_status<>'PENDING'""",
+                (event_uuid,),
+            )
+        if target_id:
+            return int(bool(inserted or reactivated.rowcount))
+        if seed_id:
+            con.execute(
+                """INSERT OR IGNORE INTO sync_seed_entities(
+                       central_seed_id,entity_uuid,event_uuid,queued_at
+                   ) VALUES(?,?,?,?)""",
+                (seed_id, entity_uuid, event_uuid, _timestamp()),
+            )
+        return inserted
+
+    def pending_attention_event(self, global_attention_id: str) -> SyncEvent | None:
+        """Return the newest queued repair for one exact attention identity."""
+        try:
+            normalized = str(uuid.UUID(str(global_attention_id)))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        self.initialize()
+        with self.connection() as con:
+            row = con.execute(
+                """SELECT * FROM sync_outbox
+                   WHERE entity_type='attention'
+                     AND REPLACE(LOWER(entity_uuid),'-','')=
+                         REPLACE(LOWER(?),'-','')
+                     AND sync_status IN ('PENDING','RETRY')
+                   ORDER BY rowid DESC LIMIT 1""",
+                (normalized,),
+            ).fetchone()
+        return self._sync_event_from_outbox_row(row) if row else None
+
+
+
 
 class OperationalSessionService:
     """Autoridad central de PRIMARY/SECONDARY; no reutiliza active_sessions."""
@@ -3821,6 +4208,285 @@ class OperationalSessionService:
                 json.dumps(dict(details or {}), ensure_ascii=False, sort_keys=True),
                 str(transition_id) if transition_id else None,
             ),
+        )
+
+    @staticmethod
+    def _decode_audit_details(value: Any) -> dict[str, Any]:
+        if isinstance(value, Mapping):
+            return dict(value)
+        if isinstance(value, str):
+            try:
+                decoded = json.loads(value)
+            except (TypeError, ValueError):
+                return {}
+            return dict(decoded) if isinstance(decoded, Mapping) else {}
+        return {}
+
+    @staticmethod
+    def _is_transition_unique_violation(exc: BaseException) -> bool:
+        current: BaseException | None = exc
+        while current is not None:
+            sqlstate = str(
+                getattr(current, "pgcode", "")
+                or getattr(current, "sqlstate", "")
+                or ""
+            )
+            diagnostic = getattr(current, "diag", None)
+            constraint = str(
+                getattr(diagnostic, "constraint_name", "") or ""
+            )
+            if (
+                sqlstate == "23505"
+                and constraint == "uq_admission_operational_transition"
+            ):
+                return True
+            current = current.__cause__ or current.__context__
+        return False
+
+    @staticmethod
+    def _handoff_semantic_differences(
+        stored: HandoffTransitionRequest,
+        requested: HandoffTransitionRequest,
+    ) -> tuple[str, ...]:
+        stored_values = stored.as_mapping()
+        requested_values = requested.as_mapping()
+        return tuple(
+            field_name
+            for field_name in stored_values
+            if stored_values[field_name] != requested_values[field_name]
+        )
+
+    @staticmethod
+    def _log_handoff_request(request: HandoffTransitionRequest) -> None:
+        OPERATIONAL_LOG.info(
+            "HANDOFF_REQUEST transition_id=%s actor_user_id=%s device_id=%s "
+            "source_id=%s expected_turn_id=%s expected_generation=%s "
+            "expected_revision=%s current_rep=%s target_rep=%s transition_type=%s",
+            request.transition_id,
+            request.actor_user_id,
+            request.primary_device_id,
+            request.operational_source_id,
+            request.previous_turn_id,
+            request.previous_generation,
+            request.expected_operational_revision,
+            request.current_representative_id,
+            request.target_representative_id,
+            request.transition_type,
+        )
+
+    @staticmethod
+    def _load_handoff_transition(con: Any, transition_id: str) -> dict[str, Any]:
+        row = con.execute(
+            """SELECT operational_session_id,event_type,details_json
+                 FROM admission_operational_audit
+                WHERE transition_id=%s
+                LIMIT 1""",
+            (str(transition_id),),
+        ).fetchone()
+        return _mapping(row)
+
+    def _reserve_handoff_transition(
+        self,
+        con: Any,
+        *,
+        request: HandoffTransitionRequest,
+        username: str,
+    ) -> dict[str, Any]:
+        """Reserve one transition id, recovering a concurrent unique conflict."""
+        con.execute("SAVEPOINT handoff_transition_reservation")
+        try:
+            self._audit(
+                con,
+                session_id=request.operational_session_id,
+                event_type=HANDOFF_TRANSITION_EVENT,
+                device_id=request.primary_device_id,
+                username=username,
+                generation=request.previous_generation,
+                transition_id=request.transition_id,
+                details={
+                    "contract_version": HANDOFF_CONTRACT_VERSION,
+                    "status": HANDOFF_TRANSITION_REQUESTED,
+                    "request": request.as_mapping(),
+                    "result": {},
+                },
+            )
+        except Exception as exc:
+            con.execute("ROLLBACK TO SAVEPOINT handoff_transition_reservation")
+            con.execute("RELEASE SAVEPOINT handoff_transition_reservation")
+            if not self._is_transition_unique_violation(exc):
+                raise
+            OPERATIONAL_LOG.warning(
+                "HANDOFF_TRANSITION_EXISTS transition_id=%s source=unique_violation",
+                request.transition_id,
+            )
+            existing = self._load_handoff_transition(con, request.transition_id)
+            if not existing:
+                raise AdmissionWriteBlocked(
+                    "HANDOFF_TRANSITION_STATE_MISMATCH: el identificador está ocupado "
+                    "pero no fue posible cargar su transición."
+                ) from exc
+            return existing
+        con.execute("RELEASE SAVEPOINT handoff_transition_reservation")
+        OPERATIONAL_LOG.info(
+            "HANDOFF_TRANSITION_INSERT transition_id=%s transition_type=%s",
+            request.transition_id,
+            request.transition_type,
+        )
+        return {}
+
+    def _recover_committed_handoff(
+        self,
+        *,
+        transition_row: Mapping[str, Any],
+        request: HandoffTransitionRequest,
+        current: OperationalSession,
+    ) -> PrimaryTransitionResult:
+        payload = self._decode_audit_details(transition_row.get("details_json"))
+        stored_request_value = payload.get("request")
+        if (
+            str(transition_row.get("event_type") or "") != HANDOFF_TRANSITION_EVENT
+            or int(payload.get("contract_version") or 0) != HANDOFF_CONTRACT_VERSION
+            or not isinstance(stored_request_value, Mapping)
+        ):
+            OPERATIONAL_LOG.error(
+                "HANDOFF_COLLISION event=TRANSITION_ID_COLLISION transition_id=%s "
+                "reason=legacy_or_invalid_contract",
+                request.transition_id,
+            )
+            raise TransitionIdCollision(
+                "TRANSITION_ID_COLLISION: el identificador pertenece a una transición "
+                "sin el contrato semántico requerido."
+            )
+        stored_request = HandoffTransitionRequest.from_mapping(stored_request_value)
+        differences = self._handoff_semantic_differences(stored_request, request)
+        if differences:
+            OPERATIONAL_LOG.error(
+                "HANDOFF_COLLISION event=TRANSITION_ID_COLLISION transition_id=%s fields=%s",
+                request.transition_id,
+                ",".join(differences),
+            )
+            raise TransitionIdCollision(
+                "TRANSITION_ID_COLLISION: la transición existente representa otra "
+                f"operación ({', '.join(differences)})."
+            )
+        if str(payload.get("status") or "") != HANDOFF_TRANSITION_COMMITTED:
+            raise AdmissionWriteBlocked(
+                "HANDOFF_TRANSITION_NOT_COMMITTED: la transición existe pero no está "
+                "confirmada."
+            )
+        result = payload.get("result")
+        if not isinstance(result, Mapping):
+            result = {}
+        expected_state = {
+            "operational_session_id": request.operational_session_id,
+            "operational_source_id": request.operational_source_id,
+            "turn_id": _as_int_or_none(result.get("new_turn_id")),
+            "generation": int(result.get("new_generation") or 0),
+            "operational_revision": int(
+                result.get("new_operational_revision") or 0
+            ),
+            "active_user_id": request.target_representative_id,
+            "primary_device_id": request.primary_device_id,
+            "primary_login_session_id": request.target_login_session_id,
+            "status": "ACTIVE",
+        }
+        current_values = {
+            "operational_session_id": current.operational_session_id,
+            "operational_source_id": current.operational_source_id,
+            "turn_id": current.turn_id,
+            "generation": current.generation,
+            "operational_revision": current.operational_revision,
+            "active_user_id": current.active_user_id,
+            "primary_device_id": current.primary_device_id,
+            "primary_login_session_id": current.primary_login_session_id,
+            "status": current.status,
+        }
+        state_differences = tuple(
+            name for name, expected in expected_state.items()
+            if current_values[name] != expected
+        )
+        if state_differences:
+            OPERATIONAL_LOG.error(
+                "HANDOFF_STATE_MISMATCH transition_id=%s fields=%s",
+                request.transition_id,
+                ",".join(state_differences),
+            )
+            raise AdmissionWriteBlocked(
+                "HANDOFF_STATE_MISMATCH: el estado central no corresponde al resultado "
+                f"confirmado ({', '.join(state_differences)})."
+            )
+        OPERATIONAL_LOG.info(
+            "HANDOFF_IDEMPOTENT_REPLAY transition_id=%s turn_id=%s generation=%s",
+            request.transition_id,
+            current.turn_id,
+            current.generation,
+        )
+        OPERATIONAL_LOG.info(
+            "HANDOFF_POST_COMMIT_RECOVERY transition_id=%s operational_revision=%s",
+            request.transition_id,
+            current.operational_revision,
+        )
+        invalidated = result.get("invalidated_login_session_ids") or ()
+        return PrimaryTransitionResult(
+            operational_session=current,
+            transition_id=request.transition_id,
+            invalidated_login_session_ids=tuple(str(item) for item in invalidated),
+            old_primary_login_session_id=str(
+                result.get("old_primary_login_session_id") or ""
+            ),
+            committed=True,
+            old_turn_id=_as_int_or_none(result.get("old_turn_id")),
+            new_turn_id=_as_int_or_none(result.get("new_turn_id")),
+            old_generation=int(result.get("old_generation") or 0),
+            new_generation=int(result.get("new_generation") or 0),
+            old_user_id=str(result.get("old_user_id") or ""),
+            new_user_id=str(result.get("new_user_id") or ""),
+            old_username=str(result.get("old_username") or ""),
+            new_username=str(result.get("new_username") or ""),
+            idempotent_replay=True,
+            recovered_after_commit=True,
+        )
+
+    @staticmethod
+    def _commit_handoff_transition(
+        con: Any,
+        *,
+        request: HandoffTransitionRequest,
+        result: Mapping[str, Any],
+        username: str,
+        generation: int,
+    ) -> None:
+        updated = con.execute(
+            """UPDATE admission_operational_audit
+                  SET username=%s,generation=%s,details_json=%s::jsonb
+                WHERE transition_id=%s AND event_type=%s""",
+            (
+                str(username),
+                int(generation),
+                json.dumps(
+                    {
+                        "contract_version": HANDOFF_CONTRACT_VERSION,
+                        "status": HANDOFF_TRANSITION_COMMITTED,
+                        "request": request.as_mapping(),
+                        "result": dict(result),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                request.transition_id,
+                HANDOFF_TRANSITION_EVENT,
+            ),
+        )
+        if int(getattr(updated, "rowcount", 0) or 0) != 1:
+            raise AdmissionWriteBlocked(
+                "HANDOFF_TRANSITION_STATE_MISMATCH: no fue posible confirmar el ledger "
+                "idempotente."
+            )
+        OPERATIONAL_LOG.info(
+            "HANDOFF_COMMIT transition_id=%s transition_type=%s generation=%s",
+            request.transition_id,
+            request.transition_type,
+            generation,
         )
 
     @staticmethod
@@ -4591,8 +5257,8 @@ class OperationalSessionService:
 
     def heartbeat(self, *, operational_session_id: str, device_id: str) -> None:
         with self.connection_factory() as con:
-            con.execute("UPDATE admission_operational_devices SET last_seen=NOW() WHERE operational_session_id=%s AND device_id=%s AND detached_at IS NULL", (operational_session_id, device_id))
             con.execute("UPDATE admission_operational_sessions SET primary_last_seen=NOW(),updated_at=NOW() WHERE operational_session_id=%s AND primary_device_id=%s AND status='ACTIVE'", (operational_session_id,device_id))
+            con.execute("UPDATE admission_operational_devices SET last_seen=NOW() WHERE operational_session_id=%s AND device_id=%s AND detached_at IS NULL", (operational_session_id, device_id))
 
 
     def resolve_operational_state(
@@ -4954,6 +5620,10 @@ class OperationalSessionService:
         primary_device_id: str,
         new_turn_id: int | None,
         expected_generation: int,
+        expected_operational_revision: int | None = None,
+        expected_previous_turn_id: int | None = None,
+        expected_operational_source_id: str = "",
+        expected_current_representative_id: Any = None,
         new_turn_code: str = "",
         transition_id: str | None = None,
         changed_by: str = "",
@@ -4976,12 +5646,7 @@ class OperationalSessionService:
                 "SELECT pg_advisory_xact_lock(hashtext(%s))",
                 ("admission-operational-session",),
             )
-            duplicate = con.execute(
-                """SELECT operational_session_id,details_json
-                     FROM admission_operational_audit
-                    WHERE transition_id=%s LIMIT 1""",
-                (transition_uuid,),
-            ).fetchone()
+            duplicate = self._load_handoff_transition(con, transition_uuid)
             row = con.execute(
                 """SELECT * FROM admission_operational_sessions
                     WHERE operational_session_id=%s FOR UPDATE""",
@@ -4990,37 +5655,78 @@ class OperationalSessionService:
             current = self._row_to_session(row)
             if not current or current.status != "ACTIVE":
                 raise AdmissionWriteBlocked("La sesión operativa ya no está activa.")
+            request = HandoffTransitionRequest(
+                transition_id=transition_uuid,
+                transition_type=ADMIN_TURN_OVERRIDE_TRANSITION_TYPE,
+                operational_session_id=str(operational_session_id),
+                operational_source_id=str(
+                    expected_operational_source_id or current.operational_source_id
+                ),
+                previous_turn_id=(
+                    _as_int_or_none(expected_previous_turn_id)
+                    if expected_previous_turn_id is not None
+                    else current.turn_id
+                ),
+                previous_generation=int(expected_generation),
+                expected_operational_revision=int(
+                    expected_operational_revision
+                    if expected_operational_revision is not None
+                    else current.operational_revision
+                ),
+                current_representative_id=str(
+                    canonical_user_id(expected_current_representative_id)
+                    or str(expected_current_representative_id or "").strip()
+                    or current.active_user_id
+                ),
+                target_representative_id=current.active_user_id,
+                actor_user_id=str(actor_user_id or ""),
+                actor_username=str(changed_by or ""),
+                primary_device_id=str(primary_device_id),
+                target_login_session_id=current.primary_login_session_id,
+                requested_turn_id=requested_turn_id,
+                allocate_central_turn_id=bool(allocate_central_turn_id),
+                new_turn_code=str(new_turn_code or "").strip(),
+                trigger=TRIGGER_ADMIN_TURN_OVERRIDE,
+                reason=str(reason or ""),
+                invalidate_secondaries=False,
+                invalidate_only_previous_user_secondaries=False,
+            )
+            self._log_handoff_request(request)
 
             if duplicate:
-                duplicate_data = _mapping(duplicate)
-                details_value = duplicate_data.get("details_json") or {}
-                if isinstance(details_value, str):
-                    try:
-                        details_value = json.loads(details_value)
-                    except (TypeError, ValueError):
-                        details_value = {}
-                details = dict(details_value or {})
-                return PrimaryTransitionResult(
-                    operational_session=current,
-                    transition_id=transition_uuid,
-                    committed=True,
-                    old_turn_id=_as_int_or_none(details.get("old_turn_id")),
-                    new_turn_id=current.turn_id,
-                    old_generation=int(details.get("old_generation") or current.generation),
-                    new_generation=current.generation,
-                    old_user_id=current.active_user_id,
-                    new_user_id=current.active_user_id,
-                    old_username=current.active_username,
-                    new_username=current.active_username,
+                OPERATIONAL_LOG.info(
+                    "HANDOFF_TRANSITION_EXISTS transition_id=%s source=preflight",
+                    transition_uuid,
+                )
+                return self._recover_committed_handoff(
+                    transition_row=duplicate,
+                    request=request,
+                    current=current,
                 )
 
+            if current.operational_source_id != request.operational_source_id:
+                raise AdmissionWriteBlocked(
+                    "La identidad operacional cambió antes de aplicar. Actualice e intente de nuevo."
+                )
+            if current.turn_id != request.previous_turn_id:
+                raise AdmissionWriteBlocked(
+                    "El turno cambió antes de aplicar. Actualice e intente de nuevo."
+                )
             if current.primary_device_id != str(primary_device_id):
                 raise AdmissionWriteBlocked(
                     "Solo el dispositivo principal puede cambiar el turno."
                 )
-            if current.generation != int(expected_generation):
+            if current.generation != request.previous_generation:
                 raise AdmissionWriteBlocked(
                     "La sesión operativa cambió antes de aplicar. Actualice e intente de nuevo."
+                )
+            if current.operational_revision != request.expected_operational_revision:
+                raise AdmissionWriteBlocked(
+                    "La revisión operacional cambió antes de aplicar. Actualice e intente de nuevo."
+                )
+            if current.active_user_id != request.current_representative_id:
+                raise AdmissionWriteBlocked(
+                    "El representante cambió antes de aplicar. Actualice e intente de nuevo."
                 )
             primary_row = con.execute(
                 """SELECT station_role FROM admission_operational_devices
@@ -5045,11 +5751,32 @@ class OperationalSessionService:
                     "estación PRIMARY puede cambiar el turno de Admisión."
                 )
 
-            target_turn_id = (
-                self._allocate_next_central_turn_id(con)
-                if allocate_central_turn_id
-                else requested_turn_id
-            )
+            if allocate_central_turn_id:
+                return self._correct_turn_schedule(con, current, request)
+
+            target_turn_id = requested_turn_id
+            if current.turn_id != target_turn_id:
+                raced_transition = self._reserve_handoff_transition(
+                    con,
+                    request=request,
+                    username=str(changed_by or current.active_username),
+                )
+                if raced_transition:
+                    replay_row = con.execute(
+                        "SELECT * FROM admission_operational_sessions "
+                        "WHERE operational_session_id=%s FOR UPDATE",
+                        (operational_session_id,),
+                    ).fetchone()
+                    replay_state = self._row_to_session(replay_row)
+                    if replay_state is None:
+                        raise AdmissionWriteBlocked(
+                            "HANDOFF_STATE_MISMATCH: no fue posible releer el estado central."
+                        )
+                    return self._recover_committed_handoff(
+                        transition_row=raced_transition,
+                        request=request,
+                        current=replay_state,
+                    )
             effective_turn_code = str(new_turn_code or current.turn_code or "").strip()
             turn_duration_hours = operational_turn_duration_hours(effective_turn_code)
 
@@ -5061,8 +5788,8 @@ class OperationalSessionService:
                     device_id=primary_device_id,
                     username=str(changed_by or current.active_username),
                     generation=current.generation,
-                    transition_id=transition_uuid,
                     details={
+                        "transition_id": transition_uuid,
                         "actor_user_id": str(actor_user_id or ""),
                         "old_turn_id": current.turn_id,
                         "new_turn_id": target_turn_id,
@@ -5145,6 +5872,7 @@ class OperationalSessionService:
                 raise AdmissionWriteBlocked("No fue posible confirmar el nuevo turno.")
 
             details = {
+                "transition_id": transition_uuid,
                 "old_turn_id": current.turn_id,
                 "new_turn_id": changed.turn_id,
                 "old_generation": current.generation,
@@ -5159,6 +5887,26 @@ class OperationalSessionService:
                 "reason": str(reason or "")[:240],
                 "trigger": TRIGGER_ADMIN_TURN_OVERRIDE,
             }
+            self._commit_handoff_transition(
+                con,
+                request=request,
+                result={
+                    "old_turn_id": current.turn_id,
+                    "new_turn_id": changed.turn_id,
+                    "old_generation": current.generation,
+                    "new_generation": changed.generation,
+                    "old_operational_revision": current.operational_revision,
+                    "new_operational_revision": changed.operational_revision,
+                    "old_user_id": current.active_user_id,
+                    "new_user_id": changed.active_user_id,
+                    "old_username": current.active_username,
+                    "new_username": changed.active_username,
+                    "old_primary_login_session_id": current.primary_login_session_id,
+                    "invalidated_login_session_ids": [],
+                },
+                username=str(changed_by or current.active_username),
+                generation=changed.generation,
+            )
             self._audit(
                 con,
                 session_id=operational_session_id,
@@ -5170,7 +5918,6 @@ class OperationalSessionService:
                 device_id=primary_device_id,
                 username=str(changed_by or current.active_username),
                 generation=changed.generation,
-                transition_id=transition_uuid,
                 details=details,
             )
             self._audit(
@@ -5197,7 +5944,6 @@ class OperationalSessionService:
                 device_id=primary_device_id,
                 username=str(changed_by or current.active_username),
                 generation=changed.generation,
-                transition_id=transition_uuid,
                 details=identity_details,
             )
             OPERATIONAL_LOG.info(
@@ -5228,6 +5974,106 @@ class OperationalSessionService:
             new_user_id=changed.active_user_id,
             old_username=current.active_username,
             new_username=changed.active_username,
+        )
+
+    def _correct_turn_schedule(
+        self,
+        con: Any,
+        current: OperationalSession,
+        request: HandoffTransitionRequest,
+    ) -> PrimaryTransitionResult:
+        """Correct the schedule without closing or splitting the admission cohort."""
+        code = request.new_turn_code or current.turn_code
+        if code not in {"8AM_8AM", "8AM_8PM", "8PM_8AM"}:
+            raise AdmissionWriteBlocked("Seleccione un horario de turno válido.")
+        if current.turn_id is None or not current.turn_started_at:
+            raise AdmissionWriteBlocked(
+                "El turno no tiene una identidad e inicio confirmados."
+            )
+        duplicate = self._reserve_handoff_transition(
+            con,
+            request=request,
+            username=request.actor_username,
+        )
+        if duplicate:
+            return self._recover_committed_handoff(
+                transition_row=duplicate,
+                request=request,
+                current=current,
+            )
+        con.execute(
+            """UPDATE admission_operational_sessions
+                  SET turn_code=%s,
+                      turn_ends_at=turn_started_at+(%s*INTERVAL '1 hour'),
+                      operational_revision=operational_revision+1,
+                      changed_by=%s,change_reason=%s,updated_at=NOW()
+                WHERE operational_session_id=%s""",
+            (
+                code,
+                operational_turn_duration_hours(code),
+                request.actor_username,
+                request.reason[:240],
+                current.operational_session_id,
+            ),
+        )
+        updated = self._row_to_session(
+            con.execute(
+                "SELECT * FROM admission_operational_sessions WHERE operational_session_id=%s",
+                (current.operational_session_id,),
+            ).fetchone()
+        )
+        if updated is None:
+            raise AdmissionWriteBlocked(
+                "No fue posible confirmar la corrección de horario."
+            )
+        interval = con.execute(
+            """UPDATE admission_operational_turn_intervals SET nominal_ends_at=%s
+                WHERE operational_session_id=%s AND turn_id=%s
+                  AND generation=%s AND ended_at IS NULL""",
+            (
+                updated.turn_ends_at,
+                current.operational_session_id,
+                current.turn_id,
+                current.generation,
+            ),
+        )
+        if interval.rowcount != 1:
+            raise AdmissionWriteBlocked("El intervalo abierto del turno no es único.")
+        self._commit_handoff_transition(
+            con,
+            request=request,
+            username=request.actor_username,
+            generation=updated.generation,
+            result={
+                "old_turn_id": current.turn_id,
+                "new_turn_id": updated.turn_id,
+                "old_generation": current.generation,
+                "new_generation": updated.generation,
+                "old_operational_revision": current.operational_revision,
+                "new_operational_revision": updated.operational_revision,
+                "old_user_id": current.active_user_id,
+                "new_user_id": updated.active_user_id,
+                "old_username": current.active_username,
+                "new_username": updated.active_username,
+                "old_primary_login_session_id": current.primary_login_session_id,
+                "invalidated_login_session_ids": [],
+                "schedule_only": True,
+                "old_turn_code": current.turn_code,
+                "new_turn_code": updated.turn_code,
+            },
+        )
+        return PrimaryTransitionResult(
+            operational_session=updated,
+            transition_id=request.transition_id,
+            committed=True,
+            old_turn_id=current.turn_id,
+            new_turn_id=updated.turn_id,
+            old_generation=current.generation,
+            new_generation=updated.generation,
+            old_user_id=current.active_user_id,
+            new_user_id=updated.active_user_id,
+            old_username=current.active_username,
+            new_username=updated.active_username,
         )
 
     def admin_change_admission_turn(
@@ -5263,6 +6109,10 @@ class OperationalSessionService:
         primary_device_id: str,
         new_turn_id: int | None,
         expected_generation: int,
+        expected_operational_revision: int | None = None,
+        expected_previous_turn_id: int | None = None,
+        expected_operational_source_id: str = "",
+        expected_current_representative_id: Any = None,
         new_turn_code: str = "",
         transition_id: str | None = None,
         reason: str = "Cambio administrativo de turno",
@@ -5300,6 +6150,10 @@ class OperationalSessionService:
             new_turn_id=new_turn_id,
             new_turn_code=new_turn_code,
             expected_generation=expected_generation,
+            expected_operational_revision=expected_operational_revision,
+            expected_previous_turn_id=expected_previous_turn_id,
+            expected_operational_source_id=expected_operational_source_id,
+            expected_current_representative_id=expected_current_representative_id,
             transition_id=transition_id,
             changed_by=actor_username,
             reason=reason,
@@ -5326,6 +6180,11 @@ class OperationalSessionService:
         new_user: Mapping[str, Any] | Any,
         new_turn_id: int | None,
         expected_generation: int,
+        expected_operational_revision: int | None = None,
+        expected_previous_turn_id: int | None = None,
+        expected_operational_source_id: str = "",
+        expected_current_representative_id: Any = None,
+        actor_user_id: Any = None,
         new_turn_code: str = "",
         transition_id: str | None = None,
         changed_by: str = "",
@@ -5359,11 +6218,6 @@ class OperationalSessionService:
                 "SELECT pg_advisory_xact_lock(hashtext(%s))",
                 ("admission-operational-session",),
             )
-            duplicate = con.execute(
-                """SELECT operational_session_id,details_json FROM admission_operational_audit
-                   WHERE transition_id=%s LIMIT 1""",
-                (transition_uuid,),
-            ).fetchone()
             row = con.execute(
                 """SELECT * FROM admission_operational_sessions
                    WHERE operational_session_id=%s FOR UPDATE""",
@@ -5372,35 +6226,83 @@ class OperationalSessionService:
             current = self._row_to_session(row)
             if not current or current.status != "ACTIVE":
                 raise AdmissionWriteBlocked("La sesión operativa ya no está activa.")
+            request = HandoffTransitionRequest(
+                transition_id=transition_uuid,
+                transition_type=HANDOFF_TRANSITION_TYPE,
+                operational_session_id=str(operational_session_id),
+                operational_source_id=str(
+                    expected_operational_source_id or current.operational_source_id
+                ),
+                previous_turn_id=(
+                    _as_int_or_none(expected_previous_turn_id)
+                    if expected_previous_turn_id is not None
+                    else current.turn_id
+                ),
+                previous_generation=int(expected_generation),
+                expected_operational_revision=int(
+                    expected_operational_revision
+                    if expected_operational_revision is not None
+                    else current.operational_revision
+                ),
+                current_representative_id=str(
+                    canonical_user_id(expected_current_representative_id)
+                    or str(expected_current_representative_id or "").strip()
+                    or current.active_user_id
+                ),
+                target_representative_id=str(new_user_id),
+                actor_user_id=str(
+                    canonical_user_id(actor_user_id)
+                    or str(actor_user_id or "").strip()
+                    or new_user_id
+                ),
+                actor_username=str(changed_by or new_username),
+                primary_device_id=str(primary_device_id),
+                target_login_session_id=str(new_login_session_id),
+                requested_turn_id=_as_int_or_none(new_turn_id),
+                allocate_central_turn_id=bool(allocate_central_turn_id),
+                new_turn_code=str(new_turn_code or "").strip(),
+                trigger=str(trigger or TRIGGER_USER_REQUESTED_HANDOFF),
+                reason=str(reason or ""),
+                invalidate_secondaries=bool(invalidate_secondaries),
+                invalidate_only_previous_user_secondaries=bool(
+                    invalidate_only_previous_user_secondaries
+                ),
+            )
+            self._log_handoff_request(request)
+            duplicate = self._load_handoff_transition(con, transition_uuid)
             if duplicate:
-                duplicate_data = _mapping(duplicate)
-                details_value = duplicate_data.get("details_json") or {}
-                if isinstance(details_value, str):
-                    try:
-                        details_value = json.loads(details_value)
-                    except (TypeError, ValueError):
-                        details_value = {}
-                details = dict(details_value or {})
-                return PrimaryTransitionResult(
-                    operational_session=current,
-                    transition_id=transition_uuid,
-                    committed=True,
-                    old_turn_id=_as_int_or_none(details.get("old_turn_id")),
-                    new_turn_id=current.turn_id,
-                    old_generation=int(details.get("old_generation") or 0),
-                    new_generation=current.generation,
-                    old_user_id=str(details.get("old_user_id") or ""),
-                    new_user_id=current.active_user_id,
-                    old_username=str(details.get("old_username") or ""),
-                    new_username=current.active_username,
+                OPERATIONAL_LOG.info(
+                    "HANDOFF_TRANSITION_EXISTS transition_id=%s source=preflight",
+                    transition_uuid,
+                )
+                return self._recover_committed_handoff(
+                    transition_row=duplicate,
+                    request=request,
+                    current=current,
+                )
+            if current.operational_source_id != request.operational_source_id:
+                raise AdmissionWriteBlocked(
+                    "La identidad operacional cambió antes de aplicar. Actualice e intente de nuevo."
+                )
+            if current.turn_id != request.previous_turn_id:
+                raise AdmissionWriteBlocked(
+                    "El turno cambió antes de aplicar. Actualice e intente de nuevo."
                 )
             if current.primary_device_id != str(primary_device_id):
                 raise AdmissionWriteBlocked(
                     "Solo el dispositivo principal puede cambiar el usuario operativo."
                 )
-            if current.generation != int(expected_generation):
+            if current.generation != request.previous_generation:
                 raise AdmissionWriteBlocked(
                     "La sesión operativa cambió antes de aplicar. Actualice e intente de nuevo."
+                )
+            if current.operational_revision != request.expected_operational_revision:
+                raise AdmissionWriteBlocked(
+                    "La revisión operacional cambió antes de aplicar. Actualice e intente de nuevo."
+                )
+            if current.active_user_id != request.current_representative_id:
+                raise AdmissionWriteBlocked(
+                    "El representante cambió antes de aplicar. Actualice e intente de nuevo."
                 )
             if same_user(current, new_user):
                 raise AdmissionWriteBlocked(SAME_USER_HANDOFF_MESSAGE)
@@ -5419,6 +6321,27 @@ class OperationalSessionService:
                 if allocate_central_turn_id
                 else _as_int_or_none(new_turn_id)
             )
+            raced_transition = self._reserve_handoff_transition(
+                con,
+                request=request,
+                username=new_username,
+            )
+            if raced_transition:
+                replay_row = con.execute(
+                    "SELECT * FROM admission_operational_sessions "
+                    "WHERE operational_session_id=%s FOR UPDATE",
+                    (operational_session_id,),
+                ).fetchone()
+                replay_state = self._row_to_session(replay_row)
+                if replay_state is None:
+                    raise AdmissionWriteBlocked(
+                        "HANDOFF_STATE_MISMATCH: no fue posible releer el estado central."
+                    )
+                return self._recover_committed_handoff(
+                    transition_row=raced_transition,
+                    request=request,
+                    current=replay_state,
+                )
             effective_turn_code = str(new_turn_code or current.turn_code or "").strip()
             turn_duration_hours = operational_turn_duration_hours(effective_turn_code)
             if (
@@ -5469,6 +6392,7 @@ class OperationalSessionService:
             )
             new_generation = current.generation + 1
             handoff_details = {
+                "transition_id": transition_uuid,
                 "old_user_id": current.active_user_id,
                 "old_username": current.active_username,
                 "new_user_id": new_user_id,
@@ -5486,7 +6410,6 @@ class OperationalSessionService:
                 device_id=primary_device_id,
                 username=new_username,
                 generation=current.generation,
-                transition_id=transition_uuid,
                 details=handoff_details,
             )
             con.execute(
@@ -5578,6 +6501,29 @@ class OperationalSessionService:
             changed = self._row_to_session(changed_row)
             if changed is None:
                 raise AdmissionWriteBlocked("No fue posible confirmar la transición operativa.")
+            transition_result_details = {
+                "old_turn_id": current.turn_id,
+                "new_turn_id": changed.turn_id,
+                "old_generation": current.generation,
+                "new_generation": changed.generation,
+                "old_operational_revision": current.operational_revision,
+                "new_operational_revision": changed.operational_revision,
+                "old_user_id": current.active_user_id,
+                "new_user_id": changed.active_user_id,
+                "old_username": current.active_username,
+                "new_username": changed.active_username,
+                "old_primary_login_session_id": current.primary_login_session_id,
+                "invalidated_login_session_ids": list(
+                    secondary_logins if invalidate_secondaries else ()
+                ),
+            }
+            self._commit_handoff_transition(
+                con,
+                request=request,
+                result=transition_result_details,
+                username=new_username,
+                generation=changed.generation,
+            )
             self._audit(
                 con,
                 session_id=operational_session_id,
@@ -5585,8 +6531,8 @@ class OperationalSessionService:
                 device_id=primary_device_id,
                 username=new_username,
                 generation=changed.generation,
-                transition_id=transition_uuid,
                 details={
+                    "transition_id": transition_uuid,
                     "old_user_id": current.active_user_id,
                     "old_username": current.active_username,
                     "new_user_id": new_user_id,
@@ -5609,8 +6555,8 @@ class OperationalSessionService:
                 device_id=primary_device_id,
                 username=new_username,
                 generation=changed.generation,
-                transition_id=transition_uuid,
                 details={
+                    "transition_id": transition_uuid,
                     **handoff_details,
                     "operational_revision": changed.operational_revision,
                 },
@@ -5657,7 +6603,6 @@ class OperationalSessionService:
                 device_id=primary_device_id,
                 username=new_username,
                 generation=changed.generation,
-                transition_id=transition_uuid,
                 details=identity_details,
             )
             OPERATIONAL_LOG.info(
@@ -6675,8 +7620,8 @@ class AdmissionCloudRepository:
             "service_date": str(data.get("service_date") or ""),
             "service_time": str(data.get("service_time") or ""),
             "service_type": str(data.get("service_type") or "EMERGENCIA"),
-            "specialty": str(data.get("specialty") or ""),
-            "detail_sheet": "GENERADA" if data.get("has_detail_sheet") else "",
+            "specialty": resolve_specialty(data),
+            "detail_sheet": (resolve_specialty(data) or "GENERADA") if data.get("has_detail_sheet") else "",
             "source_status": str(data.get("source_status") or "ACTIVA"),
             "created_at_device": str(data.get("created_at_device") or effective_at),
             "created_at_effective_utc": effective_at,
@@ -6770,10 +7715,14 @@ class AdmissionCloudRepository:
                     LIMIT 1""",
                 (normalized, bool(include_deleted)),
             ).fetchone()
-        if not row:
-            return None
-        result = _mapping(row)
-        result["event"] = self._readthrough_event(result)
+            if not row:
+                return None
+            result = _mapping(row)
+            event = self._readthrough_event(result)
+            event["payload_json"] = restore_attention_demographics(
+                con, normalized, event["payload_json"]
+            )
+        result["event"] = event
         return result
 
     def current_turn_attention_events(
@@ -6782,6 +7731,7 @@ class AdmissionCloudRepository:
         operational_source_id: str,
         turn_id: int,
         limit: int = 500,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Read authoritative projection rows for one distributed turn only."""
         source_id = str(operational_source_id or "").strip()
@@ -6794,7 +7744,8 @@ class AdmissionCloudRepository:
                           latest.event_uuid::TEXT AS latest_event_uuid,
                           latest.sequence AS latest_sequence,
                           latest.operation AS latest_operation,
-                          latest.payload_json AS latest_payload
+                          CASE WHEN p.latest_payload_json IS NULL OR p.latest_payload_json='{}'::jsonb
+                               THEN latest.payload_json ELSE NULL END AS latest_payload
                      FROM admission_attention_projection p
                      LEFT JOIN LATERAL (
                          SELECT e.event_uuid,e.sequence,e.operation,e.payload_json
@@ -6812,10 +7763,23 @@ class AdmissionCloudRepository:
                              COALESCE(p.origin_device_id,'') ASC,
                              COALESCE(p.device_local_sequence,0) ASC,
                              COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT) ASC
-                    LIMIT %s""",
-                (source_id, effective_turn_id, max(1, min(int(limit), 500))),
+                    LIMIT %s OFFSET %s""",
+                (source_id, effective_turn_id, max(1, min(int(limit), 500)), max(0, int(offset))),
             ).fetchall()
         return [self._readthrough_event(_mapping(row)) for row in rows]
+
+    def current_turn_attention_pages(self, *, operational_source_id, turn_id, limit=500):
+        page_size = max(1, min(int(limit), 500))
+        offset = 0
+        while True:
+            events = self.current_turn_attention_events(
+                operational_source_id=operational_source_id,
+                turn_id=turn_id, limit=page_size, offset=offset,
+            )
+            yield events
+            if len(events) < page_size:
+                return
+            offset += len(events)
 
     def cancel_attention(
         self,
@@ -6888,7 +7852,16 @@ class AdmissionCloudRepository:
             created_at_device=now,
             created_at_effective_utc=now,
         )
-        self.push_event(event)
+        try:
+            self.push_event(event)
+        except SyncConflict as exc:
+            try:
+                detail = json.loads(str(exc))
+            except ValueError:
+                detail = {}
+            if isinstance(detail, dict) and detail.get("reason_code") in BILLED_ATTENTION_REASONS:
+                raise ValueError(detail["message"]) from exc
+            raise
         OPERATIONAL_LOG.info(
             "ATTENTION_VOIDED global_attention_id=%s actor=%s event_uuid=%s",
             global_attention_id,
@@ -6967,8 +7940,8 @@ class AdmissionCloudRepository:
                     "service_date": str(data.get("service_date") or ""),
                     "service_time": str(data.get("service_time") or ""),
                     "service_type": str(data.get("service_type") or "EMERGENCIA"),
-                    "specialty": str(data.get("specialty") or ""),
-                    "detail_sheet": "GENERADA" if data.get("has_detail_sheet") else "",
+                    "specialty": resolve_specialty(data),
+                    "detail_sheet": (resolve_specialty(data) or "GENERADA") if data.get("has_detail_sheet") else "",
                     "source_status": str(data.get("source_status") or "ACTIVA"),
                     "is_deleted": is_deleted,
                     "deleted_at": str(data.get("deleted_at") or ""),
@@ -7124,7 +8097,7 @@ class AdmissionCloudRepository:
         )
         is_restore = operation == "RESTORE_ATTENTION"
         existing_tombstone = con.execute(
-            """SELECT is_deleted,server_revision,turn_id,original_turn_id
+            """SELECT is_deleted,server_revision,turn_id,original_turn_id,latest_payload_json
                FROM admission_attention_projection
                WHERE global_attention_id=%s""",
             (global_attention_id,),
@@ -7136,6 +8109,12 @@ class AdmissionCloudRepository:
                     ensure_ascii=False,
                 )
             )
+        previous_payload = (existing_tombstone[4] or {}) if existing_tombstone else {}
+        payload.update({
+            field: previous_payload[field]
+            for field in ATTENTION_DEMOGRAPHIC_FIELDS
+            if field in previous_payload and field not in payload
+        })
         global_patient_id = str(payload.get("global_patient_id") or "").strip() or None
         operational_source_id = str(
             payload.get("operational_source_id") or ""
@@ -7243,7 +8222,7 @@ class AdmissionCloudRepository:
             nss,
             cedula,
             service_type,
-            str(payload.get("specialty") or ""),
+            resolve_specialty(payload),
             str(payload.get("admission_username") or ""),
             status,
             bool(sheet),
@@ -7362,7 +8341,7 @@ class AdmissionCloudRepository:
                 nss,
                 cedula,
                 service_type,
-                str(payload.get("specialty") or ""),
+                resolve_specialty(payload),
                 str(payload.get("admission_username") or ""),
                 status,
                 bool(sheet),
@@ -7418,7 +8397,10 @@ class AdmissionCloudRepository:
             ).fetchone()
             if not device:
                 raise AdmissionWriteBlocked("El equipo no pertenece a la sesión operativa.")
-            actor = str(event.payload.get("admission_username") or "").strip()
+            actor = str(
+                event.payload.get("operational_username")
+                or event.payload.get("admission_username") or ""
+            ).strip()
             if actor and actor.casefold() != str(session[0] or "").strip().casefold():
                 raise AdmissionWriteBlocked(
                     "El usuario del evento no coincide con el usuario operativo principal."
@@ -7500,7 +8482,10 @@ class AdmissionCloudRepository:
             ).fetchone()
             if not device:
                 raise AdmissionWriteBlocked("El equipo no pertenece a la sesión operativa.")
-            actor = str(event.payload.get("admission_username") or "").strip()
+            actor = str(
+                event.payload.get("operational_username")
+                or event.payload.get("admission_username") or ""
+            ).strip()
             if (
                 not stale_generation
                 and actor
@@ -7553,6 +8538,11 @@ class AdmissionCloudRepository:
                 raise SyncConflict(
                     json.dumps(dict(remote[0] if remote else {}), ensure_ascii=False)
                 )
+            if (
+                operation == "DELETE"
+                and event_to_store.entity_type.casefold() == "attention"
+            ):
+                reject_delete_of_billed_attention(con, event_to_store.entity_uuid)
             row = con.execute(
                 """INSERT INTO admission_sync_events(
                        event_uuid,entity_type,entity_uuid,operation,payload_json,
@@ -7690,7 +8680,7 @@ class AdmissionCloudRepository:
             nss,
             cedula,
             service_type,
-            str(payload.get("specialty") or ""),
+            resolve_specialty(payload),
             str(payload.get("admission_username") or event.origin_username or ""),
             status,
             bool(str(payload.get("detail_sheet") or "").strip()),
@@ -7992,7 +8982,14 @@ class AdmissionCloudRepository:
     def events_after(self, cursor: int, *, limit: int = 200) -> list[dict[str, Any]]:
         with self.connection_factory() as con:
             rows = con.execute(
-                "SELECT * FROM admission_sync_events WHERE sequence>%s ORDER BY sequence LIMIT %s",
+                """SELECT sequence,event_uuid,entity_type,entity_uuid,operation,
+                          payload_json,operational_session_id,operational_source_id,
+                          turn_id,generation,origin_device_id,origin_user_id,origin_username,
+                          base_version,resulting_version,created_at,received_at,
+                          created_at_device,created_at_effective_utc,device_local_sequence,
+                          server_time_offset_ms,reconciliation_status,cloud_event_seq,
+                          server_received_at
+                     FROM admission_sync_events WHERE sequence>%s ORDER BY sequence LIMIT %s""",
                 (max(0,int(cursor)),max(1,min(int(limit),500))),
             ).fetchall()
         return [_mapping(row) for row in rows]
@@ -8002,8 +8999,8 @@ class AdmissionCloudRepository:
         with self.connection_factory() as con:
             row = con.execute(
                 """SELECT f.minimum_available_sequence,f.checkpoint_sequence,
-                          COALESCE((SELECT MAX(e.sequence)
-                                      FROM admission_sync_events e),0) AS latest_sequence,
+                          GREATEST(f.checkpoint_sequence,COALESCE((SELECT MAX(e.sequence)
+                                      FROM admission_sync_events e),0)) AS latest_sequence,
                           NOW() AS server_time
                      FROM admission_replication_event_floors f
                     WHERE f.stream_name='ATTENTION'"""
@@ -8173,6 +9170,29 @@ class AdmissionCloudRepository:
                 repaired += 1
         return repaired
 
+    def missing_projection_entity_ids(self, entity_uuids: list[str]) -> list[str]:
+        """Return valid requested UUIDs that lack a central projection row."""
+        normalized = []
+        for value in entity_uuids:
+            try:
+                normalized.append(str(uuid.UUID(str(value))))
+            except (ValueError, TypeError, AttributeError):
+                continue
+        normalized = list(dict.fromkeys(normalized))
+        if not normalized:
+            return []
+        with self.connection_factory() as con:
+            rows = con.execute(
+                """SELECT requested.entity_uuid::TEXT
+                   FROM UNNEST(%s::uuid[]) requested(entity_uuid)
+                   LEFT JOIN admission_attention_projection projection
+                     ON projection.global_attention_id=requested.entity_uuid
+                   WHERE projection.global_attention_id IS NULL""",
+                (normalized,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+
 
 class AdmissionSyncService:
     """Push/pull incremental; la aplicaci\u00f3n concreta decide c\u00f3mo aplicar cada evento."""
@@ -8186,6 +9206,7 @@ class AdmissionSyncService:
         self._stalled_event: dict[str, Any] | None = None
         self._expired_event_window: dict[str, Any] | None = None
         self._last_recovery_queries = 0
+        self._recent_projection_repair_complete = False
         cursor_reader = getattr(self.store, "last_cloud_cursor", None)
         initial_cursor = int(cursor_reader()) if callable(cursor_reader) else 0
         self._last_pull_metrics: dict[str, Any] = {
@@ -8299,6 +9320,7 @@ class AdmissionSyncService:
         try:
             uploaded = self.cloud.push_events(events)
         except Exception as exc:  # noqa: BLE001 - límite de transporte externo
+            raise_service_restriction(exc)
             if is_temporary_connection_error(exc):
                 for event in events:
                     self.store.mark_retry(event.event_uuid, exc)
@@ -8350,6 +9372,7 @@ class AdmissionSyncService:
                 )
                 result["conflicts"] += 1
             except Exception as exc:
+                raise_service_restriction(exc)
                 if is_temporary_connection_error(exc):
                     self.store.mark_retry(event.event_uuid, exc)
                     OPERATIONAL_LOG.warning(
@@ -8545,6 +9568,7 @@ class AdmissionSyncService:
         previous_identity = getattr(self, "_last_reconciled_turn_identity", None)
         if not force and previous_identity == identity:
             return 0
+        self._last_reconciled_turn_identity = None
         OPERATIONAL_LOG.info(
             "CURRENT_TURN_RECONCILE_START source=%s turn_id=%s",
             source_id,
@@ -8553,37 +9577,14 @@ class AdmissionSyncService:
         loader = getattr(self.cloud, "current_turn_attention_events", None)
         if not callable(loader):
             return 0
-        events = list(
-            loader(
-                operational_source_id=source_id,
-                turn_id=effective_turn_id,
-                limit=limit,
-            )
-            or []
-        )
-        missing_before = sum(
-            not self.store.is_remote_event_materialized(event) for event in events
-        )
-        if missing_before:
-            OPERATIONAL_LOG.info(
-                "CURRENT_TURN_RECONCILE_MISSING source=%s turn_id=%s count=%s",
-                source_id,
-                effective_turn_id,
-                missing_before,
-            )
-        materialized = self.store.hydrate_remote_events(events) if events else 0
-        estimated_bytes = _estimated_transport_bytes(events)
-        unresolved = sum(
-            not self.store.is_remote_event_materialized(event) for event in events
-        )
-        if unresolved:
-            OPERATIONAL_LOG.warning(
-                "CURRENT_TURN_RECONCILE_PENDING source=%s turn_id=%s unresolved=%s",
-                source_id,
-                effective_turn_id,
-                unresolved,
-            )
-            return materialized
+        materialized = estimated_bytes = row_count = 0
+        for events in self._current_turn_pages(source_id, effective_turn_id, limit):
+            materialized += self.store.hydrate_remote_events(events) if events else 0
+            estimated_bytes += _estimated_transport_bytes(events)
+            row_count += len(events)
+            if any(not self.store.is_remote_event_materialized(event) for event in events):
+                OPERATIONAL_LOG.warning("CURRENT_TURN_RECONCILE_PENDING source=%s turn_id=%s", source_id, effective_turn_id)
+                return materialized
         self._last_reconciled_turn_identity = identity
         OPERATIONAL_LOG.info(
             "CURRENT_TURN_RECONCILE_DONE source=%s turn_id=%s count=%s "
@@ -8591,9 +9592,37 @@ class AdmissionSyncService:
             source_id,
             effective_turn_id,
             materialized,
-            len(events),
+            row_count,
             estimated_bytes,
         )
+        return materialized
+
+    def _current_turn_pages(self, source_id, turn_id, limit):
+        page_loader = getattr(self.cloud, "current_turn_attention_pages", None)
+        if callable(page_loader):
+            yield from page_loader(
+                operational_source_id=source_id, turn_id=turn_id, limit=limit
+            )
+        else:
+            yield list(self.cloud.current_turn_attention_events(
+                operational_source_id=source_id, turn_id=turn_id, limit=limit
+            ) or [])
+
+    def _bootstrap_operational_cache(self, window, source_id, turn_id):
+        """New replicas hydrate only the current turn; history stays read-through."""
+        if self.store.last_cloud_cursor() or not source_id or not turn_id:
+            return 0
+        if not callable(getattr(self.cloud, "current_turn_attention_pages", None)):
+            return 0
+        checkpoint = int(window.get("latest_sequence") or 0)
+        if checkpoint <= 0:
+            return 0
+        materialized = self.reconcile_current_turn(
+            operational_source_id=source_id, turn_id=turn_id, force=True
+        )
+        if self._last_reconciled_turn_identity != (source_id, int(turn_id)):
+            raise RuntimeError("No se confirmó la réplica del turno actual; cursor conservado.")
+        self.store.set_last_cloud_cursor(checkpoint)
         return materialized
 
     def recover_stalled_historical_cursor(
@@ -8708,6 +9737,8 @@ class AdmissionSyncService:
     ) -> dict[str, Any] | None:
         """Canonical online-central/offline-outbox cancellation workflow."""
         if online:
+            if not self.ensure_attention_projected(global_attention_id):
+                return None
             central = self.cloud.cancel_attention(
                 global_attention_id,
                 current_user=current_user,
@@ -8765,9 +9796,10 @@ class AdmissionSyncService:
         window = self._load_event_window(fallback_limit=pull_limit)
         server_time = window.get("server_time") or self.cloud.server_time()
         clock = self.store.update_server_time_offset(server_time)
+        bootstrapped = self._bootstrap_operational_cache(window, operational_source_id, turn_id)
         # Pull once before push so remote tombstones/conflicts win over stale
         # local outbox records without needing the former second full pull.
-        pulled = self.pull_cloud_changes(limit=pull_limit, window=window)
+        pulled = bootstrapped + self.pull_cloud_changes(limit=pull_limit, window=window)
         checkpoint_recovered = 0
         if bool(self._last_pull_metrics.get("stalled")):
             checkpoint_recovered = self.recover_stalled_historical_cursor(
@@ -8783,6 +9815,7 @@ class AdmissionSyncService:
             self._local_recovery_complete = recovered < max(1, int(push_limit))
         push_started = perf_counter()
         pushed = self.push_outbox(limit=push_limit)
+        replayed = self.repair_recent_projections_once(limit=500)
         push_ms = (perf_counter() - push_started) * 1000.0
         cursor_after = self.store.last_cloud_cursor()
         total_ms = (perf_counter() - cycle_started) * 1000.0
@@ -8790,7 +9823,7 @@ class AdmissionSyncService:
             **pushed,
             "pulled": pulled,
             "recovered": recovered,
-            "replayed": 0,
+            "replayed": replayed,
             "backfilled": 0,
             "checkpoint_recovered": checkpoint_recovered,
             "server_time_offset_ms": int(clock["server_time_offset_ms"]),
@@ -8834,6 +9867,73 @@ class AdmissionSyncService:
             str(bool(self._last_pull_metrics.get("guarded"))).lower(),
         )
         return result
+
+    def _missing_projection_ids(self, entity_uuids: list[str]) -> list[str]:
+        checker = getattr(self.cloud, "missing_projection_entity_ids", None)
+        if callable(checker):
+            return list(checker(entity_uuids) or [])
+        single_checker = getattr(self.cloud, "projection_has_attention", None)
+        if not callable(single_checker):
+            return []
+        return [value for value in entity_uuids if not single_checker(value)]
+
+    def repair_projection_entities(self, entity_uuids: list[str]) -> int:
+        """Restore missing central projections from events or the exact local row."""
+        missing = self._missing_projection_ids(entity_uuids)
+        if not missing:
+            return 0
+        rematerialize = getattr(self.cloud, "rematerialize_attention_events", None)
+        repaired = int(rematerialize(missing) or 0) if callable(rematerialize) else 0
+        remaining = self._missing_projection_ids(missing)
+        queued_events = []
+        for entity_uuid in remaining:
+            self.store.queue_missing_attention_events(
+                limit=1,
+                global_attention_id=entity_uuid,
+            )
+            event = self.store.pending_attention_event(entity_uuid)
+            if event is not None:
+                queued_events.append(event)
+        if queued_events:
+            uploaded = self.cloud.push_events(queued_events)
+            acknowledged = [
+                event.event_uuid
+                for event in queued_events
+                if str(uuid.UUID(event.event_uuid)) in uploaded
+            ]
+            self.store.mark_uploaded_batch(acknowledged)
+            repaired += len(acknowledged)
+        unresolved = self._missing_projection_ids(remaining)
+        if unresolved:
+            raise SyncConflict(
+                "No fue posible reconstruir la proyección central de la atención."
+            )
+        return repaired
+
+    def repair_recent_projections_once(self, *, limit: int = 500) -> int:
+        if self._recent_projection_repair_complete:
+            return 0
+        loader = getattr(self.store, "recent_attention_entity_ids", None)
+        if not callable(loader):
+            self._recent_projection_repair_complete = True
+            return 0
+        entity_uuids = loader(limit=limit)
+        repaired = self.repair_projection_entities(entity_uuids)
+        self._recent_projection_repair_complete = True
+        return repaired
+
+    def ensure_attention_projected(self, global_attention_id: str) -> bool:
+        """Repair and verify one selected attention before a central operation."""
+        try:
+            normalized = str(uuid.UUID(str(global_attention_id)))
+        except (ValueError, TypeError, AttributeError):
+            return False
+        self.repair_projection_entities([normalized])
+        return not self._missing_projection_ids([normalized])
+
+
+
+
 
 
 class AdmissionSeedService:

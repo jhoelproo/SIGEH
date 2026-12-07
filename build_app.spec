@@ -31,6 +31,7 @@ V15_MODULE_FILES = tuple(
         "__init__.py",
         "admission_context.py",
         "admission_widget.py",
+        "derivaciones_gineco.py",
         "facturacion_tabs_pyside6.py",
         "project_bootstrap.py",
         "qt_compat.py",
@@ -60,6 +61,9 @@ ARS_HONORARIUM_MIGRATION = (
 )
 PRIMARY_LEASE_MIGRATION = (
     ROOT / "migrations" / "20260820_admission_primary_lease_generation.sql"
+)
+DIAGNOSIS_RECOMMENDATIONS_MIGRATION = (
+    ROOT / "migrations" / "20261024170830_diagnosis_recommendations.sql"
 )
 
 
@@ -105,9 +109,19 @@ REQUIRED_FILES = [
     ROOT / "app_icons.py",
     ROOT / "app_resources.py",
     ROOT / "admission_contract.py",
+    ROOT / "admission_billing_consistency.py",
+    ROOT / "admission_sheet_state.py",
+    ROOT / "excel_artifact.py",
+    ROOT / "billing_history_handoff.py",
+    ROOT / "admission_specialty.py",
+    ROOT / "excel_printing.py",
+    ROOT / "turn_excel_delivery.py",
     ROOT / "admission_bridge.py",
     ROOT / "admission_v15_adapter.py",
     ROOT / "admission_statistical_reports.py",
+    ROOT / "admission_report_tools.py",
+    ROOT / "admission_report_favorites.py",
+    ROOT / "admission_report_panels.py",
     ROOT / "admission_hybrid.py",
     ROOT / "admission_refresh_coordinator.py",
     ROOT / "patient_directory.py",
@@ -123,6 +137,9 @@ REQUIRED_FILES = [
     ROOT / "database_config.py",
     ROOT / "sigeh_product.py",
     ROOT / "sigeh_update.py",
+    ROOT / "update_download.py",
+    ROOT / "update_payload.py",
+    ROOT / "update_preparation.py",
     ROOT / "display_layout.py",
     ROOT / "historical_documents.py",
     ROOT / "receipt_documents.py",
@@ -133,6 +150,7 @@ REQUIRED_FILES = [
     BILLING_BYPASS_REVIEW_MIGRATION,
     ARS_HONORARIUM_MIGRATION,
     PRIMARY_LEASE_MIGRATION,
+    DIAGNOSIS_RECOMMENDATIONS_MIGRATION,
     SUMATRA_PDF,
     ASSETS / "logo.jpg",
     ASSETS / "favicon.ico",
@@ -275,6 +293,7 @@ main_datas = [
     (str(BILLING_BYPASS_REVIEW_MIGRATION), "migrations"),
     (str(ARS_HONORARIUM_MIGRATION), "migrations"),
     (str(PRIMARY_LEASE_MIGRATION), "migrations"),
+    (str(DIAGNOSIS_RECOMMENDATIONS_MIGRATION), "migrations"),
     (str(ADMISSION_CORE), "admission_source/emergency_core"),
     (str(ADMISSION_SOURCE / "facturacion_tabs.py"), "admission_source"),
     # V15 busca SumatraPDF directamente en sys._MEIPASS. En onedir este
@@ -314,7 +333,16 @@ main_hidden_imports = sorted(
             "logging.handlers",
             "PyPDF2",
             "admission_hybrid",
+            "admission_billing_consistency",
+            "admission_sheet_state",
+            "excel_artifact",
+            "billing_history_handoff",
+            "admission_specialty",
+            "excel_printing",
+            "turn_excel_delivery",
+            "gui_blocking_work",
             "admission_refresh_coordinator",
+            "recommendation_config_events",
             "patient_directory",
             "patient_seed_tool",
             "admission_database_import",
@@ -347,7 +375,13 @@ main_analysis = Analysis(
 main_analysis.datas = [
     entry
     for entry in main_analysis.datas
-    if not str(entry[0]).casefold().endswith(".log")
+    if not (
+        str(entry[0]).casefold().endswith((".log", ".pyc", ".pyo"))
+        or any(
+            part.casefold() == "__pycache__"
+            for part in Path(str(entry[0])).parts
+        )
+    )
 ]
 main_pyz = PYZ(main_analysis.pure)
 main_exe = EXE(
