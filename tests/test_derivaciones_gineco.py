@@ -377,7 +377,7 @@ def test_cedula_ausente_solo_es_excepcion_si_se_deriva(
         enlace.PREFERENCIA: enlace.SOLO_ENVIAR,
         enlace.PREFERENCIA_ENVIO: habilitada,
     }
-    for field in ("telefono", "cedula", "nss", "direccion", "nacionalidad", "ars"):
+    for field in ("telefono", "cedula", "nss", "direccion", "nacionalidad", "ars", "nacimiento"):
         getattr(app, f"entry_{field}").get.return_value = ""
     app.entry_nombre.get.return_value = "Paciente de prueba"
     app.entry_edad.get.return_value = "30"

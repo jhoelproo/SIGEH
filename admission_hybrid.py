@@ -31,6 +31,7 @@ from admission_contract import (
     normalize_service_type,
 )
 from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, patient_autocomplete_name, restore_attention_demographics
+from patient_birth_date import stored_birth_date
 from patient_directory import (
     POSTGRES_PATIENT_DIRECTORY_SCHEMA,
     upsert_patient_from_attention_connection,
@@ -1918,6 +1919,10 @@ class OfflineAdmissionStore:
             self._add_column(con, "pacientes", "nss_clean", "TEXT")
             self._add_column(con, "pacientes", "version", "INTEGER NOT NULL DEFAULT 1")
             self._add_column(con, "pacientes", "origin_device_id", "TEXT")
+            # Also added by the v20 migration; repeated here so the outbox
+            # triggers never reference a missing column.
+            self._add_column(con, "pacientes", "fecha_nacimiento", "TEXT")
+            self._add_column(con, "atenciones", "fecha_nacimiento", "TEXT")
             self._add_column(con, "atenciones", "global_attention_id", "TEXT")
             self._add_column(con, "atenciones", "global_patient_id", "TEXT")
             self._add_column(
@@ -2146,6 +2151,7 @@ class OfflineAdmissionStore:
                               'turn_id',COALESCE(c.operational_turn_id,a.turno_id),
                               'local_turn_id',a.turno_id,'name',a.nombre,'sex',a.sexo,
                               'age',a.edad_num,'age_unit',a.unidad,
+                              'birth_date',a.fecha_nacimiento,
                               'cedula',a.cedula,'phone',a.telefono,
                               'address',a.direccion,'nationality',a.nacionalidad,
                               'ars',a.ars,'nss',a.nss,'detail_sheet',a.hoja,
@@ -2187,7 +2193,7 @@ class OfflineAdmissionStore:
               WHERE a.id=NEW.id AND c.singleton=1;
             END;
             CREATE TRIGGER trg_admission_sync_attention_update
-            AFTER UPDATE OF nombre,sexo,edad_num,unidad,cedula,telefono,direccion,nacionalidad,
+            AFTER UPDATE OF nombre,sexo,edad_num,unidad,fecha_nacimiento,cedula,telefono,direccion,nacionalidad,
                             ars,hoja,fecha,hora,tipo_atencion,estado,nss,turno_id,
                             es_reingreso,atencion_origen_id,motivo_reingreso,autorizado_por
             ON atenciones
@@ -2249,6 +2255,7 @@ class OfflineAdmissionStore:
                               'turn_id',COALESCE(a.operational_turn_id,a.turno_id),
                               'local_turn_id',a.turno_id,'name',a.nombre,'sex',a.sexo,
                               'age',a.edad_num,'age_unit',a.unidad,
+                              'birth_date',a.fecha_nacimiento,
                               'cedula',a.cedula,'phone',a.telefono,
                               'address',a.direccion,'nationality',a.nacionalidad,
                               'ars',a.ars,'nss',a.nss,'detail_sheet',a.hoja,
@@ -3501,6 +3508,7 @@ class OfflineAdmissionStore:
                             "sexo": str(payload.get("sex") or ""),
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
+                            "fecha_nacimiento": stored_birth_date(payload.get("birth_date")) or None,
                             "cedula": str(payload.get("cedula") or ""),
                             "telefono": str(payload.get("phone") or ""),
                             "direccion": str(payload.get("address") or ""),
@@ -3570,6 +3578,8 @@ class OfflineAdmissionStore:
                     }
                     updates.update({
                         column: (_as_int_or_none(payload[field]) if field == "age"
+                                 else stored_birth_date(payload[field]) or None
+                                 if field == "birth_date"
                                  else str(payload[field] or ""))
                         for field, column in ATTENTION_DEMOGRAPHIC_FIELDS.items()
                         if field in payload
@@ -3610,6 +3620,7 @@ class OfflineAdmissionStore:
                             "sexo": str(payload.get("sex") or ""),
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
+                            "fecha_nacimiento": stored_birth_date(payload.get("birth_date")) or None,
                             "cedula": str(payload.get("cedula") or ""),
                             "telefono": str(payload.get("phone") or ""),
                             "direccion": str(payload.get("address") or ""),
@@ -8207,6 +8218,7 @@ class AdmissionCloudRepository:
                 nationality=str(payload.get("nationality") or ""),
                 ars=ars,
                 server_revision=int(version),
+                birth_date=str(payload.get("birth_date") or ""),
             )
         snapshot_hash = hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")

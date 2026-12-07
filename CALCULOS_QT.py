@@ -7287,8 +7287,12 @@ class AdmissionDocumentResolver:
                 "La identidad del documento no coincide con la atención seleccionada."
             )
         from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, restore_attention_demographics
+        # The sheet does not print the birth date: attentions saved before
+        # it existed must not cost an extra query.
         if resolved_identity.global_attention_id and any(
-            field not in payload for field in ATTENTION_DEMOGRAPHIC_FIELDS
+            field not in payload
+            for field in ATTENTION_DEMOGRAPHIC_FIELDS
+            if field != "birth_date"
         ):
             with self.connection_factory() as con:
                 payload = restore_attention_demographics(

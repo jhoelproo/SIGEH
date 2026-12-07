@@ -83,6 +83,13 @@ from emergency_core.session_context import (
 from emergency_core.single_instance import SingleInstanceGuard
 from primary_transfer_ui import request_primary_transfer
 from gui_blocking_work import run_without_freezing
+from patient_birth_date import (
+    BirthDateError,
+    age_at,
+    display_birth_date,
+    parse_birth_date,
+    stored_birth_date,
+)
 
 # PDF / Excel
 from reportlab.pdfgen import canvas
@@ -994,6 +1001,10 @@ def is_valid_nss_key(nss: str) -> bool:
     if len(nss) < 3:
         return False
     return True
+
+
+# Sexo preseleccionado al registrar un paciente nuevo (ver App.var_sexo).
+DEFAULT_NEW_PATIENT_SEX = "Femenino"
 
 
 def is_valid_cedula_key(cedula: str) -> bool:
@@ -2278,6 +2289,8 @@ class DatabaseManager:
 
         direccion = (datos.get("Dirección", "") or "").strip()
         nacionalidad = (datos.get("Nacionalidad", "") or "").strip()
+        # Empty keeps the known birth date; a new one corrects it.
+        fecha_nacimiento = stored_birth_date(datos.get("FechaNacimiento"))
         ars_canonico = normalizar_seguro(datos.get("Aseguradora (ARS)", ""), nss)
         cedula_db = cedula_clean if cedula_valida else None
         nss_db = nss_clean if nss_valido else None
@@ -2299,12 +2312,13 @@ class DatabaseManager:
                     nacionalidad=COALESCE(NULLIF(?,''),nacionalidad),ars=?,
                     nss=?,nss_clean=?,cedula_clean=COALESCE(?,cedula_clean),
                     telefono_clean=COALESCE(?,telefono_clean),provisional=0,
+                    fecha_nacimiento=COALESCE(NULLIF(?,''),fecha_nacimiento),
                     requiere_revision=0,updated_at=datetime('now','localtime')
                 WHERE id=?
                 """,
                 (
                     nombre,cedula_db,telefono_db,direccion,nacionalidad,ars_canonico,
-                    nss_db,nss_db,cedula_db,telefono_db,patient_id,
+                    nss_db,nss_db,cedula_db,telefono_db,fecha_nacimiento,patient_id,
                 ),
             )
         else:
@@ -2313,12 +2327,14 @@ class DatabaseManager:
                 """
                 INSERT INTO pacientes(
                     nombre,cedula,telefono,direccion,nacionalidad,ars,nss,
-                    nss_clean,cedula_clean,telefono_clean,provisional,requiere_revision
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    nss_clean,cedula_clean,telefono_clean,provisional,requiere_revision,
+                    fecha_nacimiento
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     nombre,cedula_db,telefono_db,direccion,nacionalidad,ars_canonico,
                     nss_db,nss_db,cedula_db,telefono_db,provisional,int(revision_nss),
+                    fecha_nacimiento or None,
                 ),
             )
             patient_id = int(cursor.lastrowid)
@@ -2492,8 +2508,9 @@ class DatabaseManager:
                         paciente_id,dia_operativo_id,turno_id,nss,nombre,sexo,edad_num,unidad,
                         cedula,telefono,direccion,nacionalidad,ars,hoja,fecha,hora,tipo_atencion,
                         estado,es_reingreso,atencion_origen_id,motivo_reingreso,autorizado_por,
-                        identidad_estado,requiere_revision,nss_clean,cedula_clean,telefono_clean
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVA',?,?,?,?,?,?,?,?,?)
+                        identidad_estado,requiere_revision,nss_clean,cedula_clean,telefono_clean,
+                        fecha_nacimiento
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVA',?,?,?,?,?,?,?,?,?,?)
                 ''', (
                     paciente_id,
                     dia_operativo_id,
@@ -2521,6 +2538,7 @@ class DatabaseManager:
                     nss_clean or None,
                     cedula_clean or None,
                     telefono_clean or None,
+                    stored_birth_date(datos.get('FechaNacimiento')) or None,
                 ))
             except sqlite3.IntegrityError as exc:
                 conn.rollback()
@@ -7049,8 +7067,9 @@ class App:
         self.entry_nombre.grid(row=3, column=0, columnspan=3, sticky="ew", padx=(4, 24), pady=(0, 10), ipady=6)
 
         self.lbl_sexo = lbl("Sexo", 2, 3, 2)
-        # Sin valor por defecto: el personal debe elegir el sexo explícitamente.
-        self.var_sexo = tk.StringVar(value="")
+        # Un paciente nuevo empieza en Femenino: la gran mayoría de las
+        # pacientes que atiende el hospital son mujeres (decisión del hospital).
+        self.var_sexo = tk.StringVar(value=DEFAULT_NEW_PATIENT_SEX)
         
         sexo_frame = tb.Frame(self.frame)
         self.sexo_frame = sexo_frame
@@ -7077,6 +7096,24 @@ class App:
         self.combo_unidad = tb.Combobox(self.frame, textvariable=self.unidad_edad,
                                         values=["Días", "Meses", "Años"], state="readonly")
         self.combo_unidad.grid(row=5, column=1, columnspan=2, sticky="ew", padx=(0, 24), pady=(0, 10), ipady=6)
+
+        # Optional: when known, the age is derived from it and locked, so it
+        # cannot go stale between visits (patient_birth_date).
+        self.lbl_nacimiento = lbl("Fecha de nacimiento", 4, 0)
+        self.entry_nacimiento = tb.Entry(self.frame)
+        try:
+            self.entry_nacimiento.setPlaceholderText("DD/MM/AAAA")
+            # The age column is narrow once the birth date sits before it.
+            self.entry_edad.setMinimumWidth(64)
+        except AttributeError:
+            pass
+        self.entry_nacimiento.grid(row=5, column=0, sticky="ew", padx=(4, 8), pady=(0, 10), ipady=6)
+        self.entry_nacimiento.bind(
+            "<KeyRelease>", lambda e: self._actualizar_edad_desde_nacimiento()
+        )
+        self.entry_nacimiento.bind(
+            "<FocusOut>", lambda e: self._actualizar_edad_desde_nacimiento()
+        )
 
         self.var_urgencia = tk.BooleanVar(value=False)
         self.check_urgencia = tb.Checkbutton(
@@ -7238,7 +7275,7 @@ class App:
         self.menu_contextual.add_command(label="Copiar", command=self._copiar)
         self.menu_contextual.add_command(label="Pegar", command=self._pegar)
         self.menu_contextual.add_command(label="Cortar", command=self._cortar)
-        for w in [self.entry_nombre, self.entry_edad, self.entry_cedula, self.entry_telefono,
+        for w in [self.entry_nombre, self.entry_nacimiento, self.entry_edad, self.entry_cedula, self.entry_telefono,
                   self.entry_direccion, self.entry_nacionalidad, self.entry_ars, self.entry_nss]:
             w.bind("<Button-3>", self.mostrar_menu_contextual)
 
@@ -7259,6 +7296,7 @@ class App:
 
         self.all_entries = [
             self.entry_nombre,
+            self.entry_nacimiento,
             self.entry_edad,
             self.entry_cedula,
             self.entry_telefono,
@@ -7273,7 +7311,7 @@ class App:
         self._configurar_accesibilidad_teclado()
 
         # FASE 9B: Vincular FocusIn/Out para Ctrl+Z por campo
-        for _w in (self.entry_nombre, self.entry_edad, self.entry_cedula,
+        for _w in (self.entry_nombre, self.entry_nacimiento, self.entry_edad, self.entry_cedula,
                    self.entry_telefono, self.entry_direccion,
                    self.entry_nacionalidad, self.entry_ars, self.entry_nss):
             try:
@@ -7681,6 +7719,7 @@ class App:
         """Keep form controls above their font-derived usable height."""
         entries = (
             "entry_nombre",
+            "entry_nacimiento",
             "entry_edad",
             "entry_cedula",
             "entry_telefono",
@@ -8369,7 +8408,7 @@ class App:
                 pass
 
             field_labels = (
-                self.lbl_nombre, self.lbl_sexo, self.lbl_edad, self.lbl_cedula,
+                self.lbl_nombre, self.lbl_sexo, self.lbl_nacimiento, self.lbl_edad, self.lbl_cedula,
                 self.lbl_telefono, self.lbl_direccion, self.lbl_nacionalidad,
                 self.lbl_ars, self.lbl_nss,
             )
@@ -8417,7 +8456,7 @@ class App:
                 f"QLineEdit:disabled{{color:{muted};background:{elevated_bg};}}"
             )
             for widget in (
-                self.entry_nombre, self.entry_edad, self.entry_cedula,
+                self.entry_nombre, self.entry_nacimiento, self.entry_edad, self.entry_cedula,
                 self.entry_telefono, self.entry_direccion, self.entry_nacionalidad,
                 self.entry_ars, self.entry_nss,
             ):
@@ -8915,27 +8954,29 @@ class App:
                 (self.entry_nombre, 3, 0, 6, "ew", (4, 4)),
                 (self.lbl_sexo, 4, 0, 6, "w", (4, 4)),
                 (self.sexo_frame, 5, 0, 6, "w", (4, 4)),
-                (self.lbl_edad, 6, 0, 6, "w", (4, 4)),
-                (self.entry_edad, 7, 0, 4, "ew", (4, 8)),
-                (self.combo_unidad, 7, 4, 2, "ew", (0, 4)),
-                (self.check_urgencia, 8, 0, 6, "w", (4, 4)),
-                (self.lbl_cedula, 9, 0, 6, "w", (4, 4)),
-                (self.entry_cedula, 10, 0, 6, "ew", (4, 4)),
-                (self.lbl_telefono, 11, 0, 6, "w", (4, 4)),
-                (self.entry_telefono, 12, 0, 6, "ew", (4, 4)),
-                (self.lbl_direccion, 13, 0, 6, "w", (4, 4)),
-                (self.entry_direccion, 14, 0, 6, "ew", (4, 4)),
-                (self.lbl_nacionalidad, 15, 0, 6, "w", (4, 4)),
-                (self.entry_nacionalidad, 16, 0, 6, "ew", (4, 4)),
-                (self.lbl_ars, 17, 0, 6, "w", (4, 4)),
-                (self.entry_ars, 18, 0, 6, "ew", (4, 4)),
-                (self.ars_detectado_label, 19, 0, 6, "w", (4, 4)),
-                (self.ars_suggestions, 20, 0, 6, "ew", (4, 4)),
-                (self.lbl_nss, 21, 0, 4, "w", (4, 4)),
-                (self.nss_detectado_label, 21, 4, 2, "w", (4, 4)),
-                (self.entry_nss, 22, 0, 6, "ew", (4, 4)),
-                (self.form_actions_separator, 23, 0, 6, "ew", (4, 4)),
-                (self.form_buttons, 24, 0, 6, "e", (4, 4)),
+                (self.lbl_nacimiento, 6, 0, 6, "w", (4, 4)),
+                (self.entry_nacimiento, 7, 0, 6, "ew", (4, 4)),
+                (self.lbl_edad, 8, 0, 6, "w", (4, 4)),
+                (self.entry_edad, 9, 0, 4, "ew", (4, 8)),
+                (self.combo_unidad, 9, 4, 2, "ew", (0, 4)),
+                (self.check_urgencia, 10, 0, 6, "w", (4, 4)),
+                (self.lbl_cedula, 11, 0, 6, "w", (4, 4)),
+                (self.entry_cedula, 12, 0, 6, "ew", (4, 4)),
+                (self.lbl_telefono, 13, 0, 6, "w", (4, 4)),
+                (self.entry_telefono, 14, 0, 6, "ew", (4, 4)),
+                (self.lbl_direccion, 15, 0, 6, "w", (4, 4)),
+                (self.entry_direccion, 16, 0, 6, "ew", (4, 4)),
+                (self.lbl_nacionalidad, 17, 0, 6, "w", (4, 4)),
+                (self.entry_nacionalidad, 18, 0, 6, "ew", (4, 4)),
+                (self.lbl_ars, 19, 0, 6, "w", (4, 4)),
+                (self.entry_ars, 20, 0, 6, "ew", (4, 4)),
+                (self.ars_detectado_label, 21, 0, 6, "w", (4, 4)),
+                (self.ars_suggestions, 22, 0, 6, "ew", (4, 4)),
+                (self.lbl_nss, 23, 0, 4, "w", (4, 4)),
+                (self.nss_detectado_label, 23, 4, 2, "w", (4, 4)),
+                (self.entry_nss, 24, 0, 6, "ew", (4, 4)),
+                (self.form_actions_separator, 25, 0, 6, "ew", (4, 4)),
+                (self.form_buttons, 26, 0, 6, "e", (4, 4)),
             )
         else:
             layout = (
@@ -8943,9 +8984,11 @@ class App:
                 (self.entry_nombre, 3, 0, 3, "ew", (4, 24)),
                 (self.lbl_sexo, 2, 3, 2, "w", (4, 10)),
                 (self.sexo_frame, 3, 3, 3, "w", (4, 4)),
-                (self.lbl_edad, 4, 0, 1, "w", (4, 10)),
-                (self.entry_edad, 5, 0, 1, "ew", (4, 8)),
-                (self.combo_unidad, 5, 1, 2, "ew", (0, 24)),
+                (self.lbl_nacimiento, 4, 0, 1, "w", (4, 10)),
+                (self.entry_nacimiento, 5, 0, 1, "ew", (4, 8)),
+                (self.lbl_edad, 4, 1, 2, "w", (4, 10)),
+                (self.entry_edad, 5, 1, 1, "ew", (4, 8)),
+                (self.combo_unidad, 5, 2, 1, "ew", (0, 24)),
                 (self.check_urgencia, 5, 3, 3, "w", (4, 4)),
                 (self.lbl_cedula, 6, 0, 3, "w", (4, 10)),
                 (self.entry_cedula, 7, 0, 3, "ew", (4, 24)),
@@ -8979,6 +9022,7 @@ class App:
             gap_y = max(3, int(profile.vertical_gap))
             left_entries = (
                 self.entry_nombre,
+                self.entry_nacimiento,
                 self.entry_edad,
                 self.combo_unidad,
                 self.entry_cedula,
@@ -8996,6 +9040,7 @@ class App:
             for label in (
                 self.lbl_nombre,
                 self.lbl_sexo,
+                self.lbl_nacimiento,
                 self.lbl_edad,
                 self.lbl_cedula,
                 self.lbl_telefono,
@@ -9537,6 +9582,7 @@ class App:
             self.entry_nombre,
             self.lbl_sexo_m,
             self.lbl_sexo_f,
+            self.entry_nacimiento,
             self.entry_edad,
             self.combo_unidad,
             self.check_urgencia,
@@ -11698,6 +11744,7 @@ class App:
                 try:
                     mapping = {
                         "entry_nombre": "Nombre",
+                        "entry_nacimiento": "Fecha de nacimiento",
                         "entry_edad": "Edad",
                         "entry_cedula": "Cédula",
                         "entry_telefono": "Teléfono",
@@ -12055,6 +12102,7 @@ class App:
             "ars": self.entry_ars,
             "cedula": self.entry_cedula,
             "nss": self.entry_nss,
+            "fecha_nacimiento": self.entry_nacimiento,
         }
         for field, widget in widgets.items():
             if field not in self._patient_autofill_baseline:
@@ -12080,6 +12128,16 @@ class App:
             "nacionalidad": (self.entry_nacionalidad, data.get("nacionalidad")),
             "ars": (self.entry_ars, seguro_para_mostrar(data.get("ars") or "")),
         }
+        nacimiento = display_birth_date(
+            data.get("fecha_nacimiento") or data.get("birth_date")
+        )
+        escrito = str(self.entry_nacimiento.get() or "")
+        # Unknown birth date: keep what staff typed, but drop one that came
+        # from the previously autofilled patient.
+        if nacimiento or (
+            escrito and escrito == self._patient_autofill_baseline.get("fecha_nacimiento")
+        ):
+            fields["fecha_nacimiento"] = (self.entry_nacimiento, nacimiento)
         if include_cedula:
             fields["cedula"] = (self.entry_cedula, data.get("cedula"))
         if include_nss:
@@ -12095,7 +12153,34 @@ class App:
         self._patient_autofill_baseline = {
             field: str(widget.get() or "") for field, (widget, _value) in fields.items()
         }
+        self._actualizar_edad_desde_nacimiento()
         self._actualizar_deteccion_seguro()
+        return True
+
+    def _bloquear_edad_calculada(self, bloquear):
+        for widget in (self.entry_edad, self.combo_unidad):
+            try:
+                widget.setEnabled(not bloquear)
+            except AttributeError:
+                widget.configure(state="disabled" if bloquear else "normal")
+
+    def _mostrar_edad_calculada(self, nacimiento):
+        edad, unidad = age_at(nacimiento)
+        # str(): a newborn's age is 0, which _replace_entry_value would blank.
+        self._replace_entry_value(self.entry_edad, str(edad))
+        self.unidad_edad.set(unidad)
+        self._bloquear_edad_calculada(True)
+
+    def _actualizar_edad_desde_nacimiento(self):
+        """A complete, valid birth date fills and locks the age; else it stays editable."""
+        try:
+            nacimiento = parse_birth_date(self.entry_nacimiento.get())
+        except BirthDateError:
+            nacimiento = None
+        if nacimiento is None:
+            self._bloquear_edad_calculada(False)
+            return False
+        self._mostrar_edad_calculada(nacimiento)
         return True
 
     def _schedule_cloud_patient_lookup(self, kind, value):
@@ -12313,6 +12398,7 @@ class App:
                 "nombre":      self.entry_nombre.get(),
                 "edad":        self.entry_edad.get(),
                 "edad_unit":   self.unidad_edad.get(),
+                "fecha_nacimiento": self.entry_nacimiento.get(),
                 "cedula":      self.entry_cedula.get(),
                 "telefono":    self.entry_telefono.get(),
                 "direccion":   self.entry_direccion.get(),
@@ -12341,13 +12427,15 @@ class App:
             self.entry_nombre.delete(0, tk.END);       self.entry_nombre.insert(0, form.get("nombre", ""))
             self.entry_edad.delete(0, tk.END);         self.entry_edad.insert(0, form.get("edad", ""))
             self.unidad_edad.set(form.get("edad_unit", "Años"))
+            self.entry_nacimiento.delete(0, tk.END);   self.entry_nacimiento.insert(0, form.get("fecha_nacimiento", ""))
+            self._actualizar_edad_desde_nacimiento()
             self.entry_cedula.delete(0, tk.END);       self.entry_cedula.insert(0, form.get("cedula", ""))
             self.entry_telefono.delete(0, tk.END);     self.entry_telefono.insert(0, form.get("telefono", ""))
             self.entry_direccion.delete(0, tk.END);    self.entry_direccion.insert(0, form.get("direccion", ""))
             self.entry_nacionalidad.delete(0, tk.END); self.entry_nacionalidad.insert(0, form.get("nacionalidad", ""))
             self.entry_ars.delete(0, tk.END);          self.entry_ars.insert(0, form.get("ars", ""))
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
-            self.var_sexo.set(form.get("sexo") or "")
+            self.var_sexo.set(form.get("sexo") or DEFAULT_NEW_PATIENT_SEX)
             self.var_embarazada.set(form.get("embarazada", False))
             self.var_urgencia.set(form.get("urgencia", False))
 
@@ -12380,6 +12468,7 @@ class App:
         """
         estado_previo = (
             (self.entry_nombre.get() or "").strip()
+            + (self.entry_nacimiento.get() or "").strip()
             + (self.entry_edad.get() or "").strip()
             + (self.entry_cedula.get() or "").strip()
             + (self.entry_telefono.get() or "").strip()
@@ -12394,7 +12483,9 @@ class App:
             self._push_undo_action("restaurar formulario limpiado", _undo)
 
         self.entry_nombre.delete(0, tk.END)
+        self.entry_nacimiento.delete(0, tk.END)
         self.entry_edad.delete(0, tk.END)
+        self._bloquear_edad_calculada(False)
         self.entry_cedula.delete(0, tk.END)
         self.entry_telefono.delete(0, tk.END)
         self.entry_direccion.delete(0, tk.END)
@@ -12407,7 +12498,7 @@ class App:
         self._verified_cloud_identity = None
         self._local_patient_revision = 0
         self._final_revalidation_ready = False
-        self.var_sexo.set("")
+        self.var_sexo.set(DEFAULT_NEW_PATIENT_SEX)
         self.var_embarazada.set(False)
         try:
             self.var_urgencia.set(False)
@@ -12453,6 +12544,15 @@ class App:
         elif not bool(self.app_settings.get("validation_allow_missing_phone", False)):
             self._highlight_error(self.entry_telefono, "El teléfono es obligatorio según las preferencias actuales.")
             return None
+
+        try:
+            nacimiento = parse_birth_date(self.entry_nacimiento.get())
+        except BirthDateError as error:
+            self._highlight_error(self.entry_nacimiento, str(error))
+            return None
+        if nacimiento is not None:
+            # Recomputed now: the form may have been open since yesterday.
+            self._mostrar_edad_calculada(nacimiento)
 
         edad_txt = (self.entry_edad.get() or "").strip()
         if edad_txt == "" or not edad_txt.isdigit():
@@ -12527,6 +12627,7 @@ class App:
             "Sexo": sexo,
             "Edad_num": edad,
             "Unidad": unidad,
+            "FechaNacimiento": nacimiento.isoformat() if nacimiento else "",
             "Cédula": cedula,
             "Teléfono": telefono,
             "Dirección": direccion,
