@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -7,6 +8,7 @@ import pytest
 from admission_source.emergency_core.backup import (
     BackupError,
     BackupManager,
+    PendingSyncError,
     DailyBackupSchedule,
 )
 from tests.test_admission_hybrid_offline_sync import (
@@ -141,6 +143,12 @@ def test_daily_backup_reopens_and_restores_attention_and_pending_event(tmp_path)
     backup = manager.ensure_daily()
     assert manager.ensure_daily() is None
     create_attention(database, 2)
+    # Attention 2 has not reached the server yet: restoring would lose it.
+    with pytest.raises(PendingSyncError):
+        manager.restore_database(backup)
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("UPDATE sync_outbox SET sync_status='SYNCED'")
+        connection.commit()
     safety = manager.restore_database(backup)
     manager.verify(safety)
     reopened = OfflineAdmissionStore(database)
