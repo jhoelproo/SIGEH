@@ -13,10 +13,26 @@ from pathlib import Path
 from sigeh_product import APP_VERSION, GITHUB_REPOSITORY, PRODUCT_ID
 
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
+# The public release page redirects to the latest tag. It is the fallback when
+# the API fails: every station behind the hospital's single public IP shares
+# GitHub's limit of 60 anonymous API calls per hour, and some filters block
+# api.github.com while allowing github.com.
+LATEST_RELEASE_PAGE = f"https://github.com/{GITHUB_REPOSITORY}/releases/latest"
+_RELEASE_TAG_URL = re.compile(
+    rf"https://github\.com/{re.escape(GITHUB_REPOSITORY)}/releases/tag/(v?\d+\.\d+\.\d+)"
+)
 
 
 class UpdateError(RuntimeError):
-    """El canal remoto no pudo validarse de forma segura."""
+    """El canal remoto no pudo validarse de forma segura.
+
+    ``code`` classifies network failures (see ``network_trust``) so logs and
+    messages can say why a station could not reach the channel.
+    """
+
+    def __init__(self, message: str = "", *, code: str = ""):
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -69,20 +85,31 @@ def manifest_signature_name(version: str) -> str:
     return release_asset_names(version)[2] + ".sig"
 
 
+def _network_failure(exc: BaseException) -> UpdateError:
+    from network_trust import classify_network_error
+
+    code = classify_network_error(exc)
+    return UpdateError(f"No se pudo consultar el canal SIGEH [{code}]: {exc}", code=code)
+
+
+def _open(url: str, *, timeout: int, headers: dict[str, str]):
+    from network_trust import ssl_context
+
+    request = urllib.request.Request(url, headers=headers)
+    return urllib.request.urlopen(request, timeout=timeout, context=ssl_context())
+
+
 def _request_bytes(url: str, *, timeout: int) -> bytes:
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"SIGEH/{APP_VERSION}",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"SIGEH/{APP_VERSION}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(url, timeout=timeout, headers=headers) as response:
             return response.read()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise UpdateError(f"No se pudo consultar el canal SIGEH: {exc}") from exc
+        raise _network_failure(exc) from exc
 
 
 def _request_json(url: str, *, timeout: int = 12) -> dict:
@@ -162,12 +189,61 @@ def parse_release(data: dict) -> ReleaseInfo:
     )
 
 
+def _latest_tag_from_page(timeout: int) -> str:
+    headers = {"User-Agent": f"SIGEH/{APP_VERSION}"}
+    try:
+        with _open(LATEST_RELEASE_PAGE, timeout=timeout, headers=headers) as response:
+            final_url = response.geturl()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise _network_failure(exc) from exc
+    match = _RELEASE_TAG_URL.fullmatch(str(final_url or ""))
+    if not match:
+        raise UpdateError("La página de publicaciones SIGEH no indicó una versión válida.")
+    return match.group(1)
+
+
+def release_from_tag(tag: str) -> ReleaseInfo:
+    """Release built from a tag and the fixed asset names.
+
+    Trust still comes from the signed manifest, which is verified before any
+    of these URLs is used to install anything.
+    """
+    version = ".".join(str(part) for part in version_tuple(tag))
+    archive_name, checksum_name, manifest_name = release_asset_names(version)
+    base = f"https://github.com/{GITHUB_REPOSITORY}/releases/download/{tag}/"
+    delta_name = f"SIGEH-{version}-from-{APP_VERSION}-delta.zip"
+    return ReleaseInfo(
+        version=version,
+        name=f"SIGEH {version}",
+        notes="",
+        archive_url=base + archive_name,
+        archive_name=archive_name,
+        checksum_url=base + checksum_name,
+        manifest_url=base + manifest_name,
+        signature_url=base + manifest_signature_name(version),
+        html_url=f"https://github.com/{GITHUB_REPOSITORY}/releases/tag/{tag}",
+        # Used only if the signed manifest lists this delta for APP_VERSION.
+        optional_assets=((delta_name, base + delta_name),),
+    )
+
+
 def get_latest_release(
     api_url: str = LATEST_RELEASE_API, timeout: int = 12
 ) -> ReleaseInfo:
     if api_url != LATEST_RELEASE_API:
         raise UpdateError("SIGEH rechazó un canal de actualización no autorizado.")
-    return parse_release(_request_json(api_url, timeout=timeout))
+    try:
+        return parse_release(_request_json(api_url, timeout=timeout))
+    except UpdateError as api_error:
+        if not api_error.code:
+            raise  # the API answered with a release SIGEH must not trust
+        try:
+            return release_from_tag(_latest_tag_from_page(timeout))
+        except UpdateError as page_error:
+            raise UpdateError(
+                f"{api_error} | Respaldo github.com: {page_error}",
+                code=api_error.code,
+            ) from page_error
 
 
 def parse_checksum(text: str, expected_name: str) -> str:

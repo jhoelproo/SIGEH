@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -7,6 +8,7 @@ from database_config import (
     BUNDLED_DATABASE_FILE,
     SEALED_DATABASE_FILE,
     read_sealed_database_url,
+    station_database_path,
     write_bundled_database_url,
 )
 
@@ -34,13 +36,26 @@ def test_launcher_restores_protected_connection_after_install_moves(
     )
     monkeypatch.setattr(portable_launcher, "portable_root", lambda: first)
     assert portable_launcher.main() == 0
-    assert not bundle.exists()  # the legacy bundle is sealed with DPAPI and removed
+    assert bundle.exists()  # kept: other Windows users of this station still need it
     assert read_sealed_database_url(first / SEALED_DATABASE_FILE) == url
+    station = station_database_path(os.environ)
+    assert read_sealed_database_url(station) == url
     monkeypatch.setattr(portable_launcher, "portable_root", lambda: second)
     assert portable_launcher.main() == 0
     assert calls[-1]["env"]["DATABASE_URL"] == url
-    assert read_sealed_database_url(second / SEALED_DATABASE_FILE) == url
-    assert "user_protected_backup" in (second / "lanzador_log.txt").read_text(encoding="utf8")
+    assert "station_protected" in (second / "lanzador_log.txt").read_text(encoding="utf8")
+
+    # Without the station copy, the per-user backup still restores the install.
+    station.unlink()
+    third = tmp_path / "third"
+    (third / "_internal").mkdir(parents=True)
+    (third / "CALCULOS_QT.exe").write_bytes(b"synthetic")
+    monkeypatch.setattr(portable_launcher, "portable_root", lambda: third)
+    assert portable_launcher.main() == 0
+    assert calls[-1]["env"]["DATABASE_URL"] == url
+    assert read_sealed_database_url(third / SEALED_DATABASE_FILE) == url
+    assert read_sealed_database_url(station) == url
+    assert "user_protected_backup" in (third / "lanzador_log.txt").read_text(encoding="utf8")
 
 
 def test_existing_bundle_still_launches_when_local_profile_is_unavailable(
@@ -51,14 +66,14 @@ def test_existing_bundle_still_launches_when_local_profile_is_unavailable(
     write_bundled_database_url(bundle, url)
     blocked_profile = tmp_path / "profile-is-a-file"
     blocked_profile.write_text("x")
-    expected_sources = ("portable_bundle", "dpapi_protected")
+    expected_sources = ("portable_bundle", "portable_bundle")
     for profile, expected in zip(("", str(blocked_profile)), expected_sources):
         environment = {"LOCALAPPDATA": profile}
         ready, source = portable_launcher._prepare_connection(tmp_path, environment)
         assert ready
         assert source["config_source"] == expected
         assert environment["DATABASE_URL"] == url
-    assert not bundle.exists()
+    assert bundle.exists()
     assert "CONFIG_BACKUP" in (tmp_path / "lanzador_log.txt").read_text(encoding="utf8")
 
 

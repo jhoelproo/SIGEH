@@ -1,5 +1,6 @@
 """Non-blocking manual checks using the same channel as the startup launcher."""
 
+import logging
 from threading import Thread
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -9,10 +10,22 @@ from sigeh_product import APP_VERSION
 from sigeh_update import get_latest_release, is_newer, resolve_release_payload
 from app_icons import APP_ICONS
 
+LOGGER = logging.getLogger("sigeh.update")
+
+
+def failure_code(error: BaseException) -> str:
+    """Stable cause of a failed check; the error text itself is never shown."""
+    code = getattr(error, "code", "")
+    if isinstance(code, str) and code:
+        return code
+    from network_trust import classify_network_error
+
+    return classify_network_error(error)
+
 
 class UpdateCheckWorker(QObject):
     checked = Signal(str, bool)
-    failed = Signal()
+    failed = Signal(str)
     finished = Signal()
 
     def start(self):
@@ -25,15 +38,21 @@ class UpdateCheckWorker(QObject):
             if available:
                 resolve_release_payload(release, timeout=6)
             self.checked.emit(release.version, available)
-        except Exception:
-            self.failed.emit()
+        except Exception as error:
+            code = failure_code(error)
+            # Logged so the next "no se pudieron comprobar" can be diagnosed.
+            LOGGER.warning(
+                "UPDATE_CHECK_FAILED code=%s error_type=%s", code, type(error).__name__
+            )
+            self.failed.emit(code)
         finally:
             self.finished.emit()
 
 
 class UpdateCheckControl(QObject):
-    def __init__(self, parent):
+    def __init__(self, parent, log=None):
         super().__init__(parent)
+        self.log = log
         self.button = QPushButton(parent)
         self.button.setObjectName("CheckUpdatesButton")
         self.button.setProperty("semanticIcon", "refresh")
@@ -75,12 +94,19 @@ class UpdateCheckControl(QObject):
             message = f"SIGEH {APP_VERSION} está actualizado."
         QMessageBox.information(self.parent(), "Actualizaciones de SIGEH", message)
 
-    def _failed(self):
+    def _failed(self, code=""):
+        from network_trust import user_hint
+
+        hint = user_hint(code)
+        if callable(self.log):
+            self.log(f"UPDATE_CHECK_FAILED code={code or 'UNKNOWN'}")
         QMessageBox.information(
             self.parent(),
             "Actualizaciones de SIGEH",
             "No se pudieron comprobar las actualizaciones. Puedes seguir trabajando "
-            "y volver a intentarlo cuando haya conexión.",
+            "y volver a intentarlo cuando haya conexión."
+            + (f"\n\n{hint}" if hint else "")
+            + (f"\n\nCódigo: {code}" if code else ""),
         )
 
     def _finished(self):

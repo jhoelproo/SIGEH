@@ -1,5 +1,16 @@
 # SIGEH 1.3.19
 
+## Conexión al servidor y a las actualizaciones
+- Se corrige el fallo de algunas computadoras que no podían conectarse a las actualizaciones ni al servidor principal y necesitaban el reparador.
+- La configuración de conexión se comparte entre todos los usuarios de Windows de la estación:
+  - Se guarda una copia sellada para el equipo en `%PROGRAMDATA%\SIGEH`.
+  - Otro usuario de Windows, u otra carpeta de SIGEH en la misma PC, se conecta sin el reparador.
+  - El archivo `database_url.bundle` ya no se borra al arrancar.
+  - Uno nuevo, por ejemplo el del reparador, tiene prioridad sobre una copia antigua (`docs/SEGURIDAD_CONEXION_Y_ROTACION_DB.md`).
+- La búsqueda de actualizaciones confía a la vez en los certificados de Windows y en los de Python. Antes cada parte usaba solo uno, y fallaba en equipos con certificados incompletos o detrás de un proxy del hospital.
+- Si GitHub limita las consultas desde la red del hospital, o si se bloquea `api.github.com`, SIGEH busca la versión en la página de publicaciones de `github.com`. La actualización solo se instala si su manifiesto firmado es válido.
+- Cuando no se puede comprobar una actualización, el aviso explica la causa y muestra un código (por ejemplo `RATE_LIMIT`, `TIMEOUT`, `DNS`, `TLS_CERTIFICATE`, `PROXY_AUTH`). El código también se guarda en el registro, sin datos privados.
+
 ## Cambio de turno
 - La pantalla ya no se congela al cambiar de turno. El respaldo, la confirmación con el servidor central, el cierre de Facturación y el registro del turno nuevo se hacen en segundo plano. Si tardan, aparece «Aplicando cambio de turno…» con una barra de progreso.
 - La impresión automática del reporte del turno saliente también se hace en segundo plano.
