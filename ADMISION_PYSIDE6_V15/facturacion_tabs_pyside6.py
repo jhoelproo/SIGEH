@@ -84,6 +84,15 @@ from emergency_core.single_instance import SingleInstanceGuard
 from primary_transfer_ui import request_primary_transfer
 from gui_blocking_work import run_without_freezing
 from admission_demographics import normalize_patient_sex
+from admission_identity import (
+    get_patient_key,
+    is_all_zeros,
+    is_valid_cedula_key,
+    is_valid_nss_key,
+    nombre_tiene_prefijo_rn,
+    normalizar_nombre_clave,
+    patient_identity_key_from_row,
+)
 from patient_birth_date import (
     BirthDateError,
     age_at,
@@ -977,64 +986,9 @@ def limpiar_nombre_rn_para_db(nombre: str) -> str:
     return patient_autocomplete_name(nombre)
 
 
-def nombre_tiene_prefijo_rn(nombre: str) -> bool:
-    return bool(re.match(r"^\s*RN\s*[-–—:]\s*", str(nombre or ""), flags=re.IGNORECASE))
-
-
-# -------------------------------
-# HELPERS DE VALIDACIÓN
-# -------------------------------
-def is_all_zeros(s: str) -> bool:
-    s = (s or "").strip()
-    return len(s) > 0 and set(s) == {"0"}
-
-
-def is_valid_nss_key(nss: str) -> bool:
-    if not nss:
-        return False
-    nss = nss.strip().upper()
-    if nss in ["N/S", r"N\\S", "NS", "NO", "SIN SEGURO", ""]:
-        return False
-    if not nss.isdigit():
-        return False
-    if is_all_zeros(nss):
-        return False
-    if len(nss) < 3:
-        return False
-    return True
-
-
 # Sexo preseleccionado al registrar un paciente nuevo (ver App.var_sexo).
+# Las reglas de identidad (cédula, NSS, claves) viven en admission_identity.
 DEFAULT_NEW_PATIENT_SEX = "Femenino"
-
-
-def is_valid_cedula_key(cedula: str) -> bool:
-    if not cedula:
-        return False
-    ced = cedula.strip()
-    return ced.isdigit() and len(ced) == 11 and not is_all_zeros(ced)
-
-
-def normalizar_nombre_clave(nombre: str) -> str:
-    return re.sub(r"\s+", " ", str(nombre or "").strip()).upper()
-
-
-def get_patient_key(nss: str, cedula: str):
-    if is_valid_nss_key(nss):
-        return nss.strip().upper()
-    if is_valid_cedula_key(cedula):
-        return cedula.strip()
-    return None
-
-
-def patient_identity_key_from_row(row: dict):
-    nss = (row.get("nss") or "").strip().upper()
-    cedula = (row.get("cedula") or "").strip()
-    if is_valid_nss_key(nss):
-        return ("NSS", nss)
-    if is_valid_cedula_key(cedula):
-        return ("CEDULA", cedula)
-    return ("ROW", row.get("id"))
 
 
 def _detectar_campos_invertidos(nss_raw: str, ars_raw: str):
