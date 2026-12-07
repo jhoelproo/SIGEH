@@ -223,7 +223,9 @@ def test_menu_styles_and_turn_entrypoints_are_canonical():
         assert "QMenu::item:disabled" in stylesheet
         assert "QMenu::separator" in stylesheet
         assert "QMenu::item:selected" in stylesheet
-    source = Path("admission_source/facturacion_tabs.py").read_text(encoding="utf-8")
+    source = Path("ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py").read_text(
+        encoding="utf-8"
+    )
     assert 'command=self.request_change_admission_turn' in source
     assert "self.root.bind('<F5>', self.request_change_admission_turn)" in source
     assert "def request_change_admission_turn" in source

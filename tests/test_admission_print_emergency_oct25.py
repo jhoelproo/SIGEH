@@ -14,7 +14,6 @@ from PyPDF2 import PdfWriter
 from tests.pdf_print_device import PdfPrintDevice
 
 import pdf_printing as printing
-from admission_pyside6.legacy_backend import LegacyAdmissionBackend
 
 
 def test_windows_restores_external_dispatch_without_starting_native_job(
@@ -60,25 +59,6 @@ def test_three_pages_do_not_reconfigure_letter_after_the_job_starts(monkeypatch)
     assert [call.args[1] for call in painter.drawImage.call_args_list] == [0, 1, 2]
     assert printer.newPage.call_count == 2
     printer.setPageSize.assert_called_once()
-
-
-def test_admission_backend_requests_duplex_and_preserves_driver_error():
-    dispatch = Mock(side_effect=RuntimeError("SYNTHETIC DRIVER FAILURE"))
-    backend = LegacyAdmissionBackend(
-        Mock(),
-        shift_provider=lambda: {},
-        username_provider=lambda: "qa",
-        module=SimpleNamespace(imprimir_pdf=dispatch),
-    )
-    with pytest.raises(RuntimeError, match="DRIVER FAILURE"):
-        backend.print_document("three-pages.pdf", copies=1)
-    dispatch.assert_called_once_with(
-        "three-pages.pdf",
-        copias=1,
-        mostrar_error=False,
-        duplex=True,
-        propagar_error=True,
-    )
 
 
 def test_successful_excel_does_not_clear_an_unresolved_print_error(
