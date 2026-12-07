@@ -20,6 +20,26 @@ class BackupError(RuntimeError):
     """Raised when backup creation or validation fails."""
 
 
+class PendingSyncError(BackupError):
+    """Restoring now would drop changes the central server has not received."""
+
+    code = "RESTORE_BLOCKED_PENDING_SYNC"
+
+    def __init__(self, count: int) -> None:
+        self.count = int(count)
+        super().__init__(
+            f"Hay {self.count} cambio(s) de esta estación que aún no llegaron al "
+            "servidor central. Restaurar ahora los perdería.\n\n"
+            "Conecte la estación, espere a que se envíen (o resuelva los conflictos "
+            "de sincronización) y vuelva a intentarlo.\n\n"
+            f"Código: {self.code}"
+        )
+
+
+# Hybrid outbox states that the central server has not accepted yet.
+UNSENT_SYNC_STATUSES = ("PENDING", "RETRY", "CONFLICT")
+
+
 class DailyBackupSchedule:
     """Check for a verified daily copy in a worker, including offline days."""
 
@@ -207,7 +227,85 @@ class BackupManager:
         if _sha256(path) != expected_hash:
             raise BackupError(f"El hash no coincide para {name}")
 
+    def unsent_sync_events(self) -> int:
+        """Outbox events in the live database that the server has not accepted.
+
+        The hybrid outbox lives in the same SQLite file that a restore replaces.
+        A database that cannot be read counts as 0: it cannot send anything
+        either, the safety copy keeps it, and restoring is how it is recovered.
+        """
+        if not self.db_path.exists():
+            return 0
+        marks = ",".join("?" for _ in UNSENT_SYNC_STATUSES)
+        try:
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_outbox'"
+                ).fetchone()
+                if not exists:
+                    return 0
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM sync_outbox WHERE sync_status IN ({marks})",
+                    UNSENT_SYNC_STATUSES,
+                ).fetchone()
+        except sqlite3.Error:
+            return 0
+        return int(row[0] or 0) if row else 0
+
+    def _keep_id_counters(self, restored: Path) -> None:
+        """Never hand out again a local ID the live database already used.
+
+        Synced attentions are known centrally by their local ID; reusing one
+        after restoring an older copy would collide with the central record.
+        """
+        if not self.db_path.exists():
+            return
+        try:
+            with closing(sqlite3.connect(self.db_path)) as live:
+                has_counters = live.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'"
+                ).fetchone()
+                counters = (
+                    live.execute("SELECT name,seq FROM sqlite_sequence").fetchall()
+                    if has_counters
+                    else []
+                )
+        except sqlite3.Error:
+            return  # unreadable (damaged) database: recovering it comes first
+        try:
+            if not counters:
+                return
+            with closing(sqlite3.connect(restored)) as conn:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if "sqlite_sequence" not in tables:
+                    return
+                for name, seq in counters:
+                    if name not in tables:
+                        continue
+                    updated = conn.execute(
+                        "UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?",
+                        (int(seq or 0), name),
+                    ).rowcount
+                    if not updated:
+                        conn.execute(
+                            "INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",
+                            (name, int(seq or 0)),
+                        )
+                conn.commit()
+        except sqlite3.Error as exc:
+            raise BackupError(
+                f"No se pudieron conservar los contadores de ID: {exc}"
+            ) from exc
+
     def restore_database(self, folder: str | os.PathLike[str]) -> Path:
+        pending = self.unsent_sync_events()
+        if pending:
+            raise PendingSyncError(pending)
         backup_dir = Path(folder)
         manifest = self.verify(backup_dir)
         source = backup_dir / _safe_member_name(manifest["database"])
@@ -218,7 +316,12 @@ class BackupManager:
             # that backup also prunes retention and may remove an old source.
             shutil.copy2(source, temp)
             self.check_database(temp)
+            self._keep_id_counters(temp)
+            self.check_database(temp)
             safety = self.create("antes_de_restaurar")
+            pending = self.unsent_sync_events()
+            if pending:  # something was queued while the safety copy was made
+                raise PendingSyncError(pending)
             if self.db_path.exists():
                 with closing(sqlite3.connect(self.db_path)) as conn:
                     conn.execute("PRAGMA wal_checkpoint(FULL)")

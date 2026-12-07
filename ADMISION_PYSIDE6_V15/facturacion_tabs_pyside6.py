@@ -57,7 +57,7 @@ if SELF_TEST_MODE:
     SELF_TEST_DATA_DIR = tempfile.mkdtemp(prefix="generador_hojas_selftest_")
     os.environ["EMERGENCIAS_DATA_DIR"] = SELF_TEST_DATA_DIR
 
-from emergency_core.backup import BackupManager
+from emergency_core.backup import BackupManager, PendingSyncError
 from emergency_core.db_migrations import LATEST_SCHEMA_VERSION, migrate_database
 from emergency_core.integration_events import (
     build_attention_event_ref,
@@ -16364,6 +16364,18 @@ class App:
                     folder = respaldo_seleccionado()
                     if not folder:
                         backup_status.set("Seleccione un respaldo para restaurar")
+                        return
+                    try:
+                        pendientes = self.db.backup_manager.unsent_sync_events()
+                    except Exception as exc:
+                        messagebox.showerror("Restaurar base de datos", str(exc), parent=win)
+                        return
+                    if pendientes:
+                        messagebox.showwarning(
+                            "Restaurar base de datos",
+                            str(PendingSyncError(pendientes)),
+                            parent=win,
+                        )
                         return
                     actor = self._solicitar_autorizacion_admin(
                         "RESTAURAR_BASE_DE_DATOS", parent=win, force=True
