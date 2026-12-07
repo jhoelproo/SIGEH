@@ -70,7 +70,10 @@ def test_portable_bundle_resolves_without_env_or_local_dotenv(tmp_path: Path):
 
     assert resolve_database_url(tmp_path, environment={}) == value
     assert CANONICAL_DATABASE_KEY in configured_database_keys(tmp_path)
-    assert value.encode("utf-8") not in (tmp_path / BUNDLED_DATABASE_FILE).read_bytes()
+    # Audit S4: the legacy bundle is replaced by a DPAPI copy for this station.
+    assert not (tmp_path / BUNDLED_DATABASE_FILE).exists()
+    assert value.encode("utf-8") not in (tmp_path / SEALED_DATABASE_FILE).read_bytes()
+    assert resolve_database_url(tmp_path, environment={}) == value
 
 
 def test_internal_sealed_configuration_survives_portable_layout(tmp_path: Path):

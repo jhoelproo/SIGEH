@@ -60,6 +60,7 @@ def test_rebuild_merges_old_groups_and_preserves_receipt_history(learning):
             nombre=f"QA NORMALIZATION {number}",
             dx=diagnosis,
             grouped=[("Medicamentos", [("MED A", 10, 1, 10, "Medicamentos")])],
+            total=10,
         )
     with app.db_connect() as con:
         original = [

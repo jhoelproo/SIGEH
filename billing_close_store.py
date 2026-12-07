@@ -76,7 +76,7 @@ BEGIN
  ), receipts AS MATERIALIZED (
    SELECT r.id,r.ars,r.total,COALESCE(sp.coverage,'') AS self_pay_coverage,
           COALESCE(sp.payment_status,'') AS payment_status,sp.paid_at,
-          COALESCE(NULLIF(r.created_at,''),NULLIF(r.fecha,''))::TIMESTAMPTZ AS created_at,
+          stamp.at AS created_at,carry.carried_over,
           CASE WHEN COALESCE(NULLIF(r.autorizacion_at,''),NULLIF(r.created_at,''))::TIMESTAMPTZ<end_at
                THEN r.numero_autorizacion ELSE '' END AS authorization,
           linked.global_attention_id::TEXT AS attention_id,
@@ -99,11 +99,26 @@ BEGIN
             AND p.source_instance_id=COALESCE(r.admission_source_instance_id,'LEGACY'))
      LIMIT 1
    ) linked ON TRUE
+   CROSS JOIN LATERAL (
+     SELECT COALESCE(NULLIF(r.created_at,''),NULLIF(r.fecha,''))::TIMESTAMPTZ AS at
+   ) stamp
+   -- A receipt committed after the previous capture, or stamped by a slow
+   -- station clock, is dated before start_at yet missing from every closure.
+   -- It is carried into this closure.
+   CROSS JOIN LATERAL (
+     SELECT (stamp.at<start_at
+             AND stamp.at>=GREATEST(enabled,baseline,start_at-INTERVAL '72 hours')
+             AND NOT EXISTS(
+               SELECT 1 FROM billing_close_snapshots prior
+                WHERE prior.source_id=source AND prior.closed_at>stamp.at
+                  AND prior.dataset->'receipts' @> jsonb_build_array(
+                        jsonb_build_object('id',r.id)))) AS carried_over
+   ) carry
    WHERE r.is_deleted=0
      AND UPPER(COALESCE(r.estado_documento,'')) NOT IN ('ANULADO','CANCELADO','INVALIDO','CANCELLED')
      AND UPPER(COALESCE(r.estado_facturacion,'')) NOT IN ('ANULADO','CANCELADO','INVALIDO','CANCELLED')
-     AND COALESCE(NULLIF(r.created_at,''),NULLIF(r.fecha,''))::TIMESTAMPTZ<end_at
-     AND (COALESCE(NULLIF(r.created_at,''),NULLIF(r.fecha,''))::TIMESTAMPTZ>=start_at
+     AND stamp.at<end_at
+     AND (stamp.at>=start_at OR carry.carried_over
           OR (sp.payment_status='PAGADO' AND sp.paid_at>=start_at AND sp.paid_at<end_at)
           OR linked.global_attention_id::TEXT IN (SELECT id FROM admissions))
  ) SELECT jsonb_build_object(
@@ -111,7 +126,8 @@ BEGIN
      'transition_id',NEW.transition_id,'started_at',start_at,'closed_at',end_at,
      'baseline',baseline,
      'canonical_receipt_count',(SELECT COUNT(*) FROM receipts
-                               WHERE created_at>=start_at AND NOT attention_excluded
+                               WHERE (created_at>=start_at OR carried_over)
+                                 AND NOT attention_excluded
                                  AND self_pay_coverage=''),
      'admissions',COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM admissions a),'[]'::jsonb),
      'receipts',COALESCE((SELECT jsonb_agg(to_jsonb(r)) FROM receipts r),'[]'::jsonb)

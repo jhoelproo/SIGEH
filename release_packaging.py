@@ -128,6 +128,12 @@ def _zip_file_manifest(archive_path: Path) -> list[dict[str, object]]:
 
 
 def _deployment_bundle(internal_deployment, backend_bundle, base_archive):
+    if internal_deployment or backend_bundle is not None:
+        # Audit S4: the bundle key is public, so a ZIP with a bundle exposes the URL.
+        raise ValueError(
+            "El paquete con DATABASE_URL incrustada fue retirado; "
+            "cada estación sella su conexión con DPAPI al instalarse."
+        )
     if backend_bundle is not None and not internal_deployment:
         raise ValueError(
             "backend_bundle requiere internal_deployment; nunca se agrega al ZIP público."
@@ -175,6 +181,7 @@ def prepare_release(
     internal_deployment: bool = False,
     backend_bundle: Path | None = None,
     base_archive: Path | None = None,
+    signing_key: Path | None = None,
 ) -> dict:
     dist_dir = Path(dist_dir).resolve()
     updater_exe = Path(updater_exe).resolve()
@@ -232,6 +239,7 @@ def prepare_release(
     manifest_path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    signature_path = _sign_manifest(manifest_path, signing_key)
     file_manifest = {
         "product": PRODUCT_ID,
         "version": version,
@@ -254,9 +262,32 @@ def prepare_release(
         "file_manifest": file_manifest_path,
         "sha256": checksum,
     }
+    if signature_path is not None:
+        result["signature"] = signature_path
     if delta is not None:
         result["delta"] = delta[0]
     return result
+
+
+def _sign_manifest(manifest_path: Path, signing_key: Path | None) -> Path | None:
+    """Sign with the release key; installed clients refuse unsigned manifests."""
+    import os
+
+    from release_signing import (
+        SIGNING_KEY_ENV,
+        sign_manifest_file,
+        verify_manifest_signature,
+    )
+
+    key_path = signing_key or os.environ.get(SIGNING_KEY_ENV)
+    if not key_path:
+        return None
+    signature_path = sign_manifest_file(manifest_path, Path(key_path))
+    # Fail the build now if the key is not one the application trusts.
+    verify_manifest_signature(
+        manifest_path.read_bytes(), signature_path.read_text(encoding="ascii")
+    )
+    return signature_path
 
 
 def main() -> int:
@@ -268,6 +299,11 @@ def main() -> int:
     parser.add_argument("--internal-deployment", action="store_true")
     parser.add_argument("--backend-bundle", type=Path)
     parser.add_argument("--base-archive", type=Path)
+    parser.add_argument(
+        "--signing-key",
+        type=Path,
+        help="Clave privada Ed25519 (o SIGEH_RELEASE_SIGNING_KEY); sin ella el release no es instalable.",
+    )
     args = parser.parse_args()
     result = prepare_release(
         args.dist,
@@ -277,7 +313,10 @@ def main() -> int:
         internal_deployment=args.internal_deployment,
         backend_bundle=args.backend_bundle,
         base_archive=args.base_archive,
+        signing_key=args.signing_key,
     )
+    if "signature" not in result:
+        print("AVISO: manifest sin firma; las instalaciones rechazarán este release.")
     print(json.dumps({key: str(value) for key, value in result.items()}, indent=2))
     return 0
 

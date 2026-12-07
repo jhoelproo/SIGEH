@@ -83,7 +83,17 @@ from admin_workspace_design import (
 )
 from offline_auth import OfflineAuthCache
 from receipt_continuity import normalize_catalog_favorites
-from password_secrets import hash_secret, public_user, verify_secret
+from password_secrets import credential_fingerprint, hash_secret, needs_rehash, public_user, verify_secret
+from client_security import (
+    AccountLocked,
+    ClientVersionRejected,
+    assert_not_locked,
+    clear_failed_attempts,
+    enforce_client_version,
+    legacy_password_format_required,
+    record_failed_attempt,
+    require_password_strength,
+)
 from update_controls import UpdateCheckControl
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
 from self_pay_billing import (
@@ -3736,10 +3746,13 @@ def _read_database_schema_state(con) -> tuple[bool, bool, list[str]]:
 
 
 def _complete_database_schema_preparation(status):
+    from client_security import ensure_schema as ensure_client_security_schema
     from diagnosis_recommendation_schema import ensure_schema
 
     with db_connect() as con:
         ensure_schema(con)
+    with db_connect() as con:
+        ensure_client_security_schema(con)
     return status
 
 
@@ -3928,27 +3941,68 @@ def move_ars_item(ars_nombre: str, nombre: str, old_cat: str, new_cat: str):
     with db_connect() as con:
         con.execute("UPDATE ars_items SET categoria=%s WHERE categoria=%s AND nombre=%s AND ars_id=(SELECT id FROM ars WHERE nombre=%s)", (new_cat, old_cat, nombre, ars_nombre))
 
-def create_user(full_name: str, username: str, password: str, question: str, answer: str, role: str = ROLE_AUX):
+def _require_active_admin(
+    con, actor, message="Solo un administrador activo puede administrar usuarios."
+) -> dict:
+    """Re-read the acting user inside the transaction (audit S2, v1.3.18)."""
+    username = str((actor or {}).get("username") or "").strip()
+    row = con.execute(
+        "SELECT username,role,is_active FROM users WHERE username=%s FOR UPDATE",
+        (username,),
+    ).fetchone() if username else None
+    if not row or not is_administrator(dict(row)):
+        raise PermissionError(message)
+    return dict(row)
+
+
+def create_user(full_name: str, username: str, password: str, question: str, answer: str, role: str = ROLE_AUX, *, actor=None):
     full_name = (full_name or "").strip()
     username = (username or "").strip()
     question = (question or "").strip()
     answer = (answer or "").strip()
     if not full_name or not username or not password or not question or not answer: raise ValueError("Todos los campos son obligatorios.")
-    if len(password) < 4: raise ValueError("La contraseña debe tener al menos 4 caracteres.")
-    pwd_hash, pwd_salt = hash_secret(password, compatible=True)
-    ans_hash, ans_salt = hash_secret(answer.casefold(), compatible=True)
+    require_password_strength(password)
     with db_connect() as con:
+        compatible = legacy_password_format_required(con)
+        pwd_hash, pwd_salt = hash_secret(password, compatible=compatible)
+        ans_hash, ans_salt = hash_secret(answer.casefold(), compatible=compatible)
+        if normalize_role(role) != ROLE_AUX:
+            # Self-registration creates auxiliaries only; other roles need an admin.
+            has_users = con.execute("SELECT EXISTS(SELECT 1 FROM users) AS present").fetchone()
+            if has_users and has_users["present"]:
+                _require_active_admin(con, actor)
         con.execute("""INSERT INTO users(full_name, username, role, password_hash, password_salt, security_question, security_answer_hash, security_answer_salt, is_active, created_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", (full_name, username, role, pwd_hash, pwd_salt, question, ans_hash, ans_salt, 1, now_str()))
 
 def authenticate_user(username: str, password: str):
     with db_connect() as con:
-        cur = con.execute("SELECT * FROM users WHERE username=%s", ((username or "").strip(),))
+        enforce_client_version(con, SIGEH_VERSION)
+        cur = con.execute("SELECT * FROM users WHERE username=%s FOR UPDATE", ((username or "").strip(),))
         row = cur.fetchone()
         if not row: return None
         if int(row["is_active"]) != 1: return None
-        if not verify_secret(password or "", row["password_hash"], row["password_salt"]): return None
+        assert_not_locked(row)
+        if not verify_secret(password or "", row["password_hash"], row["password_salt"]):
+            record_failed_attempt(con, row)
+            return None
+        clear_failed_attempts(con, row)
+        row = dict(row)
+        if needs_rehash(row["password_hash"]) and not legacy_password_format_required(con):
+            # Upgrade the verifier once every client can read the current format.
+            row["password_hash"], row["password_salt"] = hash_secret(password)
+            con.execute(
+                "UPDATE users SET password_hash=%s,password_salt=%s WHERE id=%s",
+                (row["password_hash"], row["password_salt"], row["id"]),
+            )
         con.execute("UPDATE users SET last_login=%s WHERE id=%s", (now_str(), row["id"]))
-        return public_user(row)
+        return {**public_user(row), "_credential_fingerprint": credential_fingerprint(row)}
+
+
+def offline_credential_still_valid(username: str, fingerprint: str) -> bool:
+    """An offline session may publish only if the central user and password are unchanged."""
+    actor = get_user(username)
+    if not actor or int(actor.get("is_active") or 0) != 1 or not fingerprint:
+        return False
+    return hmac.compare_digest(str(fingerprint), credential_fingerprint(actor))
 
 
 def verify_user_credentials(username: str, password: str):
@@ -4076,16 +4130,26 @@ def authenticate_user_for_login(username: str, password: str):
                 _OFFLINE_AUTH_CACHE.store_online_auth(
                     user, password, device_id
                 )
+            else:
+                # The server rejected the password or the user: retire the offline copy.
+                _OFFLINE_AUTH_CACHE.forget(username, device_id)
             return user
     return _OFFLINE_AUTH_CACHE.authenticate(
         username, password, device_id
     )
 
-def update_user_role(username: str, role: str):
-    with db_connect() as con: con.execute("UPDATE users SET role=%s WHERE username=%s", (role, username))
+def update_user_role(username: str, role: str, *, actor=None):
+    with db_connect() as con:
+        _require_active_admin(con, actor)
+        con.execute("UPDATE users SET role=%s WHERE username=%s", (role, username))
 
-def set_user_active(username: str, is_active: bool):
-    with db_connect() as con: con.execute("UPDATE users SET is_active=%s WHERE username=%s", (1 if is_active else 0, username))
+def set_user_active(username: str, is_active: bool, *, actor=None):
+    with db_connect() as con:
+        admin = _require_active_admin(con, actor)
+        con.execute("UPDATE users SET is_active=%s WHERE username=%s", (1 if is_active else 0, username))
+    if not is_active:
+        # Deactivation must also end the sessions the user already has open.
+        request_remote_logout(username, admin["username"], "Usuario desactivado", close_all=True)
 
 SESSION_TIMEOUT_SECONDS = IDLE_TIMEOUT_MINUTES * 60
 SESSION_HEARTBEAT_TIMEOUT_SECONDS = 180
@@ -4613,22 +4677,36 @@ def get_active_sessions_for_user(username: str) -> list[dict]:
             ).fetchall()
         ]
 
-def admin_reset_password(username: str, new_password: str):
-    pwd_hash, pwd_salt = hash_secret(new_password, compatible=True)
-    with db_connect() as con: con.execute("UPDATE users SET password_hash=%s, password_salt=%s WHERE username=%s", (pwd_hash, pwd_salt, username))
+def admin_reset_password(username: str, new_password: str, *, actor=None):
+    require_password_strength(new_password)
+    with db_connect() as con:
+        _require_active_admin(con, actor)
+        pwd_hash, pwd_salt = hash_secret(new_password, compatible=legacy_password_format_required(con))
+        target = con.execute("SELECT * FROM users WHERE username=%s FOR UPDATE", (username,)).fetchone()
+        con.execute("UPDATE users SET password_hash=%s, password_salt=%s WHERE username=%s", (pwd_hash, pwd_salt, username))
+        clear_failed_attempts(con, target)
 
 def reset_password_by_security(username: str, answer: str, new_password: str) -> bool:
+    require_password_strength(new_password)
     with db_connect() as con:
-        cur = con.execute("SELECT security_answer_hash, security_answer_salt FROM users WHERE username=%s", (username,))
+        cur = con.execute("SELECT * FROM users WHERE username=%s FOR UPDATE", (username,))
         row = cur.fetchone()
         if not row: return False
-        if not verify_secret((answer or "").strip().casefold(), row["security_answer_hash"], row["security_answer_salt"]): return False
-        pwd_hash, pwd_salt = hash_secret(new_password, compatible=True)
+        # The security question shares the login lockout (audit S3).
+        assert_not_locked(row)
+        if not verify_secret((answer or "").strip().casefold(), row["security_answer_hash"], row["security_answer_salt"]):
+            record_failed_attempt(con, row)
+            return False
+        pwd_hash, pwd_salt = hash_secret(new_password, compatible=legacy_password_format_required(con))
         con.execute("UPDATE users SET password_hash=%s, password_salt=%s WHERE username=%s", (pwd_hash, pwd_salt, username))
+        clear_failed_attempts(con, row)
         return True
 
-def delete_user_db(username: str):
+def delete_user_db(username: str, *, actor=None):
     with db_connect() as con:
+        admin = _require_active_admin(con, actor)
+        if str(username).strip().casefold() == admin["username"].strip().casefold():
+            raise PermissionError("No puedes eliminar tu propio usuario.")
         con.execute("DELETE FROM users WHERE username=%s", (username,))
 
 def get_security_question(username: str):
@@ -11463,6 +11541,30 @@ def _receipt_service_type(admission_attention):
     return service_type
 
 
+class StaleMedicationMarkup(ValueError):
+    """The medications were priced with a markup an administrator already changed."""
+
+
+def _require_current_medication_markup(con, item_rows, priced_version) -> None:
+    if priced_version is None:
+        return
+    if not any(row[0] == "Medicamentos" for row in item_rows):
+        return
+    row = con.execute(
+        """SELECT numeric_value,version FROM billing_pricing_settings
+           WHERE setting_key=%s FOR SHARE""",
+        (MEDICATION_MARKUP_SETTING_KEY,),
+    ).fetchone()
+    if row is None or int(row["version"] or 0) == int(priced_version or 0):
+        return
+    update_medication_markup_cache(row["numeric_value"], row["version"])
+    raise StaleMedicationMarkup(
+        f"El recargo de medicamentos cambió a {float(row['numeric_value']):.2f}% "
+        "mientras se preparaba el recibo. Vuelva a agregar los medicamentos para "
+        "recalcular sus precios antes de guardarlo."
+    )
+
+
 def save_receipt_with_items(
     recibo_id,
     numero,
@@ -11488,8 +11590,14 @@ def save_receipt_with_items(
     local_request_id="",
     local_request_hash="",
     committed_document=None,
+    medication_markup_version=None,
 ):
-    """Guarda cabecera, ítems, historial y snapshot con un solo commit."""
+    """Guarda cabecera, ítems, historial y snapshot con un solo commit.
+
+    ``medication_markup_version`` is the markup version the station priced the
+    medications with; a save after an administrator changed it is rejected.
+    Replays of queued offline receipts pass None and keep their printed prices.
+    """
     from receipt_edit_integrity import receipt_service_date, require_same_insurance
     fecha = receipt_service_date(fecha)
     # Already queued offline receipts keep their original authorization on replay.
@@ -11623,9 +11731,12 @@ def save_receipt_with_items(
         if editing:
             nombre = normalized_patient_name(nombre)
             name_attention = lock_metadata_attention(con, recibo_id)
+        from self_pay_billing import validate_amounts
+        # Every receipt, not only self-pay: the ARS listing inherits these totals (audit F2).
+        validate_amounts(sala, item_rows, total)
+        _require_current_medication_markup(con, item_rows, medication_markup_version)
         if self_pay:
-            from self_pay_billing import validate_tariffs, validate_amounts
-            validate_amounts(sala, item_rows, total)
+            from self_pay_billing import validate_tariffs
             validate_tariffs(con, room=sala, items=item_rows, service_type=service_type, receipt_id=recibo_id)
         admission_processing = _lock_and_validate_admission_processing(
             con,
@@ -12227,6 +12338,44 @@ def _assert_receipts_not_in_active_batches(con, receipt_ids):
         )
 
 
+def _assert_receipts_not_invoiced_or_paid(con, receipt_ids):
+    """The trash permission covers pending work only (audit F1, v1.3.18).
+
+    An invoiced receipt is already in an ARS claim, and a paid self-pay receipt
+    is already in a cash closure. Hiding either one changes totals that were
+    already reported.
+    """
+    invoiced = con.execute(
+        """SELECT numero FROM recibos
+           WHERE id = ANY(%s) AND UPPER(COALESCE(estado_facturacion,''))=%s
+           ORDER BY numero""",
+        (list(receipt_ids), BILLING_INVOICED),
+    ).fetchall()
+    if invoiced:
+        raise ValueError(
+            "El recibo Nº {} está facturado y no puede moverse a la papelera.".format(
+                invoiced[0]["numero"]
+            )
+        )
+    has_self_pay = con.execute(
+        "SELECT to_regclass('public.receipt_self_pay') IS NOT NULL AS present"
+    ).fetchone()["present"]
+    if not has_self_pay:
+        return
+    paid = con.execute(
+        """SELECT r.numero FROM receipt_self_pay sp JOIN recibos r ON r.id=sp.receipt_id
+           WHERE sp.receipt_id = ANY(%s) AND sp.payment_status='PAGADO'
+           ORDER BY r.numero""",
+        (list(receipt_ids),),
+    ).fetchall()
+    if paid:
+        raise ValueError(
+            "El recibo Nº {} ya fue cobrado y no puede moverse a la papelera.".format(
+                paid[0]["numero"]
+            )
+        )
+
+
 def move_receipts_to_trash(receipt_ids, actor, reason=""):
     user, username = _require_receipt_permission(
         actor, PERMISSION_DELETE_PENDING,
@@ -12247,6 +12396,7 @@ def move_receipts_to_trash(receipt_ids, actor, reason=""):
         if len(rows) != len(ids):
             raise ValueError("Uno de los recibos ya no existe o ya está en la papelera.")
         _assert_receipts_not_in_active_batches(con, ids)
+        _assert_receipts_not_invoiced_or_paid(con, ids)
         con.execute(
             """UPDATE recibos
                SET is_deleted=1, deleted_at=%s, deleted_by=%s, deleted_reason=%s
@@ -13546,33 +13696,50 @@ def list_report_history(limit: int = 300):
     rows.sort(key=lambda r: (r.get("generated_at") or ""), reverse=True)
     return rows[:limit]
 
-def delete_report_record(source_table: str, record_id: int, filepath: str = ""):
+def _report_file_inside_reports_dir(stored_path: str) -> Path | None:
+    """The report PDF in REPORTS_DIR with the stored name; never a path elsewhere (audit S5)."""
+    candidate = stable_storage_path(REPORTS_DIR, stored_path)
+    if not candidate:
+        return None
+    try:
+        folder = Path(REPORTS_DIR).resolve()
+        resolved = Path(candidate).resolve()
+    except OSError:
+        return None
+    if resolved.parent != folder or not resolved.is_file():
+        return None
+    return resolved
+
+
+def delete_report_record(source_table: str, record_id: int, filepath: str = "", *, actor=None):
+    """Hide a generated report and remove its PDF; only an active administrator (audit R1)."""
     allowed_tables = {"daily_reports", "report_history"}
     if source_table not in allowed_tables:
         raise ValueError("Tipo de reporte inválido.")
 
-    stored_filepath = filepath or ""
     with db_connect() as con:
-        cur = con.execute(f"SELECT filepath FROM {source_table} WHERE id=%s", (int(record_id),))
-        row = cur.fetchone()
-        if row and row["filepath"]:
-            stored_filepath = row["filepath"]
-
+        _require_active_admin(
+            con, actor, "Solo un administrador activo puede eliminar reportes."
+        )
+        row = con.execute(
+            f"SELECT filepath FROM {source_table} WHERE id=%s FOR UPDATE",
+            (int(record_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError("El reporte ya no existe.")
+        stored_filepath = str(row["filepath"] or "")
         con.execute(
             f"UPDATE {source_table} SET is_deleted=TRUE WHERE id=%s",
             (int(record_id),),
         )
 
-    filename = os.path.basename(stored_filepath or filepath or "")
-    for candidate in {
-        stored_filepath,
-        stable_storage_path(REPORTS_DIR, filename),
-    }:
-        if candidate and os.path.exists(candidate):
-            try:
-                os.remove(candidate)
-            except Exception:
-                pass
+    # The database path is not trusted: only the same file name inside REPORTS_DIR.
+    target = _report_file_inside_reports_dir(stored_filepath)
+    if target is not None:
+        try:
+            target.unlink()
+        except OSError:
+            pass
 
 def get_user_preferences(username: str) -> dict:
     with db_connect() as con:
@@ -14438,6 +14605,28 @@ def update_medication_markup_cache(percent, version=0) -> float:
         _medication_markup_state["percent"] = value
         _medication_markup_state["version"] = int(version or 0)
     return value
+
+
+CART_MARKUP_VERSION_ROLE = Qt.UserRole + 41
+
+
+def cart_medication_markup_version(table):
+    """Oldest markup version among medications added in this session, or None.
+
+    Rows loaded from a saved receipt carry no version: they keep their price.
+    """
+    versions = []
+    for row in range(table.rowCount()):
+        item = table.item(row, 0)
+        value = item.data(CART_MARKUP_VERSION_ROLE) if item is not None else None
+        if value is not None:
+            versions.append(int(value))
+    return min(versions) if versions else None
+
+
+def current_medication_markup_version() -> int:
+    with _medication_markup_lock:
+        return int(_medication_markup_state["version"])
 
 
 def get_medication_markup_percent(*, force_refresh=False) -> float:
@@ -15430,7 +15619,12 @@ def normalize_role(role) -> str:
     return normalized
 
 def is_administrator(user: dict) -> bool:
-    return bool(user) and normalize_role(user.get("role")) == ROLE_ADMIN
+    if not user or normalize_role(user.get("role")) != ROLE_ADMIN:
+        return False
+    try:
+        return int(user.get("is_active", 1) or 0) == 1
+    except (TypeError, ValueError):
+        return False
 
 def user_is_admin(user: dict) -> bool:
     return is_administrator(user)
@@ -17410,6 +17604,7 @@ class PDFWorkerSignals(QObject):
     finished_signal = Signal(bool, str, str, int)
     sync_requested = Signal(int, str, str)
     print_failed = Signal()
+    offline_credential_revoked = Signal()
 
 
 def _open_generated_receipt(pdf_path):
@@ -17543,8 +17738,10 @@ def local_receipt_saved_message(message, number):
 class PDFDatabaseWorker(threading.Thread):
     RENDERER_IDLE_SECONDS = 120
 
-    def __init__(self, username="", session_id=""):
+    def __init__(self, username="", session_id="", *, offline_fingerprint=None):
         super().__init__(name="PDFEngineThread", daemon=True)
+        # Set only for an offline login: the credential to confirm on reconnect.
+        self.offline_fingerprint = offline_fingerprint
         self.signals = PDFWorkerSignals()
         self.jobs = queue.Queue()
         self._running = True
@@ -17553,6 +17750,7 @@ class PDFDatabaseWorker(threading.Thread):
         self.username = str(username)
         self.session_id = str(session_id)
         self._local_sync = None
+        self._offline_revocation_sent = False
         self._local_backup_schedule = None
         from network_retry import NetworkRetryGate
         self._local_retry_gate = NetworkRetryGate()
@@ -17633,10 +17831,23 @@ class PDFDatabaseWorker(threading.Thread):
                     ),
                     is_temporary_connection_error,
                     retry_gate=self._local_retry_gate,
+                    revalidate=self._offline_revalidator(),
                 )
-            self._local_sync.run(self.username)
+            result = self._local_sync.run(self.username)
+            if result.get("revoked") and not self._offline_revocation_sent:
+                self._offline_revocation_sent = True
+                device_id, _device_name = _local_device_identity()
+                _OFFLINE_AUTH_CACHE.forget(self.username, device_id)
+                write_runtime_log("OFFLINE_CREDENTIAL_REVOKED local_receipts=PENDING")
+                self.signals.offline_credential_revoked.emit()
         except Exception as exc:
             write_runtime_log(f"LOCAL_RECEIPT_SYNC_FAILED error_type={type(exc).__name__}")
+
+    def _offline_revalidator(self):
+        if self.offline_fingerprint is None:
+            return None
+        fingerprint = str(self.offline_fingerprint)
+        return lambda username: offline_credential_still_valid(username, fingerprint)
 
     def _save_local_receipt(self, job, request_id):
         from receipt_continuity import local_receipt_store, render_local_receipt
@@ -18127,6 +18338,7 @@ class PDFDatabaseWorker(threading.Thread):
                 local_request_id=local_request_id,
                 local_request_hash=local_request_hash,
                 committed_document=committed_document,
+                medication_markup_version=job.get("medication_markup_version"),
             )
             self._confirm_local_command(local_request_id, receipt_id, receipt_number)
             database_elapsed = perf_counter() - database_started
@@ -19607,7 +19819,12 @@ class RegisterUserDialog(QDialog):
             FloatingToast("Las contraseñas no coinciden", self, is_error=True).show()
             return
         try:
-            create_user(self.full_name.text().strip(), self.username.text().strip(), self.password.text(), self.question.text().strip(), self.answer.text(), self.role.currentText())
+            create_user(
+                self.full_name.text().strip(), self.username.text().strip(),
+                self.password.text(), self.question.text().strip(), self.answer.text(),
+                self.role.currentText(),
+                actor=getattr(self.parent(), "current_user", None),
+            )
             self.accept()
         except psycopg2.IntegrityError:
             FloatingToast("Ese usuario ya existe", self, is_error=True).show()
@@ -19884,7 +20101,7 @@ class RecoverPasswordDialog(QDialog):
         self._loaded_username = username if q else ""
         self._question_loaded = bool(q)
         self.question_lbl.setText(
-            f"<b>{q}</b>" if q else "<span style='color:#c62828;'>Usuario no encontrado.</span>"
+            f"<b>{q}</b>" if q else "<span style='color:#c62828;'>No hay una pregunta de recuperación disponible.</span>"
         )
         self._update_reset_state()
 
@@ -19897,9 +20114,13 @@ class RecoverPasswordDialog(QDialog):
         if not username:
             FloatingToast("Indica el usuario", self, is_error=True).show()
             return
-        ok = reset_password_by_security(username, self.answer.text(), self.new_password.text())
+        try:
+            ok = reset_password_by_security(username, self.answer.text(), self.new_password.text())
+        except (AccountLocked, ValueError) as exc:
+            FloatingToast(str(exc), self, is_error=True).show()
+            return
         if not ok:
-            FloatingToast("Respuesta incorrecta", self, is_error=True).show()
+            FloatingToast("No se pudo restablecer la clave con esos datos.", self, is_error=True).show()
             return
         log_action(username, "Recuperación de acceso", "Credencial restablecida con pregunta de seguridad")
         FloatingToast("✅ Clave actualizada", self).show()
@@ -20020,6 +20241,16 @@ class LoginAuthenticationWorker(QThread):
                 {
                     "code": "ACTIVE_SESSION",
                     "message": exc.user_message(),
+                    "error_type": type(exc).__name__,
+                }
+            )
+        except (AccountLocked, ClientVersionRejected) as exc:
+            if candidate_session_id:
+                release_local_session_mutex(candidate_session_id)
+            self.failed.emit(
+                {
+                    "code": "ACCOUNT_LOCKED" if isinstance(exc, AccountLocked) else "CLIENT_TOO_OLD",
+                    "message": str(exc),
                     "error_type": type(exc).__name__,
                 }
             )
@@ -22271,7 +22502,11 @@ class UsersAdminDialog(QDialog):
         user = get_user(username)
         if not user: return
         new_status = not bool(int(user["is_active"]))
-        set_user_active(username, new_status)
+        try:
+            set_user_active(username, new_status, actor=self.current_user)
+        except PermissionError as exc:
+            FloatingToast(str(exc), self, is_error=True).show()
+            return
         log_action(
             self.current_user["username"], "Cambiar estado usuario",
             f"{username} -> {'activo' if new_status else 'inactivo'}",
@@ -22295,7 +22530,11 @@ class UsersAdminDialog(QDialog):
         new_role, ok = QInputDialog.getItem(self, "Cambiar rol", "Selecciona el nuevo rol:", roles, current_idx, False)
         
         if ok and new_role and new_role != user["role"]:
-            update_user_role(username, new_role)
+            try:
+                update_user_role(username, new_role, actor=self.current_user)
+            except PermissionError as exc:
+                FloatingToast(str(exc), self, is_error=True).show()
+                return
             log_action(
                 self.current_user["username"], "Cambiar rol",
                 f"{username} -> {new_role}", module="Seguridad",
@@ -22313,7 +22552,11 @@ class UsersAdminDialog(QDialog):
         if not username: return
         new_pass, ok = QInputDialogWithText.get(self, "Restablecer contraseña", f"Nueva contraseña para {username}:")
         if not ok or not new_pass.strip(): return
-        admin_reset_password(username, new_pass.strip())
+        try:
+            admin_reset_password(username, new_pass.strip(), actor=self.current_user)
+        except (PermissionError, ValueError) as exc:
+            FloatingToast(str(exc), self, is_error=True).show()
+            return
         log_action(
             self.current_user["username"], "Reset de contraseña",
             f"Credencial restablecida para {username}", module="Seguridad",
@@ -22474,7 +22717,7 @@ class UsersAdminDialog(QDialog):
         
         if res == QMessageBox.Yes:
             try:
-                delete_user_db(username)
+                delete_user_db(username, actor=self.current_user)
                 log_action(
                     self.current_user["username"], "Eliminar usuario",
                     f"Usuario eliminado del sistema: {username}",
@@ -29046,6 +29289,14 @@ class LegacyReportsDialog(QDialog):
             QMessageBox.warning(self, "Reportes", "No se pudo identificar el reporte seleccionado.")
             return
 
+        if not is_administrator(self.current_user):
+            QMessageBox.information(
+                self,
+                "Reportes",
+                "Solo un administrador puede eliminar reportes del historial.",
+            )
+            return
+
         confirm = QMessageBox.question(
             self,
             "Eliminar reporte",
@@ -29057,7 +29308,9 @@ class LegacyReportsDialog(QDialog):
             return
 
         try:
-            delete_report_record(source_table, record_id, filepath)
+            delete_report_record(
+                source_table, record_id, filepath, actor=self.current_user
+            )
             log_action(self.current_user["username"], "Eliminar reporte", f"{report_type} | {os.path.basename(filepath)}")
             FloatingToast("✅ Reporte eliminado", self).show()
             self.load_rows()
@@ -34600,8 +34853,17 @@ class MainWindow(QMainWindow):
         self.pdf_sync_worker = PDFStorageSyncWorker(self)
         self.pdf_sync_worker.start()
 
+        offline_fingerprint = (
+            str(self.current_user.get("_credential_fingerprint") or "")
+            if self.current_user.get("_offline_login")
+            else None
+        )
         self.pdf_worker = PDFDatabaseWorker(
             self.current_user.get("username", ""), self.session_id,
+            offline_fingerprint=offline_fingerprint,
+        )
+        self.pdf_worker.signals.offline_credential_revoked.connect(
+            self._on_offline_credential_revoked
         )
         self.pdf_worker.signals.finished_signal.connect(self.on_pdf_generated)
         self.pdf_worker.signals.sync_requested.connect(self.pdf_sync_worker.enqueue)
@@ -36678,6 +36940,9 @@ class MainWindow(QMainWindow):
 
         cat_item = QTableWidgetItem(f"{CAT_EMOJIS.get(category, '')} {category}")
         cat_item.setForeground(QColor(CAT_COLORS.get(category, "#333")))
+        if category == "Medicamentos":
+            # The markup this price was computed with; the server rejects a stale one.
+            cat_item.setData(CART_MARKUP_VERSION_ROLE, current_medication_markup_version())
 
         price_item = QTableWidgetItem(f"${price:,.2f}")
         price_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -38015,6 +38280,7 @@ class MainWindow(QMainWindow):
             "sala": sala,
             "grouped": grouped,
             "total_general": total_general,
+            "medication_markup_version": cart_medication_markup_version(self.cart_table),
             "editing_id": self.editing_recibo_id,
             "editing_num": self.editing_recibo_numero,
             "current_user": dict(self.current_user),
@@ -38737,6 +39003,14 @@ class MainWindow(QMainWindow):
         if self._session_health_requested_again and not self._logout_finalizing:
             self._session_health_requested_again = False
             QTimer.singleShot(0, self._request_session_health)
+
+    @Slot()
+    def _on_offline_credential_revoked(self):
+        """The server no longer accepts this offline login; local receipts stay queued."""
+        self._handle_inactive_login_session(
+            "Credenciales cambiadas o usuario inactivo en el servidor",
+            "Revalidación de sesión sin conexión",
+        )
 
     def _handle_inactive_login_session(
         self, fallback_reason, source_module, *, status=None

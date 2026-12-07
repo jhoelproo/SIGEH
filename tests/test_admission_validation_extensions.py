@@ -66,6 +66,11 @@ class AdmissionValidationExtensionTests(unittest.TestCase):
         cls.qt_app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        # These mocked saves check bypass rules; server-side amount validation
+        # (audit F2) has its own PostgreSQL tests.
+        amounts = patch("self_pay_billing.validate_amounts")
+        amounts.start()
+        self.addCleanup(amounts.stop)
         self.central_context = patch.object(
             app,
             "get_central_operational_context",

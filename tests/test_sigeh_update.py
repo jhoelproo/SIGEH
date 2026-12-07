@@ -11,6 +11,7 @@ import pytest
 from sigeh_product import APP_VERSION, GITHUB_REPOSITORY, PRODUCT_ID
 from sigeh_update import (
     LATEST_RELEASE_API,
+    manifest_signature_name,
     UpdateError,
     get_latest_release,
     is_newer,
@@ -32,6 +33,22 @@ from updater import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture
+def sign(monkeypatch):
+    """Pin an ephemeral Ed25519 key and return a signer for manifest bytes."""
+    import base64
+
+    import sigeh_product
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from release_signing import public_key_text
+
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(
+        sigeh_product, "UPDATE_SIGNING_PUBLIC_KEYS", (public_key_text(key),)
+    )
+    return lambda payload: base64.b64encode(key.sign(payload))
+
+
 def _release(repository=GITHUB_REPOSITORY, version="1.1.2"):
     archive, checksum, manifest = release_asset_names(version)
     return {
@@ -46,7 +63,7 @@ def _release(repository=GITHUB_REPOSITORY, version="1.1.2"):
                 "name": name,
                 "browser_download_url": f"https://github.com/{repository}/releases/download/v{version}/{name}",
             }
-            for name in (archive, checksum, manifest)
+            for name in (archive, checksum, manifest, manifest_signature_name(version))
         ],
     }
 
@@ -116,7 +133,7 @@ class _Response:
         return self.payload
 
 
-def test_remote_release_manifest_and_checksum_are_cross_validated(monkeypatch):
+def test_remote_release_manifest_and_checksum_are_cross_validated(monkeypatch, sign):
     data = _release()
     parsed = parse_release(data)
     digest = "a" * 64
@@ -136,6 +153,7 @@ def test_remote_release_manifest_and_checksum_are_cross_validated(monkeypatch):
         ).encode(),
         parsed.checksum_url: f"{digest} *{parsed.archive_name}\n".encode(),
     }
+    responses[parsed.signature_url] = sign(responses[parsed.manifest_url])
     monkeypatch.setattr(
         "urllib.request.urlopen",
         lambda request, timeout: _Response(responses[request.full_url]),
@@ -164,7 +182,7 @@ def test_update_channel_rejects_redirects_invalid_json_and_network_errors(monkey
         get_latest_release()
 
 
-def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch):
+def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch, sign):
     draft = _release()
     draft["draft"] = True
     with pytest.raises(UpdateError, match="no es estable"):
@@ -174,8 +192,10 @@ def test_release_rejects_nonstable_and_invalid_manifest(monkeypatch):
     checksum = "b" * 64
 
     def install(manifest, checksum_text=None):
+        payload = json.dumps(manifest).encode()
         responses = {
-            release.manifest_url: json.dumps(manifest).encode(),
+            release.manifest_url: payload,
+            release.signature_url: sign(payload),
             release.checksum_url: (
                 checksum_text or f"{checksum} *{release.archive_name}\n"
             ).encode(),
@@ -250,7 +270,13 @@ def test_private_configuration_remains_usable_after_two_updates(
         current.mkdir()
         merge_preserved(previous, current)
         assert database_config.resolve_database_url(current, environment={}) == expected
-        assert (current / relative).read_bytes() == original_bytes
+        if writer_name == "write_bundled_database_url":
+            # Audit S4: the first launch replaces the legacy bundle with a DPAPI seal.
+            assert not (current / relative).exists()
+            sealed = current / database_config.SEALED_DATABASE_FILE
+            assert database_config.read_sealed_database_url(sealed) == expected
+        else:
+            assert (current / relative).read_bytes() == original_bytes
         previous = current
 
 

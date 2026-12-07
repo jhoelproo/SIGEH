@@ -186,6 +186,12 @@ class CentralPatientDirectoryRepository:
                     if part.strip()
                 ):
                     con.execute(statement)
+            from event_stream_order import (
+                PATIENT_DIRECTORY_EVENTS,
+                install_commit_ordered_sequences,
+            )
+
+            install_commit_ordered_sequences(con, PATIENT_DIRECTORY_EVENTS)
 
     @staticmethod
     def _payload(row: Mapping[str, Any]) -> dict[str, Any]:

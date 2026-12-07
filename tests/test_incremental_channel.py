@@ -110,7 +110,8 @@ def test_packaging_emits_full_and_optional_delta(tmp_path):
 
 
 def test_internal_package_cannot_generate_public_delta(tmp_path):
-    with pytest.raises(ValueError, match="público"):
+    # Since audit S4 the internal channel (embedded DATABASE_URL) is retired outright.
+    with pytest.raises(ValueError, match="retirado|público"):
         prepare_release(
             tmp_path,
             tmp_path,

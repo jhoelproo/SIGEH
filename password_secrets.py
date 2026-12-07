@@ -62,6 +62,13 @@ def needs_rehash(hashed: str) -> bool:
     return iterations < ITERATIONS
 
 
+def credential_fingerprint(row) -> str:
+    """Changes whenever the central password verifier changes; reveals neither."""
+    data = dict(row)
+    material = f"{data.get('password_salt') or ''}:{data.get('password_hash') or ''}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def public_user(row) -> dict:
     return {
         key: value for key, value in dict(row).items() if key not in PRIVATE_USER_FIELDS

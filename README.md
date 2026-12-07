@@ -36,26 +36,15 @@ carpeta completa; nunca debe publicarse solo `CALCULOS_QT.exe`.
 
 ### Instalación limpia del hospital
 
-El ZIP público no contiene configuración ni credenciales del backend. Para una
-instalación hospitalaria nueva se genera un artefacto **interno y no
-publicable** mediante el bootstrap portable ya existente:
+Ningún ZIP contiene configuración ni credenciales del backend. El paquete
+interno con `database_url.bundle` fue retirado: su clave estaba en el código
+público (auditoría S4 de v1.3.18). Cada estación sella su propia conexión con
+DPAPI al instalarse. El procedimiento está en
+`docs/SEGURIDAD_CONEXION_Y_ROTACION_DB.md`.
 
-```powershell
-python release_packaging.py `
-  --dist dist/SIGEH `
-  --updater dist/SIGEH_Updater.exe `
-  --output release-internal `
-  --version 1.1.2 `
-  --internal-deployment `
-  --backend-bundle C:\ruta-segura\database_url.bundle
-```
-
-La opción es deliberadamente explícita: el empaquetador continúa rechazando
-esa configuración en el canal público. El ZIP interno debe transferirse por el
-canal privado del hospital, no adjuntarse a GitHub ni conservarse en el
-repositorio. Cada paquete genera checksum, manifest de componentes y manifest
-recursivo de archivos para comprobar que dos estaciones recibieron exactamente
-el mismo artefacto.
+Cada paquete genera checksum, manifest de componentes y manifest recursivo de
+archivos para comprobar que dos estaciones recibieron exactamente el mismo
+artefacto.
 
 ## Actualizaciones automáticas
 
@@ -68,3 +57,12 @@ restaura la versión anterior si la instalación falla.
 
 Los assets usan el formato `SIGEH-<version>-windows-x64.zip`, acompañado por
 un `.sha256` y `SIGEH-<version>-manifest.json` con `product: SIGEH`.
+El manifest se firma con Ed25519 (`SIGEH-<version>-manifest.json.sig`). La
+aplicación rechaza cualquier release cuya firma no verifique con una clave de
+`sigeh_product.UPDATE_SIGNING_PUBLIC_KEYS`. El procedimiento está en
+`docs/FIRMA_DE_RELEASES.md`.
+
+La base central puede exigir una versión mínima de cliente
+(`sigeh_client_policy`). Ese control, el bloqueo de cuentas, la retención de
+respaldos del actualizador y los demás controles del servidor añadidos tras la
+auditoría de v1.3.18 se describen en `docs/VERSION_MINIMA_Y_CUENTAS.md`.

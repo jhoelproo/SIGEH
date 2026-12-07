@@ -30,6 +30,7 @@ class ReleaseInfo:
     manifest_url: str
     html_url: str
     optional_assets: tuple[tuple[str, str], ...] = ()
+    signature_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,10 @@ def release_asset_names(version: str) -> tuple[str, str, str]:
     normalized = ".".join(str(part) for part in version_tuple(version))
     archive = f"SIGEH-{normalized}-windows-x64.zip"
     return archive, archive + ".sha256", f"SIGEH-{normalized}-manifest.json"
+
+
+def manifest_signature_name(version: str) -> str:
+    return release_asset_names(version)[2] + ".sig"
 
 
 def _request_bytes(url: str, *, timeout: int) -> bytes:
@@ -133,8 +138,11 @@ def parse_release(data: dict) -> ReleaseInfo:
     version = _stable_release_version(data)
     archive_name, checksum_name, manifest_name = release_asset_names(version)
     html_url = _validated_release_url(data)
+    signature_name = manifest_signature_name(version)
     assets = _release_assets(data)
-    _require_release_assets(assets, (archive_name, checksum_name, manifest_name))
+    _require_release_assets(
+        assets, (archive_name, checksum_name, manifest_name, signature_name)
+    )
     tag = str(data["tag_name"]).strip()
     return ReleaseInfo(
         version=version,
@@ -144,6 +152,7 @@ def parse_release(data: dict) -> ReleaseInfo:
         archive_name=archive_name,
         checksum_url=_asset_url(assets, checksum_name, tag),
         manifest_url=_asset_url(assets, manifest_name, tag),
+        signature_url=_asset_url(assets, signature_name, tag),
         html_url=html_url,
         optional_assets=tuple(
             (name, str(item.get("browser_download_url", "")))
@@ -169,10 +178,27 @@ def parse_checksum(text: str, expected_name: str) -> str:
     raise UpdateError("El checksum SIGEH no contiene el paquete esperado.")
 
 
+def _verified_manifest_bytes(release: ReleaseInfo, timeout: int) -> bytes:
+    """Trust the manifest only if a pinned Ed25519 key signed these bytes."""
+    if not release.signature_url:
+        raise UpdateError("La publicación SIGEH no está firmada.")
+    manifest = _request_bytes(release.manifest_url, timeout=timeout)
+    signature = _request_bytes(release.signature_url, timeout=timeout)
+    try:
+        from release_signing import SignatureError, verify_manifest_signature
+    except ImportError as exc:
+        raise UpdateError("Falta el verificador de firmas SIGEH.") from exc
+    try:
+        verify_manifest_signature(manifest, signature)
+    except SignatureError as exc:
+        raise UpdateError(str(exc)) from exc
+    return manifest
+
+
 def _load_manifest(release: ReleaseInfo, timeout: int) -> dict:
     try:
         manifest = json.loads(
-            _request_bytes(release.manifest_url, timeout=timeout).decode("utf-8")
+            _verified_manifest_bytes(release, timeout).decode("utf-8")
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise UpdateError("El manifest SIGEH no es válido.") from exc
@@ -195,7 +221,12 @@ def _validate_manifest(manifest: dict, release: ReleaseInfo) -> str:
     if not str(manifest.get("published_at") or "").strip():
         raise UpdateError("El manifest no declara la fecha de publicación.")
     minimum_version = str(manifest.get("minimum_supported_version") or "")
-    version_tuple(minimum_version)
+    if version_tuple(APP_VERSION) < version_tuple(minimum_version):
+        # Audit M1: this release cannot be applied over an installation this old.
+        raise UpdateError(
+            f"La versión {release.version} requiere tener instalada al menos la "
+            f"{minimum_version}; instálela manualmente."
+        )
     manifest_checksum = str(manifest.get("sha256") or "").strip().lower()
     if not re.fullmatch(r"[a-f0-9]{64}", manifest_checksum):
         raise UpdateError("El manifest no contiene un SHA-256 válido.")
