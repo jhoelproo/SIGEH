@@ -50,7 +50,10 @@ def test_v19_station_is_migrated_after_a_verified_backup(tmp_path):
         migration = connection.execute(
             "SELECT name,details_json FROM schema_migrations WHERE version=20"
         ).fetchone()
-    assert migration == ("patient_birth_date", '{"from_version": 19}')
+    assert migration == (
+        "patient_birth_date_and_sex",
+        '{"from_version": 19, "patients_with_sex": 0}',
+    )
 
 
 @pytest.fixture

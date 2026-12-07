@@ -333,6 +333,7 @@ class _PatientConnection:
                 address,
                 nationality,
                 ars,
+                sex,
                 revision,
                 _patient_id,
             ) = params
@@ -346,6 +347,7 @@ class _PatientConnection:
                 address=address,
                 nationality=nationality,
                 canonical_ars=ars,
+                sex=sex or None,
                 server_revision=revision,
             )
             self.update_count += 1

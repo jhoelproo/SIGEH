@@ -7,6 +7,7 @@ las dependencias que ya pertenecen a la aplicación principal.
 
 from __future__ import annotations
 
+from admission_demographics import normalize_patient_sex
 from admission_specialty import with_resolved_specialty
 from admission_visit_dates import current_turn_mode
 from network_retry import NetworkRetryGate
@@ -4003,6 +4004,8 @@ class _HybridDatabaseProxy:
                     "canonical_ars": str(
                         changes.get("Aseguradora (ARS)") or ""
                     ).strip(),
+                    # "" means unknown: the central record keeps its sex.
+                    "sex": normalize_patient_sex(changes.get("Sexo")),
                 }
                 updated = self._runtime.update_patient_directory(
                     global_patient_id,

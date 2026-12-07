@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from admission_demographics import normalize_patient_sex
 from patient_birth_date import stored_birth_date
 from sqlite_write_coordinator import (
     connect_local_sqlite,
@@ -62,6 +63,12 @@ ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS deleted_at TIME
 ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS legacy_source_instance_id TEXT;
 ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS legacy_patient_id BIGINT;
 ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS birth_date DATE;
+ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS sex TEXT;
+CREATE TABLE IF NOT EXISTS admission_patient_directory_backfills(
+  name TEXT PRIMARY KEY,
+  rows_updated INTEGER NOT NULL DEFAULT 0,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE INDEX IF NOT EXISTS idx_admission_patient_directory_cedula
   ON admission_patient_directory(cedula_normalized) WHERE is_deleted=FALSE;
 CREATE INDEX IF NOT EXISTS idx_admission_patient_directory_nss
@@ -214,6 +221,7 @@ class CentralPatientDirectoryRepository:
             "fecha_nacimiento": stored_birth_date(
                 data.get("birth_date") or data.get("fecha_nacimiento")
             ),
+            "sexo": normalize_patient_sex(data.get("sex") or data.get("sexo")),
             "legacy_source_instance_id": str(
                 data.get("legacy_source_instance_id") or ""
             ),
@@ -270,7 +278,7 @@ class CentralPatientDirectoryRepository:
             "global_patient_id::TEXT,patient_name,cedula,cedula_normalized,"
             "nss,nss_normalized,phone,address,nationality,canonical_ars,"
             "legacy_source_instance_id,legacy_patient_id,server_revision,"
-            "is_deleted,deleted_at,updated_at,birth_date"
+            "is_deleted,deleted_at,updated_at,birth_date,sex"
         )
         if normalized_cedula:
             rows = con.execute(
@@ -409,6 +417,11 @@ class CentralPatientDirectoryRepository:
                     requested.get("canonical_ars", requested.get("ars", current["ars"]))
                     or ""
                 ).strip(),
+                # An empty or unknown value keeps the stored sex.
+                "sexo": normalize_patient_sex(
+                    requested.get("sex", requested.get("sexo"))
+                )
+                or current["sexo"],
             }
             if not desired["nombre"]:
                 raise ValueError("El nombre del paciente no puede quedar vacío.")
@@ -422,6 +435,7 @@ class CentralPatientDirectoryRepository:
                 ("direccion", "address"),
                 ("nacionalidad", "nationality"),
                 ("ars", "canonical_ars"),
+                ("sexo", "sex"),
             )
             changed_fields = [
                 audit_name
@@ -441,7 +455,8 @@ class CentralPatientDirectoryRepository:
                 """UPDATE admission_patient_directory SET
                        patient_name=%s,cedula=%s,cedula_normalized=%s,nss=%s,
                        nss_normalized=%s,phone=%s,address=%s,nationality=%s,
-                       canonical_ars=%s,server_revision=%s,updated_at=NOW()
+                       canonical_ars=%s,sex=NULLIF(%s,''),server_revision=%s,
+                       updated_at=NOW()
                      WHERE global_patient_id=%s::UUID
                      RETURNING *""",
                 (
@@ -454,6 +469,7 @@ class CentralPatientDirectoryRepository:
                     desired["direccion"],
                     desired["nacionalidad"],
                     desired["ars"],
+                    desired["sexo"],
                     next_revision,
                     patient_id,
                 ),
@@ -524,6 +540,7 @@ class CentralPatientDirectoryRepository:
             "canonical_ars": str(data.get("ars") or "").strip(),
             # Compared only: seeding never writes it (attention events do).
             "birth_date": stored_birth_date(data.get("fecha_nacimiento")),
+            "sex": normalize_patient_sex(data.get("sexo")),
             "legacy_source_instance_id": source,
             "legacy_patient_id": legacy_id,
             "server_revision": local_revision,
@@ -698,7 +715,7 @@ class CentralPatientDirectoryRepository:
                           nss,nss_normalized,phone,address,deleted_at,
                           nationality,canonical_ars,legacy_source_instance_id,
                           legacy_patient_id,server_revision,is_deleted,updated_at,
-                          birth_date
+                          birth_date,sex
                    FROM admission_patient_directory
                    WHERE global_patient_id=ANY(%s::uuid[])""",
                 (list(patient_ids),),
@@ -744,10 +761,12 @@ def upsert_patient_from_attention_connection(
     ars: str,
     server_revision: int,
     birth_date: str = "",
+    sex: str = "",
 ) -> None:
     """Mantiene el directorio al materializar un evento de atención cloud.
 
-    An empty ``birth_date`` (older stations) keeps the one already known.
+    An empty ``birth_date`` or ``sex`` (older stations) keeps the one already
+    known; a usable value from the attention replaces it.
     """
     from admission_demographics import patient_autocomplete_name
 
@@ -776,6 +795,7 @@ def upsert_patient_from_attention_connection(
         "nationality": str(nationality or "").strip(),
         "canonical_ars": str(ars or "").strip(),
         "birth_date": stored_birth_date(birth_date) or None,
+        "sex": normalize_patient_sex(sex) or None,
         "legacy_source_instance_id": source,
         "legacy_patient_id": legacy_id,
         "server_revision": revision,
@@ -787,6 +807,7 @@ def upsert_patient_from_attention_connection(
                    patient_name=%s,cedula=%s,cedula_normalized=%s,nss=%s,nss_normalized=%s,
                    phone=%s,address=%s,nationality=%s,canonical_ars=%s,
                    birth_date=COALESCE(%s::DATE,birth_date),
+                   sex=COALESCE(%s,sex),
                    legacy_source_instance_id=COALESCE(%s,legacy_source_instance_id),
                    legacy_patient_id=COALESCE(%s,legacy_patient_id),
                    server_revision=GREATEST(server_revision,%s),updated_at=NOW()
@@ -802,6 +823,7 @@ def upsert_patient_from_attention_connection(
                 fields["nationality"],
                 fields["canonical_ars"],
                 fields["birth_date"],
+                fields["sex"],
                 legacy_id and source,
                 legacy_id,
                 revision,
@@ -814,8 +836,8 @@ def upsert_patient_from_attention_connection(
             """INSERT INTO admission_patient_directory(
                    global_patient_id,patient_name,cedula,cedula_normalized,nss,nss_normalized,
                    phone,address,nationality,canonical_ars,legacy_source_instance_id,
-                   legacy_patient_id,server_revision,is_deleted,birth_date
-               ) VALUES(%s::UUID,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE,%s::DATE)
+                   legacy_patient_id,server_revision,is_deleted,birth_date,sex
+               ) VALUES(%s::UUID,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE,%s::DATE,%s)
                RETURNING *""",
             (
                 patient_uuid,
@@ -832,6 +854,7 @@ def upsert_patient_from_attention_connection(
                 legacy_id,
                 revision,
                 fields["birth_date"],
+                fields["sex"],
             ),
         ).fetchone()
         operation = "PATIENT_CREATED"
@@ -844,6 +867,62 @@ def upsert_patient_from_attention_connection(
             (PATIENT_ENTITY_TYPE, source, legacy_id, patient_uuid),
         )
     CentralPatientDirectoryRepository._insert_event(con, _mapping(row), operation)
+
+
+PATIENT_SEX_BACKFILL = "patient_sex_from_latest_attention"
+
+
+def repair_patient_directory_sex(con: Any) -> int:
+    """One-time fill of an empty directory sex from the latest attention.
+
+    Active attentions win over annulled ones and a known sex is never
+    replaced.  The marker row makes later startups skip the scan; the server
+    revision is left alone, so stations pick the value up from their own
+    attentions or the next directory read instead of a mass re-download.
+    """
+    available = con.execute(
+        """SELECT COUNT(*) AS columns FROM information_schema.columns
+            WHERE table_schema=current_schema()
+              AND table_name='admission_attention_projection'
+              AND column_name IN (
+                  'global_patient_id','latest_payload_json',
+                  'created_at_effective_utc','is_deleted'
+              )"""
+    ).fetchone()
+    found = available["columns"] if isinstance(available, Mapping) else available[0]
+    if int(found or 0) < 4:
+        return 0
+    claimed = con.execute(
+        """INSERT INTO admission_patient_directory_backfills(name) VALUES(%s)
+           ON CONFLICT(name) DO NOTHING RETURNING name""",
+        (PATIENT_SEX_BACKFILL,),
+    ).fetchone()
+    if claimed is None:
+        return 0
+    result = con.execute(
+        """WITH latest AS (
+               SELECT DISTINCT ON (global_patient_id) global_patient_id,
+                      CASE WHEN UPPER(TRIM(latest_payload_json->>'sex'))
+                                IN ('M','MASCULINO')
+                           THEN 'Masculino' ELSE 'Femenino' END AS sex
+                 FROM admission_attention_projection
+                WHERE global_patient_id IS NOT NULL
+                  AND UPPER(TRIM(COALESCE(latest_payload_json->>'sex','')))
+                      IN ('M','F','MASCULINO','FEMENINO')
+                ORDER BY global_patient_id, COALESCE(is_deleted,FALSE),
+                         created_at_effective_utc DESC NULLS LAST
+           )
+           UPDATE admission_patient_directory d SET sex=latest.sex
+             FROM latest
+            WHERE d.global_patient_id=latest.global_patient_id
+              AND COALESCE(TRIM(d.sex),'')=''"""
+    )
+    updated = max(0, int(result.rowcount or 0))
+    con.execute(
+        "UPDATE admission_patient_directory_backfills SET rows_updated=%s WHERE name=%s",
+        (updated, PATIENT_SEX_BACKFILL),
+    )
+    return updated
 
 
 class LocalPatientDirectory:
@@ -983,11 +1062,15 @@ class LocalPatientDirectory:
         birth_date = stored_birth_date(
             data.get("fecha_nacimiento") or data.get("birth_date")
         )
-        if birth_date and "fecha_nacimiento" in {
+        local_columns = {
             str(column[1]) for column in con.execute("PRAGMA table_info(pacientes)")
-        }:
+        }
+        if birth_date and "fecha_nacimiento" in local_columns:
             # Only a known date is copied: an empty one never erases it.
             fields["fecha_nacimiento"] = birth_date
+        sex = normalize_patient_sex(data.get("sexo") or data.get("sex"))
+        if sex and "sexo" in local_columns:
+            fields["sexo"] = sex
         if existing:
             con.execute(
                 "UPDATE pacientes SET "
@@ -1325,5 +1408,6 @@ __all__ = [
     "PatientDirectoryService",
     "PatientSeedResult",
     "normalize_patient_document",
+    "repair_patient_directory_sex",
     "upsert_patient_from_attention_connection",
 ]

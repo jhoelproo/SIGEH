@@ -74,6 +74,44 @@ def _add_missing_columns(
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+_KNOWN_SEX = "UPPER(TRIM(COALESCE(a.sexo,''))) IN ('M','F','MASCULINO','FEMENINO')"
+
+
+def backfill_patient_sex(conn: sqlite3.Connection) -> int:
+    """Fill an empty patient sex from the patient's latest usable attention.
+
+    Active attentions win over annulled ones; a known sex is never replaced,
+    so running it again changes nothing.
+    """
+    if "sexo" not in _columns(conn, "pacientes") or not {"sexo", "paciente_id"} <= _columns(
+        conn, "atenciones"
+    ):
+        return 0
+    active_first = (
+        "CASE WHEN UPPER(COALESCE(a.estado,'ACTIVA'))='ACTIVA' THEN 0 ELSE 1 END,"
+        if "estado" in _columns(conn, "atenciones")
+        else ""
+    )
+    cursor = conn.execute(
+        f"""
+        UPDATE pacientes SET sexo=(
+            SELECT CASE WHEN UPPER(TRIM(a.sexo)) IN ('M','MASCULINO')
+                        THEN 'Masculino' ELSE 'Femenino' END
+            FROM atenciones a
+            WHERE a.paciente_id=pacientes.id AND {_KNOWN_SEX}
+            ORDER BY {active_first} a.id DESC
+            LIMIT 1
+        )
+        WHERE TRIM(COALESCE(sexo,''))=''
+          AND EXISTS (
+              SELECT 1 FROM atenciones a
+              WHERE a.paciente_id=pacientes.id AND {_KNOWN_SEX}
+          )
+        """
+    )
+    return max(0, int(cursor.rowcount or 0))
+
+
 def _rows(conn: sqlite3.Connection, table: str) -> list[dict]:
     if not _table_exists(conn, table):
         return []
@@ -131,6 +169,7 @@ def create_latest_schema(conn: sqlite3.Connection) -> None:
             ,sync_state TEXT NOT NULL DEFAULT 'SYNCED'
             ,is_deleted INTEGER NOT NULL DEFAULT 0
             ,fecha_nacimiento TEXT
+            ,sexo TEXT
         );
         CREATE TABLE IF NOT EXISTS paciente_identificadores (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -679,6 +718,7 @@ def _copy_legacy_database(source: sqlite3.Connection, target: sqlite3.Connection
             ),
         )
 
+    backfill_patient_sex(target)
     target.execute("INSERT OR REPLACE INTO schema_version(id,version) VALUES (1,?)", (LATEST_SCHEMA_VERSION,))
     details = {
         "source_patients": len(source_patients),
@@ -785,6 +825,7 @@ def migrate_database(db_path: str | os.PathLike[str], backup_manager: BackupMana
                     ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
                     # v20: stored once per patient; the age is derived from it.
                     ("fecha_nacimiento", "TEXT"),
+                    ("sexo", "TEXT"),
                 ),
             )
             _add_missing_columns(
@@ -811,6 +852,7 @@ def migrate_database(db_path: str | os.PathLike[str], backup_manager: BackupMana
                 ),
             )
             _retire_identity_conflicts(conn)
+            filled_sex = backfill_patient_sex(conn)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_version(id,version) VALUES (1,?)",
                 (LATEST_SCHEMA_VERSION,),
@@ -822,9 +864,12 @@ def migrate_database(db_path: str | os.PathLike[str], backup_manager: BackupMana
                 """,
                 (
                     LATEST_SCHEMA_VERSION,
-                    "patient_birth_date",
+                    "patient_birth_date_and_sex",
                     datetime.now().isoformat(timespec="seconds"),
-                    json.dumps({"from_version": version}, sort_keys=True),
+                    json.dumps(
+                        {"from_version": version, "patients_with_sex": filled_sex},
+                        sort_keys=True,
+                    ),
                 ),
             )
             conn.commit()
