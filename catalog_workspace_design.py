@@ -164,7 +164,12 @@ class CatalogWorkspace:
         favorites = self.backend.CATALOG_FAVORITE_ROLE
 
         def key(item):
-            name, _price = item.data(Qt.UserRole)
+            payload = item.data(Qt.UserRole)
+            name = (
+                str(payload[0])
+                if isinstance(payload, (tuple, list)) and len(payload) == 2
+                else item.text()
+            )
             suggestion = item.data(RECOMMENDATION_ROLE) or {}
             return (
                 not bool(suggestion),
@@ -187,7 +192,10 @@ class CatalogWorkspace:
         labels = getattr(self.window, "recommendation_labels", {})
         for index in range(widget.count()):
             item = widget.item(index)
-            name, _price = item.data(Qt.UserRole)
+            payload = item.data(Qt.UserRole)
+            if not (isinstance(payload, (tuple, list)) and len(payload) == 2):
+                continue
+            name, _price = payload
             category = item.data(self.backend.CATALOG_CATEGORY_ROLE)
             item.setData(RECOMMENDATION_ROLE, labels.get((category, name)))
         self.reorder(widget)
@@ -224,8 +232,16 @@ class CatalogWorkspace:
                 widget.setItemWidget(item, self.row_widget(widget, item))
 
     def row_widget(self, widget, item):
+        payload = item.data(Qt.UserRole)
+        if not (isinstance(payload, (tuple, list)) and len(payload) == 2):
+            # Message rows ("Cargando…", "Sin resultados") carry no item data;
+            # unpacking them raised inside a Qt slot and stopped the page.
+            message = QLabel(item.text())
+            message.setObjectName("CatalogMessage")
+            message.setAlignment(Qt.AlignCenter)
+            return message
         row = CatalogRow(item)
-        name, price = item.data(Qt.UserRole)
+        name, price = payload
         label = CatalogNameLabel(name)
         label.setObjectName("CatalogItemName")
         label.setAttribute(Qt.WA_TransparentForMouseEvents)

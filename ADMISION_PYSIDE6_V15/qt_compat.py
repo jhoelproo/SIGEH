@@ -1980,9 +1980,20 @@ class Radiobutton(QRadioButton, _WidgetMixin):
         self._variable, self._value, self._command = variable, value, command
         if variable is not None:
             self.setChecked(variable.get() == value)
-            variable.changed.connect(lambda v: self.setChecked(v == self._value))
+            variable.changed.connect(lambda v: self._sync_checked(v == self._value))
         self.toggled.connect(self._on_toggle)
         self._compat_init(parent, text=text, variable=variable, value=value, command=command, **kwargs)
+    def _sync_checked(self, checked):
+        if checked == self.isChecked():
+            return
+        if checked or not self.autoExclusive():
+            self.setChecked(checked)
+            return
+        # Qt never unchecks an auto-exclusive button, so a variable reset to a
+        # value no button owns (e.g. "") would leave the old choice visible.
+        self.setAutoExclusive(False)
+        self.setChecked(False)
+        self.setAutoExclusive(True)
     def _on_toggle(self, checked):
         if checked and self._variable is not None: self._variable.set(self._value)
         if checked and self._command is not None:

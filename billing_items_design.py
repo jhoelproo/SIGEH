@@ -148,6 +148,18 @@ def receipt_table_styles(dark):
     """
 
 
+def receipt_money_text(text):
+    """Shows a cell amount as "RD$ 1,234.00" whether it holds "$" or "RD$"."""
+    value = str(text or "").strip()
+    if value.startswith("RD$"):
+        value = value[3:]
+    elif value.startswith("$"):
+        value = value[1:]
+    else:
+        return str(text or "")
+    return f"RD$ {value.strip()}"
+
+
 class ReceiptPresentationDelegate(QStyledItemDelegate):
     def __init__(self, table):
         super().__init__(table)
@@ -162,7 +174,7 @@ class ReceiptPresentationDelegate(QStyledItemDelegate):
         if index.column() == 2:
             clean.text = ""
         elif index.column() in (3, 4):
-            clean.text = clean.text.replace("$", "RD$ ", 1)
+            clean.text = receipt_money_text(clean.text)
             clean.font.setBold(index.column() == 4)
         style = option.widget.style() if option.widget else QApplication.style()
         style.drawControl(QStyle.CE_ItemViewItem, clean, painter, option.widget)

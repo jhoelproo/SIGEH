@@ -480,7 +480,7 @@ def run(module, output_directory: str | os.PathLike[str]) -> int:
             "status": "ACTIVE",
         },
     )
-    admin_readonly = evaluate_admission_access(
+    admin_access = evaluate_admission_access(
         {"role": "administrador"},
         {
             "base_write_allowed": True,
@@ -501,9 +501,11 @@ def run(module, output_directory: str | os.PathLike[str]) -> int:
     if not (
         aux_access.write_allowed
         and aux_access.can_generate_attention
-        and admin_readonly.view_allowed
-        and not admin_readonly.write_allowed
-        and admin_readonly.can_manage_primary
+        # Policy: an administrator may operate Admisión from any station with
+        # a valid operational context, without becoming its representative.
+        and admin_access.view_allowed
+        and admin_access.write_allowed
+        and admin_access.can_manage_primary
         and audit_readonly.view_allowed
         and not audit_readonly.write_allowed
         and not audit_readonly.can_manage_primary
@@ -511,12 +513,20 @@ def run(module, output_directory: str | os.PathLike[str]) -> int:
         raise RuntimeError("La matriz de acceso de Admisión no coincide con la política.")
     result["admission_role_matrix"] = {
         "auxiliary_operational": aux_access.write_allowed,
-        "admin_default_readonly": not admin_readonly.write_allowed,
-        "admin_can_manage_primary": admin_readonly.can_manage_primary,
+        "admin_operational": admin_access.write_allowed,
+        "admin_can_manage_primary": admin_access.can_manage_primary,
         "audit_readonly": not audit_readonly.write_allowed,
     }
 
-    from emergency_core.security import AdminSecurity
+    try:
+        from emergency_core.security import AdminSecurity
+    except ModuleNotFoundError:
+        # Source runs: emergency_core lives under admission_source until the
+        # Admisión bootstrap puts the project root on sys.path.
+        from ADMISION_PYSIDE6_V15.project_bootstrap import bootstrap_project_root
+
+        bootstrap_project_root()
+        from emergency_core.security import AdminSecurity
 
     with tempfile.TemporaryDirectory(prefix="hospital-pin-validation-") as pin_dir:
         pin_root = Path(pin_dir)
@@ -795,9 +805,14 @@ def run(module, output_directory: str | os.PathLike[str]) -> int:
         )
         result["screenshots"].append("19_historial_admision.png")
 
-        with patched(module.MonthlyBillingListsPage, {"load_batches": no_op}):
+        # Selecting a synthetic batch would start a real load; without a
+        # database it fails into a modal error that blocks offscreen runs.
+        with patched(
+            module.MonthlyBillingListsPage,
+            {"load_batches": no_op, "load_selected_batch": no_op},
+        ):
             monthly = module.MonthlyBillingListsPage(user)
-        _fill_monthly(module, monthly)
+            _fill_monthly(module, monthly)
         compact_snapshot = _snapshot(
             module, module.PROFILE_COMPACT, 1366, 768
         )
@@ -892,7 +907,15 @@ def run(module, output_directory: str | os.PathLike[str]) -> int:
         )
         result["screenshots"].append("14_gestion_catalogos.png")
 
-        with patched(module, {"is_administrator": lambda _user: True}), patched(
+        # The dashboard filter lists users from the central database; the
+        # validation never connects, so it gets the synthetic user instead.
+        with patched(
+            module,
+            {
+                "is_administrator": lambda _user: True,
+                "list_usernames": lambda *_args, **_kwargs: ["validacion.ui"],
+            },
+        ), patched(
             module.ReportsDialog,
             {"load_rows": no_op, "refresh_dashboard": no_op},
         ):

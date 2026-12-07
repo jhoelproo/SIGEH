@@ -7048,7 +7048,8 @@ class App:
         self.entry_nombre.grid(row=3, column=0, columnspan=3, sticky="ew", padx=(4, 24), pady=(0, 10), ipady=6)
 
         self.lbl_sexo = lbl("Sexo", 2, 3, 2)
-        self.var_sexo = tk.StringVar(value="Femenino")
+        # Sin valor por defecto: el personal debe elegir el sexo explícitamente.
+        self.var_sexo = tk.StringVar(value="")
         
         sexo_frame = tb.Frame(self.frame)
         self.sexo_frame = sexo_frame
@@ -7196,7 +7197,7 @@ class App:
         )
         self.connection_label.pack(side="right")
 
-        self.status_var = tk.StringVar(value="✓  Listo para generar formulario")
+        self.status_var = tk.StringVar(value="✓  Sistema listo · complete los datos del paciente")
         self.status_label = tb.Label(
             status,
             textvariable=self.status_var,
@@ -9739,6 +9740,8 @@ class App:
                 self.turno_header_var.set(turno_txt)
             if hasattr(self, "turno_panel_var"):
                 self.turno_panel_var.set(f"Turno:\n{turno_txt}")
+            if turno_txt == "No configurado":
+                self.mostrar_resumen_turno_no_disponible("NO_ACTIVE_TURN")
             if hasattr(self, "representante_panel_var"):
                 self.representante_panel_var.set(f"Representante:\n{limpiar_nombre_representante(representante) or 'No configurado'}")
 
@@ -9866,7 +9869,7 @@ class App:
             foreground=pal["muted"], background=pal["card"]
         )
         self.quick_summary_title.pack(anchor="w", fill="x", pady=(0, 7))
-        self.turno_total_var = tk.StringVar(value="Total pacientes: —")
+        self.turno_total_var = tk.StringVar(value="Total atenciones: —")
         self.quick_total_label = tb.Label(
             self.quick_info_area, textvariable=self.turno_total_var,
             background=pal["card"], justify="left", anchor="w"
@@ -9919,6 +9922,8 @@ class App:
             if r.get("_status") == "STALE":
                 fuente = "Último resumen válido · conexión temporalmente no verificada"
             elif r.get("_status") == "INVALID_REFRESH":
+                if str(r.get("_error_code") or "") != "SUMMARY_NOT_LOADED":
+                    self.mostrar_resumen_turno_no_disponible(r.get("_error_code"))
                 return
 
             if not bool(self.app_settings.get("show_turno_summary", True)):
@@ -9943,6 +9948,7 @@ class App:
                 self.turno_total_var.set(total_texto)
             if hasattr(self, "turno_resumen_var"):
                 self.turno_resumen_var.set(texto)
+            self._resumen_turno_valido_mostrado = True
 
             if hasattr(self, "connection_var"):
                 self.connection_var.set(f"Conectado a: {fuente}")
@@ -9959,6 +9965,27 @@ class App:
                 self.turno_resumen_var.set("No disponible")
             if hasattr(self, "connection_var"):
                 self.connection_var.set("Conectado a: no disponible")
+
+    def mostrar_resumen_turno_no_disponible(self, error_code=None):
+        """Replaces the loading text when no valid summary can be shown.
+
+        A summary already on screen stays: a failed refresh must not blank
+        valid numbers.  Before the first valid summary, staff see why the
+        panel is empty instead of a loading message that never ends.
+        """
+        if getattr(self, "_resumen_turno_valido_mostrado", False):
+            return
+        if self._descripcion_turno_snapshot_operacional() == "No configurado":
+            texto = "Sin turno activo. Pulse «Cambiar Turno» para iniciarlo."
+        else:
+            texto = "Resumen no disponible por ahora. Se reintentará automáticamente."
+        if hasattr(self, "turno_total_var"):
+            self.turno_total_var.set("Total atenciones: —")
+        if hasattr(self, "turno_resumen_var"):
+            self.turno_resumen_var.set(texto)
+        APP_LOG.info(
+            "TURN_SUMMARY_PANEL_UNAVAILABLE error_code=%s", str(error_code or "-")
+        )
 
     def _programar_refresco_resumen_en_vivo(self):
         """Solicita una lectura inicial; los cambios posteriores son event-driven."""
@@ -12324,7 +12351,7 @@ class App:
             self.entry_nacionalidad.delete(0, tk.END); self.entry_nacionalidad.insert(0, form.get("nacionalidad", ""))
             self.entry_ars.delete(0, tk.END);          self.entry_ars.insert(0, form.get("ars", ""))
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
-            self.var_sexo.set(form.get("sexo") or "Femenino")
+            self.var_sexo.set(form.get("sexo") or "")
             self.var_embarazada.set(form.get("embarazada", False))
             self.var_urgencia.set(form.get("urgencia", False))
 
@@ -12384,7 +12411,7 @@ class App:
         self._verified_cloud_identity = None
         self._local_patient_revision = 0
         self._final_revalidation_ready = False
-        self.var_sexo.set("Femenino")
+        self.var_sexo.set("")
         self.var_embarazada.set(False)
         try:
             self.var_urgencia.set(False)
@@ -14686,7 +14713,8 @@ class App:
                 ent = tb.Combobox(form, textvariable=var, state="readonly", values=tipos_atencion)
                 ent.after_idle(lambda ent=ent, v=valor_tipo, tipos=tipos_atencion: ent.current(tipos.index(v)))
             elif kind == "sexo":
-                val_sexo = value if value in ["Masculino", "Femenino"] else "Femenino"
+                # Un registro sin sexo queda vacío hasta que el personal lo elija.
+                val_sexo = value if value in ["Masculino", "Femenino"] else ""
                 var = tk.StringVar(value=val_sexo)
                 ent = tb.Combobox(
                     form,
@@ -14694,11 +14722,12 @@ class App:
                     state="readonly",
                     values=["Femenino", "Masculino"],
                 )
-                ent.after_idle(
-                    lambda ent=ent, v=val_sexo: ent.current(
-                        ["Femenino", "Masculino"].index(v)
+                if val_sexo:
+                    ent.after_idle(
+                        lambda ent=ent, v=val_sexo: ent.current(
+                            ["Femenino", "Masculino"].index(v)
+                        )
                     )
-                )
             else:
                 ent = tb.Entry(form)
                 ent.insert(0, value or "")
@@ -14733,6 +14762,11 @@ class App:
                 campos["Edad"].focus_set()
                 return
 
+            if _get("Sexo") not in ("Masculino", "Femenino"):
+                messagebox.showerror("Validación", "Seleccione el sexo del paciente.")
+                campos["Sexo"].focus_set()
+                return
+
             hoja = _get("Hoja").upper().strip()
             # FASE 11: La hoja no puede quedar vacía
             if not hoja or hoja not in ["GENERAL", "PEDIATRIA", "GINECOLOGIA"]:
@@ -14761,7 +14795,7 @@ class App:
 
             nuevos = {
                 "Nombre": _get("Nombre"),
-                "Sexo": _get("Sexo") or "Femenino",
+                "Sexo": _get("Sexo"),
                 "Fecha": _get("Fecha"),
                 "Hora": _get("Hora"),
                 "Hoja": hoja,

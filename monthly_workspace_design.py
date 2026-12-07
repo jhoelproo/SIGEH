@@ -54,7 +54,17 @@ class MonthlyWorkspace:
         self.page = page
         page.setFont(QFont("Segoe UI", 9))
         self.state = "all"
-        self.counts = {key: QLabel() for key in ("all", "ready", "review", "total")}
+        # Captions show before any batch is open; the card paints "—" as the
+        # value, so empty cards still say what they will count.
+        self.counts = {
+            key: QLabel(caption)
+            for key, caption in (
+                ("all", "Total pacientes"),
+                ("ready", "Listos"),
+                ("review", "Por revisar"),
+                ("total", "Total del envío"),
+            )
+        }
         self.metrics = metric_row(
             self.counts.values(), ("blue", "green", "amber", "purple")
         )

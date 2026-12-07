@@ -234,7 +234,8 @@ def test_initial_gui_uses_loading_placeholder_instead_of_false_zero():
         encoding="utf-8"
     )
 
-    assert 'tk.StringVar(value="Total pacientes: —")' in source
+    # Same label the panel uses once the summary loads (UX phase 1).
+    assert 'tk.StringVar(value="Total atenciones: —")' in source
 
 
 def test_dataset_failure_states_are_explicit_and_never_valid_empty():

@@ -20126,6 +20126,11 @@ class RecoverPasswordDialog(QDialog):
         FloatingToast("✅ Clave actualizada", self).show()
         self.accept()
 
+# Short, sentence-case label: the long upper-case text was clipped
+# ("…PARA FACTURAF") on standard-width billing panels.
+VERIFY_PATIENT_LABEL = "Verificar paciente"
+
+
 class LoginAuthenticationWorker(QThread):
     completed = Signal(object)
     failed = Signal(object)
@@ -22278,7 +22283,11 @@ class ARSManagerDialog(QDialog):
 def add_secondary_logout_button(layout, main_window, source_module):
     if main_window is None or not hasattr(main_window, "request_logout"):
         return None
-    button = QPushButton("Cerrar sesión")
+    # "mi" removes the doubt, in user and admin dialogs, about whose
+    # session this button closes.
+    button = QPushButton("Cerrar mi sesión")
+    button.setProperty("semanticIcon", "logout")
+    button.setToolTip("Cierra su propia sesión en este equipo.")
     set_button_role(button, "danger")
     button.clicked.connect(
         lambda _checked=False: main_window.request_logout(source_module)
@@ -22308,10 +22317,11 @@ class UsersAdminDialog(QDialog):
         )
 
         search_bar = QHBoxLayout()
-        search_label = QLabel("Usuario, nombre o rol")
+        search_label = QLabel("Buscar")
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("AdminSearch")
-        self.search_edit.setPlaceholderText("Buscar una cuenta…")
+        self.search_edit.setPlaceholderText("Usuario, nombre o rol…")
+        self.search_edit.setAccessibleName("Buscar cuenta por usuario, nombre o rol")
         self.search_edit.setClearButtonEnabled(True)
         search_label.setBuddy(self.search_edit)
         self.btn_refresh = QPushButton("Actualizar")
@@ -32652,14 +32662,16 @@ class AdmissionValidationDialog(QDialog):
         )
         self.dismiss_button.setEnabled(False)
         set_button_role(self.dismiss_button, "danger")
-        buttons.addWidget(self.dismiss_button)
         self.cancel_inherited_button = QPushButton("Anular heredada pendiente")
         self.cancel_inherited_button.setVisible(is_administrator(self.current_user))
         set_button_role(self.cancel_inherited_button, "danger")
         self.cancel_inherited_button.clicked.connect(
             lambda: _cancel_historical_admission_from_dialog(self, self.selected_attention(), self.refresh)
         )
-        buttons.addWidget(self.cancel_inherited_button)
+        # Destructive actions sit on the far left, apart from navigation.
+        buttons.insertWidget(0, self.cancel_inherited_button)
+        buttons.insertWidget(1, self.dismiss_button)
+        buttons.insertSpacing(2, 24)
         buttons.addStretch(1)
         cancel = QPushButton("Cancelar")
         self.confirm_button = QPushButton("Confirmar paciente")
@@ -33319,14 +33331,19 @@ class AdmissionHistoryDialog(QDialog):
         self.refresh_button.setProperty("semanticIcon", "refresh")
         self.close_button.setProperty("semanticIcon", "cancel")
         self.close_button.setAutoDefault(False)
-        footer.addWidget(self.total_label)
-        footer.addSpacing(12)
-        footer.addWidget(self.loading_label)
+        # Status on its own line so the action row keeps every label whole,
+        # and the destructive action sits apart from the safe ones.
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.total_label)
+        status_row.addSpacing(12)
+        status_row.addWidget(self.loading_label)
+        status_row.addStretch(1)
+        root.addLayout(status_row)
+        footer.addWidget(self.cancel_inherited_button)
         footer.addStretch(1)
         footer.addWidget(self.use_button)
         footer.addWidget(self.open_sheet_button)
         footer.addWidget(self.open_receipt_button)
-        footer.addWidget(self.cancel_inherited_button)
         footer.addWidget(self.refresh_button)
         footer.addWidget(self.close_button)
         root.addLayout(footer)
@@ -35218,7 +35235,7 @@ class MainWindow(QMainWindow):
         )
         self.document_flow_hint.setMinimumHeight(40)
 
-        self.btn_validate_admission = QPushButton("VERIFICAR PACIENTE PARA FACTURAR")
+        self.btn_validate_admission = QPushButton(VERIFY_PATIENT_LABEL)
         self.btn_validate_admission.setProperty("semanticIcon", "verify")
         self.btn_validate_admission.setMinimumHeight(46)
         self.btn_validate_admission.setSizePolicy(
@@ -35589,10 +35606,7 @@ class MainWindow(QMainWindow):
                 )
             )
         else:
-            self.btn_validate_admission.setText(
-                "VERIFICAR PACIENTE" if dense
-                else "VERIFICAR PACIENTE PARA FACTURAR"
-            )
+            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
         self.btn_import_meds.setText("Importar" if dense else "Importar Word")
         if self.btn_admin_catalog:
             self.btn_admin_catalog.setText("CATÁLOGO")
@@ -35768,11 +35782,7 @@ class MainWindow(QMainWindow):
                 )
             )
         else:
-            self.btn_validate_admission.setText(
-                "VERIFICAR PACIENTE"
-                if dense
-                else "VERIFICAR PACIENTE PARA FACTURAR"
-            )
+            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
 
         outer_margin = 5 if very_compact else 8 if dense else 14 if profile == PROFILE_STANDARD else 20
         vertical_margin = 2 if very_compact else 4 if low_height else 10
@@ -36181,7 +36191,7 @@ class MainWindow(QMainWindow):
         elif self.current_verification_bypass:
             self.btn_validate_admission.setText("Sin vínculo a atención")
         else:
-            self.btn_validate_admission.setText("VERIFICAR PACIENTE PARA FACTURAR")
+            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
 
     def _on_admission_claim_failed(self, message: str, elapsed_ms: float):
         self._validation_claim_worker = None
@@ -37934,7 +37944,7 @@ class MainWindow(QMainWindow):
         self.name_edit.clear()
         self.name_edit.setReadOnly(False)
         self.date_edit.setReadOnly(False)
-        self.btn_validate_admission.setText("VERIFICAR PACIENTE PARA FACTURAR")
+        self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
         self.btn_validate_admission.setToolTip(
             "Busca una atención pendiente del turno actual o anterior por NSS, "
             "cédula, nombre o número de atención."
