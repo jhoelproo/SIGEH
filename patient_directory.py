@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from patient_birth_date import stored_birth_date
 from sqlite_write_coordinator import (
     connect_local_sqlite,
     get_sqlite_write_coordinator,
@@ -60,6 +61,7 @@ ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS is_deleted BOOL
 ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS legacy_source_instance_id TEXT;
 ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS legacy_patient_id BIGINT;
+ALTER TABLE admission_patient_directory ADD COLUMN IF NOT EXISTS birth_date DATE;
 CREATE INDEX IF NOT EXISTS idx_admission_patient_directory_cedula
   ON admission_patient_directory(cedula_normalized) WHERE is_deleted=FALSE;
 CREATE INDEX IF NOT EXISTS idx_admission_patient_directory_nss
@@ -209,6 +211,9 @@ class CentralPatientDirectoryRepository:
                 data.get("nationality") or data.get("nacionalidad") or ""
             ),
             "ars": str(data.get("canonical_ars") or data.get("ars") or ""),
+            "fecha_nacimiento": stored_birth_date(
+                data.get("birth_date") or data.get("fecha_nacimiento")
+            ),
             "legacy_source_instance_id": str(
                 data.get("legacy_source_instance_id") or ""
             ),
@@ -265,7 +270,7 @@ class CentralPatientDirectoryRepository:
             "global_patient_id::TEXT,patient_name,cedula,cedula_normalized,"
             "nss,nss_normalized,phone,address,nationality,canonical_ars,"
             "legacy_source_instance_id,legacy_patient_id,server_revision,"
-            "is_deleted,deleted_at,updated_at"
+            "is_deleted,deleted_at,updated_at,birth_date"
         )
         if normalized_cedula:
             rows = con.execute(
@@ -517,6 +522,8 @@ class CentralPatientDirectoryRepository:
             "address": str(data.get("direccion") or "").strip(),
             "nationality": str(data.get("nacionalidad") or "").strip(),
             "canonical_ars": str(data.get("ars") or "").strip(),
+            # Compared only: seeding never writes it (attention events do).
+            "birth_date": stored_birth_date(data.get("fecha_nacimiento")),
             "legacy_source_instance_id": source,
             "legacy_patient_id": legacy_id,
             "server_revision": local_revision,
@@ -690,7 +697,8 @@ class CentralPatientDirectoryRepository:
                 """SELECT global_patient_id,patient_name,cedula,cedula_normalized,
                           nss,nss_normalized,phone,address,deleted_at,
                           nationality,canonical_ars,legacy_source_instance_id,
-                          legacy_patient_id,server_revision,is_deleted,updated_at
+                          legacy_patient_id,server_revision,is_deleted,updated_at,
+                          birth_date
                    FROM admission_patient_directory
                    WHERE global_patient_id=ANY(%s::uuid[])""",
                 (list(patient_ids),),
@@ -735,8 +743,12 @@ def upsert_patient_from_attention_connection(
     nationality: str,
     ars: str,
     server_revision: int,
+    birth_date: str = "",
 ) -> None:
-    """Mantiene el directorio al materializar un evento de atención cloud."""
+    """Mantiene el directorio al materializar un evento de atención cloud.
+
+    An empty ``birth_date`` (older stations) keeps the one already known.
+    """
     from admission_demographics import patient_autocomplete_name
 
     patient_name = patient_autocomplete_name(patient_name)
@@ -763,6 +775,7 @@ def upsert_patient_from_attention_connection(
         "address": str(address or "").strip(),
         "nationality": str(nationality or "").strip(),
         "canonical_ars": str(ars or "").strip(),
+        "birth_date": stored_birth_date(birth_date) or None,
         "legacy_source_instance_id": source,
         "legacy_patient_id": legacy_id,
         "server_revision": revision,
@@ -773,6 +786,7 @@ def upsert_patient_from_attention_connection(
             """UPDATE admission_patient_directory SET
                    patient_name=%s,cedula=%s,cedula_normalized=%s,nss=%s,nss_normalized=%s,
                    phone=%s,address=%s,nationality=%s,canonical_ars=%s,
+                   birth_date=COALESCE(%s::DATE,birth_date),
                    legacy_source_instance_id=COALESCE(%s,legacy_source_instance_id),
                    legacy_patient_id=COALESCE(%s,legacy_patient_id),
                    server_revision=GREATEST(server_revision,%s),updated_at=NOW()
@@ -787,6 +801,7 @@ def upsert_patient_from_attention_connection(
                 fields["address"],
                 fields["nationality"],
                 fields["canonical_ars"],
+                fields["birth_date"],
                 legacy_id and source,
                 legacy_id,
                 revision,
@@ -799,8 +814,8 @@ def upsert_patient_from_attention_connection(
             """INSERT INTO admission_patient_directory(
                    global_patient_id,patient_name,cedula,cedula_normalized,nss,nss_normalized,
                    phone,address,nationality,canonical_ars,legacy_source_instance_id,
-                   legacy_patient_id,server_revision,is_deleted
-               ) VALUES(%s::UUID,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)
+                   legacy_patient_id,server_revision,is_deleted,birth_date
+               ) VALUES(%s::UUID,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE,%s::DATE)
                RETURNING *""",
             (
                 patient_uuid,
@@ -816,6 +831,7 @@ def upsert_patient_from_attention_connection(
                 source,
                 legacy_id,
                 revision,
+                fields["birth_date"],
             ),
         ).fetchone()
         operation = "PATIENT_CREATED"
@@ -964,6 +980,14 @@ class LocalPatientDirectory:
             "is_deleted": int(bool(data.get("is_deleted"))),
             "updated_at": _timestamp(),
         }
+        birth_date = stored_birth_date(
+            data.get("fecha_nacimiento") or data.get("birth_date")
+        )
+        if birth_date and "fecha_nacimiento" in {
+            str(column[1]) for column in con.execute("PRAGMA table_info(pacientes)")
+        }:
+            # Only a known date is copied: an empty one never erases it.
+            fields["fecha_nacimiento"] = birth_date
         if existing:
             con.execute(
                 "UPDATE pacientes SET "

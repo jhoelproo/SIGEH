@@ -16,7 +16,7 @@ from typing import Any
 
 from .backup import BackupManager
 
-LATEST_SCHEMA_VERSION = 19
+LATEST_SCHEMA_VERSION = 20
 
 
 def _digits(value: Any) -> str:
@@ -130,6 +130,7 @@ def create_latest_schema(conn: sqlite3.Connection) -> None:
             ,server_revision INTEGER NOT NULL DEFAULT 0
             ,sync_state TEXT NOT NULL DEFAULT 'SYNCED'
             ,is_deleted INTEGER NOT NULL DEFAULT 0
+            ,fecha_nacimiento TEXT
         );
         CREATE TABLE IF NOT EXISTS paciente_identificadores (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,6 +192,7 @@ def create_latest_schema(conn: sqlite3.Connection) -> None:
             sexo TEXT,
             edad_num INTEGER,
             unidad TEXT,
+            fecha_nacimiento TEXT,
             cedula TEXT,
             telefono TEXT,
             direccion TEXT,
@@ -765,7 +767,7 @@ def migrate_database(db_path: str | os.PathLike[str], backup_manager: BackupMana
             "version": version,
             "startup_checked": True,
         }
-    if version in (11, 12, 13, 14, 15, 16, 17, 18):
+    if version in (11, 12, 13, 14, 15, 16, 17, 18, 19):
         backup_folder = backup_manager.create(
             f"antes_migracion_v{version}_a_v{LATEST_SCHEMA_VERSION}"
         )
@@ -781,12 +783,15 @@ def migrate_database(db_path: str | os.PathLike[str], backup_manager: BackupMana
                     ("server_revision", "INTEGER NOT NULL DEFAULT 0"),
                     ("sync_state", "TEXT NOT NULL DEFAULT 'SYNCED'"),
                     ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
+                    # v20: stored once per patient; the age is derived from it.
+                    ("fecha_nacimiento", "TEXT"),
                 ),
             )
             _add_missing_columns(
                 conn,
                 "atenciones",
                 (
+                    ("fecha_nacimiento", "TEXT"),
                     ("correction_reason", "TEXT"),
                     ("correction_actor", "TEXT"),
                     ("correction_at", "TEXT"),
@@ -817,7 +822,7 @@ def migrate_database(db_path: str | os.PathLike[str], backup_manager: BackupMana
                 """,
                 (
                     LATEST_SCHEMA_VERSION,
-                    "attention_rectification_audit_metadata",
+                    "patient_birth_date",
                     datetime.now().isoformat(timespec="seconds"),
                     json.dumps({"from_version": version}, sort_keys=True),
                 ),

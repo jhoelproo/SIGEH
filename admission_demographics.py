@@ -21,6 +21,8 @@ ATTENTION_DEMOGRAPHIC_FIELDS = {
     "sex": "sexo",
     "age": "edad_num",
     "age_unit": "unidad",
+    # Kept when an older station edits without sending it (see admission_hybrid).
+    "birth_date": "fecha_nacimiento",
     "phone": "telefono",
     "address": "direccion",
     "nationality": "nacionalidad",
