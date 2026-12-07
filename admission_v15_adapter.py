@@ -2205,6 +2205,20 @@ class _HybridAdmissionRuntime:
 
 
 
+PATIENT_PURGE_UNAVAILABLE = (
+    "En SIGEH no se puede borrar un paciente por completo: el servidor "
+    "conserva sus atenciones y las demás estaciones las seguirían viendo.\n\n"
+    "Para retirar un paciente de prueba, anule cada una de sus atenciones "
+    "desde Historial (clic derecho → «Anular atención»)."
+)
+NSS_MERGE_UNAVAILABLE = (
+    "La fusión de fichas todavía no se envía al servidor, así que en SIGEH "
+    "no está disponible.\n\n"
+    "Use «Conservar ambas fichas» o «Quitar NSS de ficha nueva». Si una "
+    "atención quedó en la ficha equivocada, corrija sus datos desde Historial."
+)
+
+
 class _HybridDatabaseProxy:
     # V15 uses an integer SQLite turn identifier in its legacy dialogs. It is
     # not portable across computers, so online history resolves "Este turno"
@@ -2282,6 +2296,89 @@ class _HybridDatabaseProxy:
 
     def eliminar_ars_global(self, source):
         return self.reemplazar_ars_global(source, "SIN SEGURO")
+
+    # The V15 maintenance tools below only change this computer's database.
+    # Inside SIGEH the central server holds the shared records, so each tool
+    # either sends its change there or is refused with an explanation. The
+    # V15 dialogs read these two texts before asking for a reason or a key.
+    purga_fisica_no_disponible = PATIENT_PURGE_UNAVAILABLE
+    fusion_fichas_no_disponible = NSS_MERGE_UNAVAILABLE
+
+    def _v15_rules(self):
+        return sys.modules[type(self._database).__module__]
+
+    def _apply_central_insurer_rule(self, rule):
+        from ars_management import apply_insurer_rule
+        from CALCULOS_QT import user_is_admin
+
+        if self._runtime.offline:
+            raise RuntimeError("Conecta la estación antes de cambiar ARS compartidas.")
+        self._runtime.require_write()
+        with self._runtime.host.connection_factory() as con:
+            return apply_insurer_rule(
+                con, rule, self._runtime.current_user, allowed=user_is_admin
+            )
+
+    def normalizar_todas_ars(self):
+        return self._apply_central_insurer_rule(self._v15_rules().normalizar_seguro)
+
+    def limpiar_ars_cortas_invalidas(self):
+        is_short = self._v15_rules().ars_es_corta_invalida
+        return self._apply_central_insurer_rule(
+            lambda ars, _nss: "SIN SEGURO" if is_short(ars) else ""
+        )
+
+    def previsualizar_eliminacion_paciente(self, *_args, **_kwargs):
+        raise RuntimeError(PATIENT_PURGE_UNAVAILABLE)
+
+    def eliminar_paciente_completo(self, *_args, **_kwargs):
+        raise RuntimeError(PATIENT_PURGE_UNAVAILABLE)
+
+    def resolver_revision_nss(self, revision_id, resolucion, actor, motivo):
+        decision = str(resolucion or "").strip().upper()
+        if decision == "FUSIONAR_CON_EXISTENTE":
+            raise RuntimeError(NSS_MERGE_UNAVAILABLE)
+        self._runtime.require_write()
+        if decision == "DESVINCULAR_NSS":
+            self._unlink_central_nss(revision_id)
+        return self._database.resolver_revision_nss(revision_id, resolucion, actor, motivo)
+
+    def _unlink_central_nss(self, revision_id) -> None:
+        """Remove the disputed NSS from the shared record before the local one."""
+        import sqlite3
+        from contextlib import closing
+
+        from patient_directory import normalize_patient_document
+
+        if self._runtime.offline:
+            raise RuntimeError(
+                "Conecta la estación antes de desvincular el NSS: "
+                "el cambio debe llegar al servidor."
+            )
+        directory = self._runtime.patient_directory
+        if directory is None:
+            raise RuntimeError("El directorio de pacientes no está disponible.")
+        with closing(sqlite3.connect(self._database.db_name)) as conn:
+            row = conn.execute(
+                "SELECT c.nss_normalizado,p.global_patient_id FROM nss_conflictos c "
+                "LEFT JOIN pacientes p ON p.id=c.paciente_nuevo_id "
+                "WHERE c.id=? AND c.estado='PENDIENTE'",
+                (int(revision_id),),
+            ).fetchone()
+        if row is None or not row[1]:
+            return  # No shared record to change; V15 still checks the revision.
+        nss = normalize_patient_document(row[0])
+        shared = directory.central.snapshots_for_ids([str(row[1])])
+        if not shared or not nss or shared[0].get("nss_normalized") != nss:
+            return
+        directory.update_patient(
+            str(row[1]),
+            {"nss": ""},
+            expected_revision=int(shared[0].get("server_revision") or 0),
+            actor_user=self._runtime.username,
+            actor_role=str(self._runtime.current_user.get("role") or ""),
+            propagate_recent=False,
+        )
 
     def resumen_turno_actual(self) -> dict[str, Any]:
         """Returns the latest snapshot without blocking the Qt event loop."""
