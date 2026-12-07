@@ -1,4 +1,4 @@
-# SIGEH 1.3.20 (borrador)
+# SIGEH 1.3.20
 
 ## Admisión
 - El sexo vuelve a venir marcado como «Femenino» al registrar un paciente nuevo, a pedido del hospital: la gran mayoría de sus pacientes son mujeres. Se puede cambiar con un clic.
