@@ -4061,6 +4061,7 @@ class _HybridDatabaseProxy:
                 original_identity: str,
                 changes: Mapping[str, Any],
                 actualizar_ficha: bool = True,
+                revision_vista: int | None = None,
             ) -> tuple[int, int]:
                 del actualizar_ficha  # Recent demographic snapshots follow the central edit.
                 current = self._database.buscar_paciente_para_edicion(
@@ -4107,8 +4108,12 @@ class _HybridDatabaseProxy:
                 updated = self._runtime.update_patient_directory(
                     global_patient_id,
                     normalized_changes,
+                    # Prefer the version the form was opened with, so an
+                    # edit made meanwhile on another station is not overwritten.
                     expected_revision=int(
-                        (verified or current).get("server_revision") or 0
+                        revision_vista
+                        or (verified or current).get("server_revision")
+                        or 0
                     ),
                 )
                 return int(updated.get("corrected_attentions") or 0), 1

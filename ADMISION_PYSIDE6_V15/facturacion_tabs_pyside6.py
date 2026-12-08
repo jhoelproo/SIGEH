@@ -4455,6 +4455,13 @@ def _dataset_turno_central(db, *, turn_id=None, operational_source_id=None):
     return rows, effective_turn_id, effective_source_id
 
 
+def _texto_excel_seguro(valor):
+    """Keep typed names and ARS from running as Excel formulas."""
+    if isinstance(valor, str) and valor[:1] in ("=", "+", "-", "@"):
+        return "'" + valor
+    return valor
+
+
 def construir_hoja_listado_pacientes(
     ws,
     filas,
@@ -4475,8 +4482,8 @@ def construir_hoja_listado_pacientes(
         ws.merge_cells(rng)
     ws['A1'] = "ASISTENCIA DE PACIENTES A EMERGENCIA"
     ws['A2'] = "ASEGURADOS Y NO ASEGURADOS"
-    ws['A3'] = str(encabezado_linea_3 or "")
-    ws['A4'] = str(encabezado_linea_4 or "")
+    ws['A3'] = _texto_excel_seguro(str(encabezado_linea_3 or ""))
+    ws['A4'] = _texto_excel_seguro(str(encabezado_linea_4 or ""))
     ws['A5'] = "NO."
     ws['B5'] = "NOMBRE"
     ws['C5'] = "ESPECIALIDAD"
@@ -4490,9 +4497,13 @@ def construir_hoja_listado_pacientes(
     for numero, fila in enumerate(filas, start=1):
         ws.append([
             numero,
-            str(fila.get("nombre") or fila.get("patient_name") or "SIN NOMBRE").upper(),
+            _texto_excel_seguro(
+                str(fila.get("nombre") or fila.get("patient_name") or "SIN NOMBRE").upper()
+            ),
             listing_classification(fila),
-            fila.get("ars_display", fila.get("canonical_ars", fila.get("ars", "SIN SEGURO"))),
+            _texto_excel_seguro(
+                fila.get("ars_display", fila.get("canonical_ars", fila.get("ars", "SIN SEGURO")))
+            ),
             str(fila.get("global_attention_id") or ""),
         ])
     aplicar_formato_excel(ws)
@@ -6448,6 +6459,10 @@ def crear_excel_reporte_estadistico(resumen, destino=None):
     )
 
     resumen_ws = wb.create_sheet("RESUMEN ESTADÍSTICO")
+
+    def _fila(*valores):
+        resumen_ws.append([_texto_excel_seguro(valor) for valor in valores])
+
     total = int(resumen.get("total_patients", reportable_patient_count(resumen)) or 0)
     sin_seguro = int(
         resumen.get("uninsured_patients", resumen.get("cantidad_sin_seguro", 0)) or 0
@@ -6476,6 +6491,11 @@ def crear_excel_reporte_estadistico(resumen, destino=None):
         ("Medicina General", int(resumen.get("general_patients", 0) or 0)),
         ("Pediatría", int(resumen.get("pediatric_patients", 0) or 0)),
         ("Ginecología", int(resumen.get("gynecology_patients", 0) or 0)),
+        *(
+            [("Personas distintas", int(resumen["distinct_patients"]))]
+            if "distinct_patients" in resumen
+            else []
+        ),
         ("Turno seleccionado", resumen.get("turn_label") or resumen.get("turno_resumen") or "Todos los turnos"),
         ("Período utilizado", resumen.get("period_label") or resumen.get("periodo_texto") or ""),
         ("Fecha desde", _report_excel_datetime(resumen.get("start_at"))),
@@ -6488,23 +6508,23 @@ def crear_excel_reporte_estadistico(resumen, destino=None):
         ("Fecha/hora de generación", generated_label),
     ]
     for label, value in summary_rows:
-        resumen_ws.append([label, value])
-    resumen_ws.append([])
-    resumen_ws.append(["CONTEO POR ESPECIALIDAD", "Cantidad"])
+        _fila(label, value)
+    _fila()
+    _fila("CONTEO POR ESPECIALIDAD", "Cantidad")
     for especialidad, cantidad in (
         resumen.get("by_specialty") or resumen.get("por_especialidad") or []
     ):
-        resumen_ws.append([especialidad, int(cantidad)])
-    resumen_ws.append([])
-    resumen_ws.append(["CONTEO POR ARS", "Cantidad"])
+        _fila(especialidad, int(cantidad))
+    _fila()
+    _fila("CONTEO POR ARS", "Cantidad")
     for ars, cantidad in resumen.get("by_ars") or resumen.get("por_seguro") or []:
-        resumen_ws.append([ars, int(cantidad)])
+        _fila(ars, int(cantidad))
     representatives_by_turn = resumen.get("representatives_by_turn") or ()
     if representatives_by_turn:
-        resumen_ws.append([])
-        resumen_ws.append(["REPRESENTANTES POR TURNO", "Representante(s)"])
+        _fila()
+        _fila("REPRESENTANTES POR TURNO", "Representante(s)")
         for turn_label, representatives in representatives_by_turn:
-            resumen_ws.append([turn_label, ", ".join(representatives)])
+            _fila(turn_label, ", ".join(representatives))
     _aplicar_formato_resumen_estadistico(resumen_ws)
     if resumen_ws["B2"].value != len(registros):
         wb.close()
@@ -15159,6 +15179,9 @@ class App:
                 f"P:{int(data['paciente_id'])}" if data.get("paciente_id") else ident
             )
             original_identidad["paciente_id"] = data.get("paciente_id")
+            # The version seen when the record was opened: saving over a newer
+            # edit from another station is refused instead of overwriting it.
+            original_identidad["server_revision"] = data.get("server_revision")
             valores = {
                 "Nombre": data.get("nombre", ""),
                 "Cédula": data.get("cedula", ""),
@@ -15369,13 +15392,27 @@ class App:
                 campos["Aseguradora (ARS)"].focus_set()
                 return
 
+            def _recordar_version_guardada(identidad):
+                # Our own save moved the version; the form stays open for more edits.
+                if original_identidad["valor"] == identidad:
+                    actual = self.db.buscar_paciente_para_edicion(identidad) or {}
+                    original_identidad["server_revision"] = actual.get("server_revision")
+
             try:
                 snapshot_paciente = self.db.buscar_paciente_para_edicion(original_identidad["valor"])
+                version = (
+                    {"revision_vista": original_identidad.get("server_revision")}
+                    if getattr(self.db, "uses_central_history", False)
+                    else {}
+                )
                 at_count, pac_count = self.db.actualizar_datos_paciente_por_identidad(
                     original_identidad["valor"],
                     nuevos,
                     actualizar_ficha=True,
+                    **version,
                 )
+                identidad_guardada = original_identidad["valor"]
+                _recordar_version_guardada(identidad_guardada)
 
                 def _undo_edit_paciente():
                     if not snapshot_paciente:
@@ -15401,6 +15438,7 @@ class App:
                         anteriores,
                         actualizar_ficha=True,
                     )
+                    _recordar_version_guardada(identidad_guardada)
                     self._reconstruir_excel_si_necesario("deshacer edición paciente", antes=nuevos, despues=anteriores, forzar=False)
                     self._invalidar_caches_datos()
                     self._refrescar_resumen_en_vivo()
@@ -15458,7 +15496,9 @@ class App:
             buscar_var.set("")
             for i in resultados_tree.get_children():
                 resultados_tree.delete(i)
-            original_identidad.update({"valor": "", "paciente_id": None})
+            original_identidad.update(
+                {"valor": "", "paciente_id": None, "server_revision": None}
+            )
             try:
                 btn_eliminar.configure(state=tk.DISABLED)
             except (NameError, tk.TclError):
