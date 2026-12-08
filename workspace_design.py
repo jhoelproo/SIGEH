@@ -165,7 +165,9 @@ class DetailPanel(QWidget):
 
 
 def fit_detail_panel(panel, width, minimum=1250):
-    panel.setVisible(width >= minimum)
+    """Show the panel on wide surfaces unless the user chose otherwise."""
+    forced = panel.property("forced")
+    panel.setVisible(bool(forced) if forced is not None else width >= minimum)
 
 
 class DetailResponsive(QObject):
@@ -173,10 +175,17 @@ class DetailResponsive(QObject):
         super().__init__(surface)
         self.panel = panel
         self.minimum = minimum
+        self.surface = surface
+        self.fitted = None
         surface.installEventFilter(self)
         fit_detail_panel(panel, surface.width(), minimum)
 
+    def refit(self):
+        fit_detail_panel(self.panel, self.surface.width(), self.minimum)
+        if self.fitted is not None:
+            self.fitted(not self.panel.isHidden())
+
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Resize:
-            fit_detail_panel(self.panel, watched.width(), self.minimum)
+            self.refit()
         return False

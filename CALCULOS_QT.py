@@ -25694,7 +25694,7 @@ class MonthlyBillingListsPage(QWidget):
                 top: -1px; background: {tokens["input_bg"]};
             }}
             QTabWidget#MonthlySectionTabs QTabBar::tab {{
-                min-height: 26px; padding: 10px 18px; margin: 0 4px 0 0;
+                min-height: 20px; padding: 6px 16px; margin: 0 4px 0 0;
                 border: 1px solid {tokens["border"]}; border-radius: 8px 8px 0 0;
                 background: {tokens["alt_bg"]}; color: {tokens["text"]}; font-weight: 800;
             }}
@@ -25718,6 +25718,23 @@ class MonthlyBillingListsPage(QWidget):
             QSplitter#MonthlyMainSplitter::handle {{
                 background: {tokens["border_subtle"]}; margin: 0 3px;
             }}
+            QWidget#ModernHeaderCard[compact="true"] {{ min-height: 0px; }}
+            QLabel#ModernHeaderIcon[compact="true"] {{
+                min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;
+                border-radius: 8px;
+            }}
+            QLabel#ModernTitle[compact="true"] {{ font-size: 14pt; }}
+            QFrame#AvailableCandidatesBar {{
+                background: {tokens["surface_subtle"]};
+                border: 1px solid {tokens["border_subtle"]};
+                border-left: 3px solid {tokens["accent"]}; border-radius: 8px;
+            }}
+            QFrame#AvailableCandidatesBar QLabel {{ background: transparent; border: none; }}
+            QLabel#AvailableCandidatesTitle {{
+                color: {tokens["text_primary"]}; font-weight: 800;
+            }}
+            QLabel#AvailableCandidatesCount {{ color: {tokens["text_secondary"]}; }}
+            QLabel#MonthlyHint {{ color: {tokens["text_muted"]}; font-size: 8pt; }}
             QLabel#MonthlyLoadingLabel {{
                 color: {tokens["accent"]}; font-weight: 700; padding: 6px;
             }}
@@ -25751,9 +25768,11 @@ class MonthlyBillingListsPage(QWidget):
             margin, margin, margin, margin
         )
         self.monthly_root_layout.setSpacing(spacing)
-        self.section_tabs.tabBar().setExpanding(not compact)
+        # Section and step tabs stay content-sized so they do not compete
+        # with the full-width module tabs above them.
+        self.section_tabs.tabBar().setExpanding(False)
         self.section_tabs.tabBar().setUsesScrollButtons(compact)
-        self.steps.tabBar().setExpanding(not compact)
+        self.steps.tabBar().setExpanding(False)
         self.steps.tabBar().setUsesScrollButtons(compact)
         nav_width = 225 if compact else 280 if standard else 320
         self.monthly_navigator.setMinimumWidth(nav_width)
@@ -25772,8 +25791,10 @@ class MonthlyBillingListsPage(QWidget):
                 (nav_width, 480 if compact else 620),
             )
         row_height = 30 if compact else 34
+        self.saved_batches.verticalHeader().setDefaultSectionSize(row_height)
+        # Batch cards paint two lines (ARS, then period and count).
+        self.batches.verticalHeader().setDefaultSectionSize(44 if compact else 48)
         for table in (self.batches, self.saved_batches):
-            table.verticalHeader().setDefaultSectionSize(row_height)
             table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
             table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.saved_filters_layout.setHorizontalSpacing(6 if compact else 10)
