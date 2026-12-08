@@ -177,6 +177,11 @@ def _correct_snapshot(connection, row, patient, edited_at, *, attention_patch=No
             "RN- " + patient_autocomplete_name(payload["name"])
         )
     payload.update(attention_patch or {})
+    from admission_hybrid import _normalize_service_date
+
+    service_date = _normalize_service_date(payload.get("service_date"))
+    if service_date:
+        payload["service_date"] = service_date
     event["operational_session_id"] = _snapshot_session(connection, event, row)
     payload["operational_session_id"] = event["operational_session_id"]
     coverage = assess_coverage(payload["ars"], payload["nss"])

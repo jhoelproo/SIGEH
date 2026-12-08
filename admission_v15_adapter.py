@@ -3442,8 +3442,7 @@ class _HybridDatabaseProxy:
                      FROM admission_attention_projection p
                     WHERE COALESCE(p.is_deleted,FALSE)=FALSE
                       AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA')))
-                          IN ('ACTIVA','PENDIENTE')
-                      AND p.operational_source_id::TEXT=%s"""
+                          IN ('ACTIVA','PENDIENTE')"""
         order_clause = """ ORDER BY COALESCE(p.created_at_effective_utc,
                                       NULLIF(p.synced_at,'')::TIMESTAMPTZ),
                              COALESCE(p.origin_device_id,''),
@@ -3451,16 +3450,24 @@ class _HybridDatabaseProxy:
                              COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT)"""
         if turn_id is not None:
             return (
-                select_clause + " AND p.turn_id=%s" + order_clause,
+                select_clause
+                + " AND p.operational_source_id::TEXT=%s AND p.turn_id=%s"
+                + order_clause,
                 (operational_source_id, int(turn_id)),
             )
+        # Date reports cover every operational source of this hospital: attentions
+        # recorded before Admission and Billing were combined live under earlier
+        # sources. Some service dates were stored as DD/MM/YYYY.
+        first = start_at.date() - timedelta(days=1)
+        last = end_at.date()
         return (
-            select_clause + " AND p.service_date BETWEEN %s AND %s" + order_clause,
-            (
-                operational_source_id,
-                (start_at.date() - timedelta(days=1)).isoformat(),
-                end_at.date().isoformat(),
-            ),
+            select_clause
+            + """ AND (p.service_date BETWEEN %s AND %s
+                   OR (p.service_date ~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$'
+                       AND to_date(p.service_date,'DD/MM/YYYY')
+                           BETWEEN %s::DATE AND %s::DATE))"""
+            + order_clause,
+            (first.isoformat(), last.isoformat(), first.isoformat(), last.isoformat()),
         )
 
     @classmethod
@@ -3825,8 +3832,9 @@ class _HybridDatabaseProxy:
         """Read active central attentions for reports without creating a second history.
 
         Exact-turn reports are scoped by the durable operational identity.  Date
-        reports use a deliberately broad ``service_date`` prefilter and leave the
-        authoritative half-open 08:00 window to the pure report dataset builder.
+        reports read every operational source with a deliberately broad
+        ``service_date`` prefilter and leave the authoritative half-open 08:00
+        window to the pure report dataset builder.
         """
         source_id = str(operational_source_id or "").strip()
         if not source_id:
