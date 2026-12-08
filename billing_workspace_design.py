@@ -1,6 +1,6 @@
 """Presentation and visible patient identity in the existing billing form."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QFormLayout,
@@ -61,6 +61,7 @@ def install_billing_design(window, backend):
         label.setMinimumWidth(0)
         label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     _install_patient_summary(window)
+    install_navigation_sections(window)
     window.items_presentation = BillingItemsPresentation(window)
     _fit_cart_summary(window, window.width() < 1600)
     window.theme_toggled.connect(lambda dark: apply_billing_theme(window, dark))
@@ -101,6 +102,10 @@ def _install_patient_summary(window):
         form.addRow(key, label)
     layout = window.billing_group.layout()
     layout.insertWidget(layout.count() - 1, summary)
+    # Every row repeats an editable field right above it; the labels stay
+    # current for callers, but the box no longer pushes the form into scroll.
+    summary.setVisible(False)
+    window.patient_summary_card = summary
 
 
 def apply_billing_theme(window, dark):
@@ -113,12 +118,19 @@ def apply_billing_theme(window, dark):
         f"QWidget#HeaderWidget QLabel {{color:{tokens['header_text']};}}"
     )
     apply_billing_action_accents(window, dark)
+    logout = getattr(window, "btn_logout", None)
+    if logout is not None:
+        # The header is dark in both themes: a soft red outline, not a block.
+        logout.setProperty("visualRole", None)
+        style_action(logout, "red", True, filled=False, compact=True)
     window.items_presentation.apply_theme(dark)
 
 
 def apply_billing_action_accents(window, dark):
     _apply_navigation_accents(window, dark)
-    style_action(window.btn_add, "green", dark)
+    # Each catalog row already has its own "+ Añadir"; this is the keyboard
+    # (Enter) path, so it stays secondary.
+    style_action(window.btn_add, "green", dark, filled=False)
     if not hasattr(window, "catalog_workspace"):
         return
     for button in (window.catalog_workspace.previous, window.catalog_workspace.next):
@@ -127,34 +139,98 @@ def apply_billing_action_accents(window, dark):
         style_action(button, "blue", dark, filled=False, compact=True)
 
 
+NAV_SECTIONS = (
+    ("btn_receipts_history", "OPERACIÓN"),
+    ("btn_ars_mgmt", "CATÁLOGO Y ARS"),
+)
+
+
 def _apply_navigation_accents(window, dark):
-    background, border = ("#0a1d30", "#25435f") if dark else ("#f4f8fd", "#c6d6e7")
+    """One quiet style for navigation; only "Nuevo ítem" is a filled action."""
+    tokens = visual_theme_tokens(bool(dark))
     window.nav_widget.setStyleSheet(
-        f"QWidget#NavWidget {{background:{background};border-right:1px solid {border};}}"
-        "QWidget#NavWidget QPushButton {text-align:left;font-size:9pt;}"
+        f"QWidget#NavWidget {{background:{tokens['sidebar_bg']};"
+        f"border-right:1px solid {tokens['border_subtle']};}}"
+        f"QLabel#NavSectionLabel {{color:{tokens['text_muted']};font-size:7.5pt;"
+        "font-weight:800;background:transparent;border:none;padding:6px 2px 0 2px;}"
     )
-    roles = {
-        "btn_add_catalog_item": "green",
-        "btn_receipts_history": "blue",
-        "btn_self_pay_history": "green",
-        "btn_audit_workspace": "purple",
-        "btn_view_reports": "purple",
-        "btn_ars_mgmt": "blue",
-        "btn_import_meds": "amber",
-        "btn_admin_catalog": "blue",
-    }
-    tones = {getattr(window, name, None): tone for name, tone in roles.items()}
+    primary = getattr(window, "btn_add_catalog_item", None)
     for button in window.nav_widget.findChildren(QPushButton):
-        filled = button in (
-            window.btn_add_catalog_item,
-            window.btn_import_meds,
-            getattr(window, "btn_receipts_history", None),
-        )
-        style_action(button, tones.get(button, "blue"), dark, filled=filled)
+        if button is primary:
+            style_action(button, "green", dark, filled=True)
+        else:
+            style_action(button, "neutral", dark, filled=False)
         button.setStyleSheet(
             button.styleSheet()
-            + "QPushButton {text-align:left;font-size:8.5pt;padding:8px 6px;}"
+            + "QPushButton {text-align:left;font-size:8.5pt;padding:7px 8px;}"
         )
+    toggle = getattr(window, "nav_collapse_button", None)
+    if toggle is not None:
+        style_action(toggle, "neutral", dark, filled=False, compact=True)
+
+
+def install_navigation_sections(window):
+    """Section captions and a collapse toggle for the billing sidebar."""
+    layout = window.nav_widget.layout()
+    if layout is None or hasattr(window, "nav_collapse_button"):
+        return
+    toggle = QToolButton(window.nav_widget)
+    toggle.setObjectName("NavCollapseButton")
+    toggle.setText("«")
+    toggle.setCheckable(True)
+    toggle.setToolTip("Contraer la barra lateral")
+    toggle.setAccessibleName("Contraer o expandir la barra lateral")
+    toggle.toggled.connect(lambda collapsed: set_navigation_collapsed(window, collapsed))
+    layout.insertWidget(0, toggle, 0, Qt.AlignRight)
+    window.nav_collapse_button = toggle
+    window.nav_section_labels = []
+    for name, caption in NAV_SECTIONS:
+        button = getattr(window, name, None)
+        index = layout.indexOf(button) if button is not None else -1
+        if index < 0:
+            continue
+        label = QLabel(caption, window.nav_widget)
+        label.setObjectName("NavSectionLabel")
+        layout.insertWidget(index, label)
+        window.nav_section_labels.append(label)
+    window.nav_collapsed = False
+    if QSettings("SIGEH", "Visual").value("billing_nav_collapsed", False, type=bool):
+        toggle.setChecked(True)
+
+
+def set_navigation_collapsed(window, collapsed):
+    window.nav_collapsed = bool(collapsed)
+    QSettings("SIGEH", "Visual").setValue("billing_nav_collapsed", window.nav_collapsed)
+    toggle = window.nav_collapse_button
+    toggle.setText("»" if collapsed else "«")
+    toggle.setToolTip(
+        "Expandir la barra lateral" if collapsed else "Contraer la barra lateral"
+    )
+    if not collapsed:
+        for button in window.nav_widget.findChildren(QPushButton):
+            full = button.property("navFullText")
+            if full:
+                button.setText(str(full))
+        layout = getattr(window, "display_layout", None)
+        if layout is not None:
+            layout.refresh(force=True)
+            return
+    fit_navigation_collapse(window)
+
+
+def fit_navigation_collapse(window):
+    """Icon-only sidebar (with tooltips) that gives its width to the work."""
+    if not getattr(window, "nav_collapsed", False):
+        return
+    for label in getattr(window, "nav_section_labels", ()):
+        label.setVisible(False)
+    for button in window.nav_widget.findChildren(QPushButton):
+        if button.text():
+            button.setProperty("navFullText", button.text())
+            button.setToolTip(button.toolTip() or button.text())
+            button.setText("")
+    window.nav_widget.setMinimumWidth(52)
+    window.nav_widget.setMaximumWidth(52)
 
 
 def fit_billing_design(window):
@@ -178,10 +254,15 @@ def fit_billing_design(window):
         window.patient_scroll.setMinimumWidth(285)
         window.patient_scroll.setMaximumWidth(410)
     _fit_cart_summary(window, compact)
-    available = window.main_split.width()
-    catalog_width = int(available * 0.48)
     window.main_split.setHandleWidth(10)
-    window.main_split.setSizes([catalog_width, available - catalog_width])
+    layout = getattr(window, "display_layout", None)
+    saved = layout is not None and layout.has_saved_splitter("catalog_receipt")
+    if not saved:
+        # 48/52 is only the default; a ratio the user dragged is restored by
+        # DisplayLayoutManager.restore_splitter and must survive this fit.
+        available = window.main_split.width()
+        catalog_width = int(available * 0.48)
+        window.main_split.setSizes([catalog_width, available - catalog_width])
     window.items_presentation.fit()
     window.cart_table.setMinimumWidth(0)
     window.lbl_total.setMinimumWidth(0)
@@ -191,6 +272,7 @@ def fit_billing_design(window):
     from billing_responsive import fit_billing_navigation
 
     fit_billing_navigation(window)
+    fit_navigation_collapse(window)
 
 
 def _fit_catalog_actions(window, compact):

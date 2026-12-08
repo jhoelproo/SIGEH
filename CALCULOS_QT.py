@@ -35657,9 +35657,11 @@ class MainWindow(QMainWindow):
         billing_lay.addRow("Autorización:", self.authorization_edit)
         billing_lay.addRow(self.payment_combo)
         billing_lay.addRow(self.exemption_reason_edit)
-        patient_group_layout.addLayout(billing_lay)
-        patient_group_layout.addWidget(self.document_flow_hint)
+        # Step 1 of the real flow comes first: verify against Admisión, then
+        # complete or correct the fields below.
         patient_group_layout.addWidget(self.btn_validate_admission)
+        patient_group_layout.addWidget(self.document_flow_hint)
+        patient_group_layout.addLayout(billing_lay)
         patient_group_layout.addStretch(1)
 
         self.patient_scroll = QScrollArea()
@@ -35943,7 +35945,11 @@ class MainWindow(QMainWindow):
         for cat, widget in self.source_lists.items():
             widget.itemDoubleClicked.connect(lambda _item, c=cat: self.add_selected_item(category_override=c))
             
-        self.cart_table.itemDoubleClicked.connect(self.remove_current_cart_selection)
+        # Double-click edits the quantity; removing stays on the row's trash
+        # button, Del/Backspace and the context menu.
+        self.cart_table.itemDoubleClicked.connect(
+            lambda item: self.edit_cart_item_qty(item.row()) if item else None
+        )
         QTimer.singleShot(0, self._update_responsive_ui)
         from billing_workspace_design import install_billing_design
         install_billing_design(self, sys.modules[__name__])
@@ -35954,160 +35960,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "display_layout"):
             self.display_layout.schedule_refresh()
 
-    def _update_responsive_ui(self):
-        width = self.width()
-        height = self.height()
-        mode, low_height = main_window_layout_profile(
-            width,
-            height,
-            self.available_screen_height,
-        )
-        if mode == self._responsive_mode and low_height == self._low_height_mode:
-            return
-        self._responsive_mode = mode
-        self._low_height_mode = low_height
-
-        catalog_compact = width < 2300
-        for index, category in enumerate(ALL_CATEGORIES):
-            icon = CAT_EMOJIS.get(category, "")
-            if mode == "wide" and not catalog_compact:
-                label = f"{icon} {category}"
-            elif mode in ("wide", "medium"):
-                label = self.compact_tab_labels.get(category, category)
-            else:
-                label = icon or category[:3]
-            self.tabs.setTabText(index, label)
-            self.tabs.setTabToolTip(index, category)
-
-        compact = mode == "compact"
-        dense = compact or low_height
-        self.lbl_modo_visual.setVisible(not dense)
-        self.theme_control.setMaximumWidth(42 if dense else 164)
-        self.header_subtitle.setVisible(not dense)
-        self.cart_table.setColumnHidden(3, compact)
-        self.btn_import_meds.setVisible(True)
-        self.btn_ars_mgmt.setText("ARS" if dense else "Gestión ARS")
-        self.btn_add_catalog_item.setText("Nuevo ítem")
-        if self.current_admission_attention:
-            attention_id = (
-                self.current_admission_attention.get("attention_id")
-                or self.current_admission_attention.get("admission_atencion_id")
-            )
-            inherited = (
-                str(self.current_admission_attention.get("turn_scope") or "")
-                == "HEREDADA DEL TURNO ANTERIOR"
-            )
-            self.btn_validate_admission.setText(
-                (
-                    f"Atención heredada del turno anterior · #{attention_id}"
-                    if inherited
-                    else f"Paciente validado · #{attention_id}"
-                )
-            )
-        else:
-            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
-        self.btn_import_meds.setText("Importar" if dense else "Importar Word")
-        if self.btn_admin_catalog:
-            self.btn_admin_catalog.setText("CATÁLOGO")
-
-        self.header_layout.setContentsMargins(
-            12 if dense else 20,
-            4 if low_height else 15,
-            12 if dense else 20,
-            4 if low_height else 15,
-        )
-        self.header_widget.setMaximumHeight(72 if low_height else 16777215)
-        if not self.header_logo_pixmap.isNull():
-            logo_width, logo_height = ((84, 46) if low_height else (120, 70))
-            self.header_logo.setPixmap(
-                self.header_logo_pixmap.scaled(
-                    logo_width,
-                    logo_height,
-                    Qt.KeepAspectRatio,
-                    Qt.SmoothTransformation,
-                )
-            )
-        self.header_title.setStyleSheet(
-            f"font-size: {18 if dense else 24}pt; font-weight: 800;"
-        )
-
-        self.nav_layout.setContentsMargins(
-            12 if dense else 20,
-            2 if low_height else 5,
-            12 if dense else 20,
-            2 if low_height else 5,
-        )
-        nav_buttons = [
-            self.btn_view_history,
-            self.btn_receipts_history,
-            getattr(self, "btn_self_pay_history", None),
-            self.btn_audit_workspace,
-            self.btn_view_reports,
-            self.btn_ars_mgmt,
-            self.btn_import_meds,
-            self.btn_admin_catalog,
-            self.btn_admin_users,
-        ]
-        for button in nav_buttons:
-            if button:
-                button.setMaximumHeight(32 if low_height else 16777215)
-        if self.btn_view_history:
-            self.btn_view_history.setText("Acciones" if dense else "Historial de Acciones")
-        self.btn_receipts_history.setText("Recibos" if dense else "Recibos Guardados")
-        if self.btn_audit_workspace:
-            self.btn_audit_workspace.setText(
-                "Auditoría" if dense else "Auditoría Médica"
-            )
-        self.btn_view_reports.setText("Reportes")
-        self.nav_widget.setFixedWidth(150 if dense else 190)
-        if self.btn_admin_users:
-            self.btn_admin_users.setText("Usuarios" if dense else "Gestión de Usuarios")
-        if self.btn_advanced:
-            self.btn_advanced.setText("Opciones" if dense else "Opciones avanzadas")
-            self.btn_advanced.setMinimumWidth(108 if dense else 174)
-        self.btn_logout.setText("Salir" if dense else "Cerrar sesión")
-        self.btn_logout.setMaximumHeight(32 if low_height else 16777215)
-
-        self.content_layout.setContentsMargins(
-            12 if dense else 20,
-            6 if low_height else 15,
-            12 if dense else 20,
-            6 if low_height else 10,
-        )
-        self.billing_layout.setHorizontalSpacing(6 if dense else 8)
-        self.billing_layout.setVerticalSpacing(3 if low_height else 8)
-        patient_width = 290 if dense else 330
-        available_content = max(760, self.width() - self.nav_widget.width() - 40)
-        self.billing_content_splitter.setSizes(
-            [patient_width, max(480, available_content - patient_width)]
-        )
-        catalog_width = 350 if dense else 390
-        self.main_split.setSizes(
-            [catalog_width, max(450, available_content - patient_width - catalog_width)]
-        )
-
-        self.bottom_widget.setMinimumHeight(58 if low_height else 80)
-        self.bottom_layout.setContentsMargins(
-            12 if dense else 20,
-            5 if low_height else 10,
-            12 if dense else 20,
-            5 if low_height else 10,
-        )
-        action_height = 42 if low_height else 55
-        self.btn_generate.setMinimumHeight(action_height)
-        self.btn_reset.setMinimumHeight(action_height)
-        self.btn_cancel_edit.setMinimumHeight(action_height)
-
-        self._update_document_flow_ui()
-        self.btn_reset.setText("Limpiar" if compact else "Limpiar todo")
-        full_name = self.current_user.get("full_name", "Usuario")
-        role = self.current_user.get("role", "").capitalize()
-        short_name = full_name if len(full_name) <= 28 else f"{full_name[:27]}…"
-        self.lbl_user_top.setText(short_name if dense else f"{full_name} · {role}")
-
-    # Esta definición sustituye al ajuste heredado de tres umbrales. Se conserva
-    # el método anterior encima para facilitar compatibilidad con parches viejos,
-    # pero Python utiliza esta implementación centralizada.
+    # The display layout manager owns every responsive decision.
     def _update_responsive_ui(self):
         if hasattr(self, "display_layout"):
             self.display_layout.refresh(force=True)
@@ -36143,13 +35996,7 @@ class MainWindow(QMainWindow):
             self.tabs.setTabToolTip(index, category)
         self.tabs.setUsesScrollButtons(compact and self.width() < 1120)
         self.tabs.setElideMode(Qt.ElideRight if compact else Qt.ElideNone)
-        tab_font = 7 if very_compact else 8 if compact else 9 if profile == PROFILE_STANDARD else 10
-        tab_padding = "2px 3px" if very_compact else "3px 4px" if compact else "5px 8px"
-        self.tabs.setStyleSheet(
-            "QTabBar { margin: 0; padding: 0; } "
-            f"QTabBar::tab {{ min-width: 0; margin: 0; padding: {tab_padding}; "
-            f"font-size: {tab_font}pt; }}"
-        )
+        # Category tab style belongs to BillingItemsPresentation.fit_catalog.
 
         self.lbl_modo_visual.setVisible(not dense)
         self.theme_control.setMaximumWidth(42 if dense else 164)
@@ -36187,14 +36034,14 @@ class MainWindow(QMainWindow):
         vertical_margin = 2 if very_compact else 4 if low_height else 10
         self.header_layout.setContentsMargins(
             outer_margin,
-            4 if low_height else 12,
+            4 if low_height else 8,
             outer_margin,
-            4 if low_height else 12,
+            4 if low_height else 8,
         )
-        self.header_widget.setMaximumHeight(70 if low_height else 16777215)
+        self.header_widget.setMaximumHeight(64 if low_height else 84)
         if not self.header_logo_pixmap.isNull():
             logo_width, logo_height = (
-                (78, 42) if low_height else (104, 58) if dense else (120, 70)
+                (78, 42) if low_height else (100, 52) if dense else (110, 58)
             )
             self.header_logo.setPixmap(
                 self.header_logo_pixmap.scaled(
@@ -36205,7 +36052,7 @@ class MainWindow(QMainWindow):
                 )
             )
         title_size = (
-            15 if very_compact else 17 if dense else 21 if profile == PROFILE_STANDARD else 24
+            15 if very_compact else 17 if dense else 19 if profile == PROFILE_STANDARD else 21
         )
         self.header_title.setStyleSheet(
             f"font-size: {title_size}pt; font-weight: 800;"
