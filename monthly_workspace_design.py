@@ -340,10 +340,10 @@ class MonthlyWorkspace:
         ):
             actions.removeWidget(button)
         title_row.addWidget(page.refresh_button)
-        title_row.addWidget(page.create_button)
         nav.insertLayout(0, title_row)
+        nav.insertWidget(1, page.create_button)
         for button, text, tip in (
-            (page.create_button, "Nuevo", "Nuevo expediente mensual"),
+            (page.create_button, "Nuevo expediente", "Crear un expediente mensual"),
             (page.edit_batch_button, "Editar", "Editar expediente"),
             (page.delete_batch_button, "Eliminar", "Eliminar expediente"),
             (page.refresh_button, "", "Actualizar la lista de expedientes"),
