@@ -80,6 +80,7 @@ def monthly_metadata_changes(
     specialty,
     patient_name=None,
     service_date=None,
+    diagnosis=None,
 ):
     changes = {
         "numero_autorizacion": authorization,
@@ -92,7 +93,16 @@ def monthly_metadata_changes(
         from receipt_patient_correction import normalized_patient_name
 
         changes["nombre"] = normalized_patient_name(patient_name)
+    if diagnosis is not None:
+        from diagnosis_text import receipt_diagnosis
+
+        changes["dx"] = receipt_diagnosis(diagnosis)
     return changes
+
+
+def require_expected_diagnosis(receipt, expected):
+    if expected is not None and str(expected or "") != str(receipt.get("dx") or ""):
+        raise ValueError("El diagnóstico cambió en otra pantalla. Actualiza el listado.")
 
 
 def receipt_service_date_snapshot(receipt):
