@@ -10033,6 +10033,7 @@ def _query_monthly_batch_receipts(con, batch_id: int, included: bool = True):
                    r.insurance_document_type AS receipt_document_type,
                    r.insurance_document_number AS receipt_document_number,
                    r.specialty_snapshot AS receipt_specialty,
+                   r.dx AS receipt_diagnosis,
                    CASE WHEN NULLIF(TRIM(COALESCE(r.specialty_snapshot,'')),'') IS NULL
                    THEN (SELECT jsonb_build_object('specialty',p.specialty,
                          'latest_payload_json',jsonb_build_object(
@@ -10886,6 +10887,8 @@ def update_monthly_batch_receipt_export_data(
     expected_patient_name: str | None = None,
     service_date: str | None = None,
     expected_service_date: str | None = None,
+    diagnosis: str | None = None,
+    expected_diagnosis: str | None = None,
 ) -> None:
     user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede corregir listados mensuales.")
     from receipt_list_consistency import normalize_list_metadata
@@ -10909,6 +10912,7 @@ def update_monthly_batch_receipt_export_data(
         monthly_metadata_changes,
         optional_service_date,
         require_expected_date,
+        require_expected_diagnosis,
     )
 
     patient_name = optional_patient_name(patient_name)
@@ -10941,6 +10945,7 @@ def update_monthly_batch_receipt_export_data(
             raise ValueError("Solo se pueden corregir expedientes pendientes.")
         require_expected_name(receipt, expected_patient_name)
         require_expected_date(receipt, expected_service_date)
+        require_expected_diagnosis(receipt, expected_diagnosis)
         changes = monthly_metadata_changes(
             receipt,
             document_type=document_type,
@@ -10949,6 +10954,7 @@ def update_monthly_batch_receipt_export_data(
             specialty=specialty,
             patient_name=patient_name,
             service_date=service_date,
+            diagnosis=diagnosis,
         )
         update_header_key(con, receipt, changes, username, _guard_active_receipt_duplicate)
         if patient_name is not None:
@@ -24751,9 +24757,10 @@ class MonthlyReceiptEditorDialog(QDialog):
         root.addWidget(patient)
 
         hint = QLabel(
-            "El nombre, la fecha, la identificación, la autorización y la especialidad "
-            "se actualizan en el recibo y sus listados pendientes. Si está vinculado, "
-            "también se corrigen en Admisión. La corrección queda registrada."
+            "El nombre, la fecha, la identificación, la autorización, la especialidad "
+            "y el diagnóstico se actualizan en el recibo y sus listados pendientes. "
+            "Si está vinculado, también se corrigen en Admisión. La corrección queda "
+            "registrada."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(
@@ -24796,6 +24803,23 @@ class MonthlyReceiptEditorDialog(QDialog):
             receipt.get("specialty_snapshot") or "EMERGENCIOLOGÍA", choices
         )
         self._install_service_date()
+        self._original_diagnosis = str(
+            receipt.get("receipt_diagnosis") or receipt.get("dx") or ""
+        )
+        self.diagnosis = QLineEdit(self._original_diagnosis)
+        self.diagnosis.setPlaceholderText("Diagnóstico del recibo")
+        self.diagnosis.setMaxLength(300)
+        controller = getattr(
+            parent.window() if parent is not None else None,
+            "recommendation_controller",
+            None,
+        )
+        if controller is not None:
+            from diagnosis_recommendation_ui import DiagnosisCompletion
+
+            self._diagnosis_completion = DiagnosisCompletion(
+                self.diagnosis, controller.catalog, self
+            )
         self.document_label = QLabel(self.document_type.currentText())
         self.document_type.currentTextChanged.connect(self.document_label.setText)
         for row, column, caption, control in (
@@ -24804,6 +24828,7 @@ class MonthlyReceiptEditorDialog(QDialog):
             (4, 0, self.document_label, self.document_number),
             (4, 1, "Especialidad", self.specialty),
             (6, 0, "Fecha de servicio", self.service_date),
+            (6, 1, "Diagnóstico", self.diagnosis),
         ):
             self._add_correction_control(form, row, column, caption, control)
         self.document_number.setMaxLength(24)
@@ -24843,6 +24868,15 @@ class MonthlyReceiptEditorDialog(QDialog):
             "expected_patient_name": self._original_patient_name,
             "service_date": self.service_date.date().toString("yyyy-MM-dd"),
             "expected_service_date": self._original_service_date or None,
+            # Unchanged text keeps the stored diagnosis exactly as it is.
+            **(
+                {
+                    "diagnosis": self.diagnosis.text().strip(),
+                    "expected_diagnosis": self._original_diagnosis,
+                }
+                if self.diagnosis.text().strip() != self._original_diagnosis.strip()
+                else {}
+            ),
         }
 
 
@@ -24892,6 +24926,205 @@ def run_billing_status_dialog(parent, receipt, target, actor):
         QMessageBox.critical(parent, "Estado de facturación", str(exc))
         return False
     return True
+
+
+class BatchBillingStatusDialog(QDialog):
+    """Review several receipts and confirm the ready ones as invoiced at once."""
+
+    def __init__(self, receipts, actor=None, parent=None):
+        super().__init__(parent)
+        self.actor = dict(actor or {})
+        self.setWindowTitle("Confirmar como facturado")
+        self.setMinimumWidth(820)
+        self.rows = []
+        for receipt in receipts:
+            try:
+                preflight = get_receipt_audit_preflight(int(receipt["id"]), self.actor)
+            except Exception as exc:
+                preflight = {"ready": False, "blockers": [str(exc)], "warnings": []}
+            self.rows.append((receipt, preflight))
+        ready = self.ready_receipts()
+        root = QVBoxLayout(self)
+        title = QLabel("CONFIRMAR COMO FACTURADO")
+        title.setStyleSheet("font-size: 16pt; font-weight: 900; color: #123F83;")
+        root.addWidget(title)
+        total = sum(float(receipt.get("total") or 0) for receipt in ready)
+        summary = QLabel(
+            f"{len(ready)} de {len(self.rows)} recibo(s) listos para confirmar · "
+            f"RD$ {total:,.2f}. Los que requieren corrección no se confirmarán."
+        )
+        summary.setWordWrap(True)
+        summary.setObjectName("AuditSummary")
+        root.addWidget(summary)
+        self.table = QTableWidget(len(self.rows), 5)
+        self.table.setHorizontalHeaderLabels(
+            ["Recibo", "Paciente", "Total", "Diagnóstico", "Prevalidación"]
+        )
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        for row, (receipt, preflight) in enumerate(self.rows):
+            state = (
+                "LISTO"
+                if self._is_ready(preflight)
+                else "REQUIERE CORRECCIÓN: " + "; ".join(preflight.get("blockers") or [])
+            )
+            for column, value in enumerate((
+                receipt.get("numero", ""),
+                receipt.get("nombre", ""),
+                f"RD$ {float(receipt.get('total') or 0):,.2f}",
+                receipt.get("dx") or "Pendiente",
+                state,
+            )):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                self.table.setItem(row, column, item)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.table.setColumnWidth(1, 220)
+        self.table.setColumnWidth(3, 170)
+        root.addWidget(self.table, 1)
+        checklist_group = QGroupBox(
+            "Lista de verificación de auditoría (se aplica a cada recibo listo)"
+        )
+        checklist_layout = QVBoxLayout(checklist_group)
+        self.checkboxes = {}
+        for key, label in AUDIT_CHECKLIST_ITEMS.items():
+            checkbox = QCheckBox(label)
+            checkbox.setEnabled(bool(ready))
+            self.checkboxes[key] = checkbox
+            checklist_layout.addWidget(checkbox)
+        evidence = QLabel(
+            "Cada recibo guardará esta lista, su prevalidación, su riesgo, el usuario "
+            "y la hora como evidencia de auditoría."
+        )
+        evidence.setWordWrap(True)
+        checklist_layout.addWidget(evidence)
+        root.addWidget(checklist_group)
+        form = QFormLayout()
+        self.reference = QLineEdit()
+        self.reference.setPlaceholderText(
+            "Número de factura, lote o referencia externa (opcional)"
+        )
+        self.observation = QTextEdit()
+        self.observation.setPlaceholderText("Observación de auditoría (opcional)")
+        self.observation.setMaximumHeight(80)
+        self.unlinked_reason = QLineEdit()
+        self.unlinked_reason.setPlaceholderText(
+            "Motivo obligatorio para los recibos sin atención vinculada"
+        )
+        form.addRow("Referencia:", self.reference)
+        if self._needs_unlinked_reason():
+            form.addRow("Motivo sin vínculo:", self.unlinked_reason)
+        form.addRow("Observación:", self.observation)
+        root.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
+        ok = buttons.button(QDialogButtonBox.Ok)
+        ok.setText(f"Confirmar {len(ready)} como facturado(s)")
+        ok.setEnabled(bool(ready))
+        set_button_role(ok, "success")
+        buttons.button(QDialogButtonBox.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    @staticmethod
+    def _is_ready(preflight):
+        return bool(preflight.get("ready")) and not preflight.get("blockers")
+
+    def ready_receipts(self):
+        return [receipt for receipt, preflight in self.rows if self._is_ready(preflight)]
+
+    def _needs_unlinked_reason(self):
+        return any(
+            self._is_ready(preflight) and not preflight.get("admission_attention_id")
+            for _receipt, preflight in self.rows
+        )
+
+    def _accept(self):
+        if not self.ready_receipts():
+            return
+        if self._needs_unlinked_reason() and len(self.unlinked_reason.text().strip()) < 8:
+            QMessageBox.warning(
+                self,
+                "Motivo requerido",
+                "Indica un motivo claro para confirmar recibos sin atención vinculada.",
+            )
+            self.unlinked_reason.setFocus()
+            return
+        if not all(checkbox.isChecked() for checkbox in self.checkboxes.values()):
+            QMessageBox.warning(
+                self,
+                "Lista incompleta",
+                "Debes confirmar todos los puntos de la lista de verificación.",
+            )
+            return
+        self.accept()
+
+    def values_for(self, receipt):
+        preflight = next(
+            found for item, found in self.rows if item is receipt
+        )
+        return {
+            "reason": (
+                self.unlinked_reason.text().strip()
+                if not preflight.get("admission_attention_id")
+                else ""
+            ),
+            "reason_code": "",
+            "observation": self.observation.toPlainText().strip(),
+            "reference": self.reference.text().strip(),
+            "checklist": {
+                key: checkbox.isChecked() for key, checkbox in self.checkboxes.items()
+            },
+        }
+
+
+def confirm_receipts_as_invoiced(parent, receipt_ids, actor) -> list[int]:
+    """Review and confirm several receipts in one step; return the confirmed IDs."""
+    receipt_ids = list(dict.fromkeys(int(value) for value in receipt_ids))
+    if not receipt_ids or not user_has_permission(actor, PERMISSION_VALIDATE_RECEIPT):
+        return []
+    try:
+        receipts = [get_recibo_data(receipt_id) for receipt_id in receipt_ids]
+    except Exception as exc:
+        QMessageBox.critical(parent, "Consultar recibo", str(exc))
+        return []
+    receipts = [receipt for receipt in receipts if receipt]
+    if len(receipts) == 1:
+        confirmed = run_billing_status_dialog(
+            parent, receipts[0], BILLING_INVOICED, actor
+        )
+        return [int(receipts[0]["id"])] if confirmed else []
+    dialog = BatchBillingStatusDialog(receipts, actor=actor, parent=parent)
+    if dialog.exec() != QDialog.Accepted:
+        return []
+    confirmed, failures = [], []
+    QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+        for receipt in dialog.ready_receipts():
+            try:
+                change_receipt_billing_status(
+                    int(receipt["id"]), BILLING_INVOICED, actor,
+                    **dialog.values_for(receipt),
+                )
+                confirmed.append(int(receipt["id"]))
+            except Exception as exc:
+                failures.append(f"Recibo {receipt.get('numero', '')}: {exc}")
+    finally:
+        QApplication.restoreOverrideCursor()
+    if failures:
+        QMessageBox.warning(
+            parent,
+            "Confirmar como facturado",
+            f"Se confirmaron {len(confirmed)} recibo(s). No se pudieron confirmar:\n"
+            + "\n".join(failures),
+        )
+    return confirmed
+
+
+def invoice_pending(receipt) -> bool:
+    """A receipt that can still be confirmed as invoiced."""
+    status = receipt.get("estado_facturacion") or BILLING_UNCLASSIFIED
+    return status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
 
 
 class MonthlyBatchCandidateSelectionDialog(QDialog):
@@ -25067,45 +25300,46 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         self._update_summary(len(matching_keys), message)
         self._update_invoice_action()
 
+    def _invoice_targets(self) -> list[str]:
+        """Checked receipts still to invoice; without checks, the current row."""
+        keys = self.selected_keys_in_source_order()
+        if not keys:
+            row = selected_table_row(self.table)
+            keys = [self.table.item(row, 0).text()] if row is not None else []
+        return [
+            key for key in keys
+            if key.startswith("R:") and invoice_pending(self._candidate_by_key[key])
+        ]
+
     def _selected_invoice_candidate(self):
-        row = selected_table_row(self.table)
-        if row is None:
-            return None
-        key = self.table.item(row, 0).text()
-        candidate = self._candidate_by_key[key]
-        status = candidate.get("estado_facturacion") or BILLING_UNCLASSIFIED
-        if key.startswith("R:") and status in (BILLING_PENDING, BILLING_UNCLASSIFIED):
-            return row, key, candidate
-        return None
+        targets = self._invoice_targets()
+        return targets or None
 
     def _update_invoice_action(self):
         allowed = user_has_permission(self.billing_actor, PERMISSION_VALIDATE_RECEIPT)
+        targets = self._invoice_targets() if allowed else []
         self.invoice_button.setVisible(allowed)
-        self.invoice_button.setEnabled(
-            allowed and self._selected_invoice_candidate() is not None
-        )
+        self.invoice_button.setText(f"Confirmar como facturado ({len(targets)})")
+        self.invoice_button.setEnabled(bool(targets))
 
     def _invoice_current(self):
-        selected = self._selected_invoice_candidate()
-        if selected is None or not user_has_permission(
-            self.billing_actor, PERMISSION_VALIDATE_RECEIPT
-        ):
+        keys = self._invoice_targets()
+        if not keys:
             return
-        row, key, candidate = selected
-        try:
-            receipt = get_recibo_data(int(key[2:]))
-        except Exception as exc:
-            QMessageBox.critical(self, "Consultar recibo", str(exc))
+        confirmed = confirm_receipts_as_invoiced(
+            self, [int(key[2:]) for key in keys], self.billing_actor
+        )
+        if not confirmed:
             return
-        if not run_billing_status_dialog(
-            self, receipt, BILLING_INVOICED, self.billing_actor
-        ):
-            return
-        self.confirmed_receipt_ids.add(int(key[2:]))
-        candidate["estado_facturacion"] = BILLING_INVOICED
-        self.table.item(row, 11).setText(billing_status_label(BILLING_INVOICED))
+        label = billing_status_label(BILLING_INVOICED)
+        for row in range(self.table.rowCount()):
+            key = self.table.item(row, 0).text()
+            if key.startswith("R:") and int(key[2:]) in confirmed:
+                self._candidate_by_key[key]["estado_facturacion"] = BILLING_INVOICED
+                self.table.item(row, 11).setText(label)
+        self.confirmed_receipt_ids.update(confirmed)
         self._update_invoice_action()
-        FloatingToast("Recibo confirmado como facturado", self).show()
+        FloatingToast(f"{len(confirmed)} recibo(s) confirmados como facturados", self).show()
 
     def _update_summary(self, visible_count: int, message: str | None = None):
         selected_count = len(self.selected_candidate_keys)
@@ -25141,6 +25375,7 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         else:
             self.selected_candidate_keys.discard(candidate_key)
         self._apply_filter()
+        self._update_invoice_action()
 
     def _clear_search(self, _checked=False):
         self.search_input.clear()
@@ -25991,6 +26226,13 @@ class MonthlyBillingListsPage(QWidget):
         layout.addWidget(hint)
         actions = QHBoxLayout()
         self.edit_patient_button = QPushButton("Corregir identificación")
+        self.invoice_selected_button = QPushButton("Confirmar como facturado (0)")
+        set_button_role(self.invoice_selected_button, "success")
+        self.invoice_selected_button.setToolTip(
+            "Revisa y confirma como facturados los pacientes seleccionados "
+            "cuyo recibo sigue pendiente."
+        )
+        self.invoice_selected_button.clicked.connect(self.confirm_selected_as_invoiced)
         self.add_receipt_button = QPushButton("Añadir pacientes de la ARS")
         self.add_all_receipts_button = QPushButton("Agregar todo (0)")
         self.candidate_results_label = QLabel("")
@@ -26012,6 +26254,7 @@ class MonthlyBillingListsPage(QWidget):
         )
         self.candidate_date_to.dateChanged.connect(self._candidate_custom_date_changed)
         actions.addWidget(self.edit_patient_button)
+        actions.addWidget(self.invoice_selected_button)
         actions.addWidget(self.add_receipt_button)
         actions.addWidget(self.add_all_receipts_button)
         actions.addWidget(self.candidate_results_label)
@@ -26038,13 +26281,45 @@ class MonthlyBillingListsPage(QWidget):
         self.remove_receipt_button.setToolTip(
             "Retirar los seleccionados solo del listado; conservar recibos e historial."
         )
+        can_invoice = user_has_permission(
+            self.current_user, PERMISSION_VALIDATE_RECEIPT
+        )
+        to_invoice = self._invoice_pending_selection() if can_invoice else []
+        self.invoice_selected_button.setVisible(can_invoice)
+        self.invoice_selected_button.setText(
+            f"Confirmar como facturado ({len(to_invoice)})"
+        )
+        self.invoice_selected_button.setEnabled(
+            bool(to_invoice) and not self._patients_loading
+        )
         if hasattr(self, "monthly_workspace"):
             self.monthly_workspace.update_details()
+
+    def _invoice_pending_selection(self):
+        return [
+            receipt for receipt in self._selected_receipts()
+            if receipt.get("recibo_id") and invoice_pending(receipt)
+        ]
+
+    def confirm_selected_as_invoiced(self, _checked=False):
+        receipts = self._invoice_pending_selection()
+        if not receipts or self._patients_loading:
+            return
+        confirmed = confirm_receipts_as_invoiced(
+            self, [int(receipt["recibo_id"]) for receipt in receipts], self.current_user
+        )
+        if not confirmed:
+            return
+        self.load_selected_batch()
+        FloatingToast(
+            f"{len(confirmed)} recibo(s) confirmados como facturados", self
+        ).show()
 
     def _patients_context_menu(self):
         menu = QMenu(self)
         for button in (
             self.edit_patient_button,
+            self.invoice_selected_button,
             self.search_candidates_button,
             self.add_receipt_button,
             self.add_all_receipts_button,
