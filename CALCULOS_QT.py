@@ -97,6 +97,7 @@ from client_security import (
 from update_controls import UpdateCheckControl
 from diagnostic_export import create_diagnostic_button
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
+from sigeh_visual_theme import apply_button_role, owner_is_dark
 from self_pay_billing import (
     COVERAGE_LABELS,
     CONTRIBUTIVE_TARIFF,
@@ -14772,35 +14773,7 @@ def get_effective_price(category: str, stored_price: float) -> float:
     return round(stored_price, 2)
 
 def set_button_role(button: QPushButton, role: str, *, is_dark: bool = False):
-    tokens = visual_theme_tokens(bool(is_dark))
-    role_key = {
-        "success": "success",
-        "danger": "danger",
-        "warning": "warning",
-        "info": "primary",
-        "report": "primary",
-        "primary": "primary",
-        "neutral": "neutral",
-        "secondary": "secondary",
-    }.get(str(role or "").lower(), "primary")
-    button.setProperty("visualRole", role_key)
-    base = tokens[f"button_{role_key}_bg"]
-    hover = tokens[f"button_{role_key}_hover"]
-    text = tokens[f"button_{role_key}_text"]
-    pressed = tokens["button_primary_hover"] if role_key != "neutral" else tokens["border_strong"]
-    border = f"1px solid {tokens['border']}" if role_key in {"neutral", "secondary"} else "none"
-    disabled_bg = tokens["input_disabled_bg"]
-    disabled_text = tokens["text_disabled"]
-    disabled_border = tokens["border"]
-    button.setStyleSheet(
-        f"QPushButton {{ background-color: {base}; color: {text}; "
-        f"border: {border}; border-radius: 8px; padding: 8px 14px; "
-        "min-height: 20px; font-weight: 700; }"
-        f"QPushButton:hover {{ background-color: {hover}; }}"
-        f"QPushButton:pressed {{ background-color: {pressed}; padding-top: 9px; padding-bottom: 7px; }}"
-        f"QPushButton:focus {{ outline: none; border: 2px solid {tokens['border_focus']}; }}"
-        f"QPushButton:disabled {{ background-color: {disabled_bg}; color: {disabled_text}; border-color: {disabled_border}; }}"
-    )
+    apply_button_role(button, role, is_dark=bool(is_dark))
 
 
 def apply_combo_popup_theme(combo: QComboBox, is_dark: bool) -> None:
@@ -14873,13 +14846,7 @@ def resolve_startup_theme_is_dark(startup_data=None, *, fallback=None) -> bool:
 
 def widget_is_dark(widget) -> bool:
     """Theme of the nearest owner that knows it (page or main window)."""
-    while widget is not None:
-        for name in ("_monthly_design_dark", "is_dark_mode"):
-            value = getattr(widget, name, None)
-            if isinstance(value, bool):
-                return value
-        widget = widget.parentWidget() if hasattr(widget, "parentWidget") else None
-    return False
+    return owner_is_dark(widget)
 
 
 def set_label_tone(label: QLabel, tone: str) -> None:
