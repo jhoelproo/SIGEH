@@ -162,7 +162,7 @@ def _apply_navigation_accents(window, dark):
             style_action(button, "neutral", dark, filled=False)
         button.setStyleSheet(
             button.styleSheet()
-            + "QPushButton {text-align:left;font-size:8.5pt;padding:7px 8px;}"
+            + "QPushButton {text-align:left;font-size:8.5pt;padding:7px 5px;}"
         )
     toggle = getattr(window, "nav_collapse_button", None)
     if toggle is not None:
@@ -250,6 +250,7 @@ def fit_billing_design(window):
         _fit_compact_billing(window)
     else:
         window.nav_widget.setFixedWidth(188)
+        _set_navigation_margins(window, 10, 12)
         window.billing_group.setMinimumWidth(260)
         window.patient_scroll.setMinimumWidth(285)
         window.patient_scroll.setMaximumWidth(410)
@@ -275,6 +276,12 @@ def fit_billing_design(window):
     fit_navigation_collapse(window)
 
 
+def _set_navigation_margins(window, side, vertical):
+    layout = window.nav_widget.layout()
+    if layout is not None:
+        layout.setContentsMargins(side, vertical, side, vertical)
+
+
 def _fit_catalog_actions(window, compact):
     window.btn_add.setText("Añadir" if compact else "Añadir al recibo (Enter)")
     window.btn_add.setToolTip("Añadir el ítem seleccionado con la cantidad indicada")
@@ -286,7 +293,9 @@ def _fit_compact_billing(window):
     window.billing_group.setMinimumWidth(patient_width - 20)
     window.patient_scroll.setMinimumWidth(patient_width)
     window.patient_scroll.setMaximumWidth(patient_width if small else 315)
-    window.nav_widget.setFixedWidth(110 if small else 158)
+    # Narrow margins instead of a wider rail: "Cobros directos" must fit at 1366.
+    window.nav_widget.setFixedWidth(124 if small else 158)
+    _set_navigation_margins(window, 4, 8)
     window.header_title.setStyleSheet("font-size:17pt;font-weight:800;")
     window.lbl_user_top.setMaximumWidth(220)
     window.lbl_user_top.setWordWrap(False)

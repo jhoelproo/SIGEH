@@ -35634,6 +35634,9 @@ class MainWindow(QMainWindow):
         self.patient_scroll = QScrollArea()
         self.patient_scroll.setWidgetResizable(True)
         self.patient_scroll.setFrameShape(QScrollArea.NoFrame)
+        # The viewport shows above the group box title; keep it the page colour.
+        self.patient_scroll.setStyleSheet("QScrollArea {background:transparent;}")
+        self.patient_scroll.viewport().setAutoFillBackground(False)
         self.patient_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.patient_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.patient_scroll.setWidget(billing_group)
