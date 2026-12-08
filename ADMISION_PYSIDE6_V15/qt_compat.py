@@ -2274,6 +2274,8 @@ class Treeview(QTableWidget, _WidgetMixin):
         for c in range(len(self._columns)):
             val = vals[c] if c < len(vals) else ""
             item = QTableWidgetItem(str(val if val is not None else ""))
+            if item.text():
+                item.setToolTip(item.text())
             item.setData(Qt.UserRole, iid)
             anc = str(anchors.get(self._columns[c]) or "").lower()
             if anc == "center": item.setTextAlignment(Qt.AlignCenter)
