@@ -674,7 +674,8 @@ def test_all_turn_source_uses_period_prefilter_and_has_no_selected_turn():
     assert source["selected_turn"] is None
     record_query, record_params = connection.queries[-1]
     assert "p.service_date BETWEEN %s AND %s" in record_query
-    assert record_params == (SOURCE_ID, "2026-07-31", "2026-09-01")
+    assert "operational_source_id" not in record_query
+    assert record_params == ("2026-07-31", "2026-09-01", "2026-07-31", "2026-09-01")
 
 
 def test_current_turn_fallback_and_missing_previous_are_explicit():

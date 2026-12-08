@@ -368,7 +368,11 @@ class _EventFilter(QObject):
         super().__init__(owner)
 
     def eventFilter(self, obj, event):
-        owner = self.owner
+        # The garbage collector can clear this wrapper while its Qt object is
+        # still installed; such a filter must let events through, not raise.
+        owner = getattr(self, "owner", None)
+        if owner is None:
+            return False
         try:
             event_type = event.type()
             names: list[str] = []
