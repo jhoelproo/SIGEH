@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from receipt_list_consistency import validate_authorization
+from sigeh_visual_theme import apply_button_role, owner_is_dark
 
 
 class AuthorizationWorker(QThread):
@@ -64,6 +65,9 @@ class ReceiptAuthorizationDialog(QDialog):
         self.save_button.setText("Guardar autorización")
         self.cancel_button = buttons.button(QDialogButtonBox.Cancel)
         self.cancel_button.setText("Cancelar")
+        dark = owner_is_dark(parent)
+        apply_button_role(self.save_button, "primary", is_dark=dark)
+        apply_button_role(self.cancel_button, "secondary", is_dark=dark)
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

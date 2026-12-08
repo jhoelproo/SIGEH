@@ -460,6 +460,13 @@ class DisplayLayoutManager(QObject):
         )
         self.settings.sync()
 
+    def has_saved_splitter(self, key: str) -> bool:
+        """Whether the user dragged ``key`` for the current profile."""
+        profile = self.current_snapshot().applied_profile
+        return bool(
+            self.settings.value(f"{self._settings_prefix}/splitters/{profile}/{key}", "")
+        )
+
     def restore_splitter(
         self,
         splitter,

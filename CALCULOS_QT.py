@@ -97,6 +97,7 @@ from client_security import (
 from update_controls import UpdateCheckControl
 from diagnostic_export import create_diagnostic_button
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
+from sigeh_visual_theme import apply_button_role, owner_is_dark
 from self_pay_billing import (
     COVERAGE_LABELS,
     CONTRIBUTIVE_TARIFF,
@@ -14772,35 +14773,7 @@ def get_effective_price(category: str, stored_price: float) -> float:
     return round(stored_price, 2)
 
 def set_button_role(button: QPushButton, role: str, *, is_dark: bool = False):
-    tokens = visual_theme_tokens(bool(is_dark))
-    role_key = {
-        "success": "success",
-        "danger": "danger",
-        "warning": "warning",
-        "info": "primary",
-        "report": "primary",
-        "primary": "primary",
-        "neutral": "neutral",
-        "secondary": "secondary",
-    }.get(str(role or "").lower(), "primary")
-    button.setProperty("visualRole", role_key)
-    base = tokens[f"button_{role_key}_bg"]
-    hover = tokens[f"button_{role_key}_hover"]
-    text = tokens[f"button_{role_key}_text"]
-    pressed = tokens["button_primary_hover"] if role_key != "neutral" else tokens["border_strong"]
-    border = f"1px solid {tokens['border']}" if role_key in {"neutral", "secondary"} else "none"
-    disabled_bg = tokens["input_disabled_bg"]
-    disabled_text = tokens["text_disabled"]
-    disabled_border = tokens["border"]
-    button.setStyleSheet(
-        f"QPushButton {{ background-color: {base}; color: {text}; "
-        f"border: {border}; border-radius: 8px; padding: 8px 14px; "
-        "min-height: 20px; font-weight: 700; }"
-        f"QPushButton:hover {{ background-color: {hover}; }}"
-        f"QPushButton:pressed {{ background-color: {pressed}; padding-top: 9px; padding-bottom: 7px; }}"
-        f"QPushButton:focus {{ outline: none; border: 2px solid {tokens['border_focus']}; }}"
-        f"QPushButton:disabled {{ background-color: {disabled_bg}; color: {disabled_text}; border-color: {disabled_border}; }}"
-    )
+    apply_button_role(button, role, is_dark=bool(is_dark))
 
 
 def apply_combo_popup_theme(combo: QComboBox, is_dark: bool) -> None:
@@ -14871,8 +14844,22 @@ def resolve_startup_theme_is_dark(startup_data=None, *, fallback=None) -> bool:
     return load_boot_theme_preference() if fallback is None else bool(fallback)
 
 
+def widget_is_dark(widget) -> bool:
+    """Theme of the nearest owner that knows it (page or main window)."""
+    return owner_is_dark(widget)
+
+
+def set_label_tone(label: QLabel, tone: str) -> None:
+    """Switch a label's ``tone`` property so the themed sheet restyles it."""
+    label.setProperty("tone", tone)
+    label.style().unpolish(label)
+    label.style().polish(label)
+
+
 def refresh_button_roles(root: QWidget, is_dark: bool) -> None:
     """Reapply semantic button roles after a live theme transition."""
+    if not hasattr(root, "findChildren"):
+        return
     for button in root.findChildren(QPushButton):
         role = button.property("visualRole")
         if role:
@@ -24818,8 +24805,10 @@ class MonthlyReceiptEditorDialog(QDialog):
             "registrada."
         )
         hint.setWordWrap(True)
+        hint_tokens = visual_theme_tokens(widget_is_dark(parent))
         hint.setStyleSheet(
-            "background:#EAF4FA; color:#164E63; border:1px solid #BAE6FD; "
+            f"background:{hint_tokens['info_bg']}; color:{hint_tokens['info_text']}; "
+            f"border:1px solid {hint_tokens['border_subtle']}; "
             "border-radius:6px; padding:8px;"
         )
         root.addWidget(hint)
@@ -25001,7 +24990,10 @@ class BatchBillingStatusDialog(QDialog):
         ready = self.ready_receipts()
         root = QVBoxLayout(self)
         title = QLabel("CONFIRMAR COMO FACTURADO")
-        title.setStyleSheet("font-size: 16pt; font-weight: 900; color: #123F83;")
+        title.setStyleSheet(
+            "font-size: 16pt; font-weight: 900; "
+            f"color: {visual_theme_tokens(widget_is_dark(parent))['accent']};"
+        )
         root.addWidget(title)
         total = sum(float(receipt.get("total") or 0) for receipt in ready)
         summary = QLabel(
@@ -25271,7 +25263,7 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         buttons.button(QDialogButtonBox.Cancel).setText("Cerrar")
         self.invoice_button = QPushButton("Revisar y confirmar como facturado")
         self.invoice_button.setAutoDefault(False)
-        set_button_role(self.invoice_button, "success")
+        set_button_role(self.invoice_button, "success", is_dark=widget_is_dark(parent))
         self.invoice_button.clicked.connect(self._invoice_current)
         buttons.addButton(self.invoice_button, QDialogButtonBox.ActionRole)
         buttons.accepted.connect(self._accept_selected)
@@ -25669,7 +25661,7 @@ class MonthlyBillingListsPage(QWidget):
                 top: -1px; background: {tokens["input_bg"]};
             }}
             QTabWidget#MonthlySectionTabs QTabBar::tab {{
-                min-height: 26px; padding: 10px 18px; margin: 0 4px 0 0;
+                min-height: 20px; padding: 6px 16px; margin: 0 4px 0 0;
                 border: 1px solid {tokens["border"]}; border-radius: 8px 8px 0 0;
                 background: {tokens["alt_bg"]}; color: {tokens["text"]}; font-weight: 800;
             }}
@@ -25691,13 +25683,48 @@ class MonthlyBillingListsPage(QWidget):
                 background: {tokens["input_bg"]}; border: 1px solid {tokens["border"]}; border-radius: 10px;
             }}
             QSplitter#MonthlyMainSplitter::handle {{
-                background: {tokens["border"]}; margin: 0 3px;
+                background: {tokens["border_subtle"]}; margin: 0 3px;
+            }}
+            QWidget#ModernHeaderCard[compact="true"] {{ min-height: 0px; }}
+            QLabel#ModernHeaderIcon[compact="true"] {{
+                min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;
+                border-radius: 8px;
+            }}
+            QLabel#ModernTitle[compact="true"] {{ font-size: 14pt; }}
+            QFrame#AvailableCandidatesBar {{
+                background: {tokens["surface_subtle"]};
+                border: 1px solid {tokens["border_subtle"]};
+                border-left: 3px solid {tokens["accent"]}; border-radius: 8px;
+            }}
+            QFrame#AvailableCandidatesBar QLabel {{ background: transparent; border: none; }}
+            QLabel#AvailableCandidatesTitle {{
+                color: {tokens["text_primary"]}; font-weight: 800;
+            }}
+            QLabel#AvailableCandidatesCount {{ color: {tokens["text_secondary"]}; }}
+            QLabel#MonthlyHint {{ color: {tokens["text_muted"]}; font-size: 8pt; }}
+            QLabel#MonthlyLoadingLabel {{
+                color: {tokens["accent"]}; font-weight: 700; padding: 6px;
+            }}
+            QLabel#MonthlyConfigurationStatus {{ font-weight: 700; padding: 6px; }}
+            QLabel#MonthlyConfigurationStatus[tone="success"] {{
+                color: {tokens["success_text"]};
+            }}
+            QLabel#MonthlyExportChecklist {{ border-radius: 7px; padding: 10px; }}
+            QLabel#MonthlyExportChecklist[tone="danger"] {{
+                background: {tokens["danger_bg"]}; color: {tokens["danger_text"]};
+                border: 1px solid {tokens["danger_soft_border"]};
+            }}
+            QLabel#MonthlyExportChecklist[tone="success"] {{
+                background: {tokens["success_bg"]}; color: {tokens["success_text"]};
+                border: 1px solid {tokens["total_border"]}; font-weight: 700;
             }}
             """
         )
+        refresh_button_roles(self, bool(is_dark))
         from monthly_workspace_design import apply_monthly_design_theme
 
         apply_monthly_design_theme(self, is_dark)
+        self._render_patient_metrics()
 
     def apply_layout_profile(self, snapshot):
         compact = snapshot.applied_profile in (PROFILE_VERY_COMPACT, PROFILE_COMPACT)
@@ -25708,9 +25735,11 @@ class MonthlyBillingListsPage(QWidget):
             margin, margin, margin, margin
         )
         self.monthly_root_layout.setSpacing(spacing)
-        self.section_tabs.tabBar().setExpanding(not compact)
+        # Section and step tabs stay content-sized so they do not compete
+        # with the full-width module tabs above them.
+        self.section_tabs.tabBar().setExpanding(False)
         self.section_tabs.tabBar().setUsesScrollButtons(compact)
-        self.steps.tabBar().setExpanding(not compact)
+        self.steps.tabBar().setExpanding(False)
         self.steps.tabBar().setUsesScrollButtons(compact)
         nav_width = 225 if compact else 280 if standard else 320
         self.monthly_navigator.setMinimumWidth(nav_width)
@@ -25729,8 +25758,10 @@ class MonthlyBillingListsPage(QWidget):
                 (nav_width, 480 if compact else 620),
             )
         row_height = 30 if compact else 34
+        self.saved_batches.verticalHeader().setDefaultSectionSize(row_height)
+        # Batch cards paint two lines (ARS, then period and count).
+        self.batches.verticalHeader().setDefaultSectionSize(44 if compact else 48)
         for table in (self.batches, self.saved_batches):
-            table.verticalHeader().setDefaultSectionSize(row_height)
             table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
             table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.saved_filters_layout.setHorizontalSpacing(6 if compact else 10)
@@ -25889,9 +25920,6 @@ class MonthlyBillingListsPage(QWidget):
                 item = QTableWidgetItem(str(value))
                 item.setData(Qt.UserRole, dict(data))
                 if column == 6:
-                    sent = batch_status_label(data.get("status")) == BATCH_SENT
-                    item.setForeground(QColor("#0B6B45" if sent else "#9A5A00"))
-                    item.setBackground(QColor("#DFF4EA" if sent else "#FFF2CC"))
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
@@ -26171,6 +26199,7 @@ class MonthlyBillingListsPage(QWidget):
         save_row.addWidget(self.save_configuration_button)
         grid.addLayout(save_row, 3, 0, 1, 2)
         self.configuration_status = QLabel()
+        self.configuration_status.setObjectName("MonthlyConfigurationStatus")
         self.configuration_status.setWordWrap(True)
         grid.addWidget(self.configuration_status, 4, 0, 1, 2)
         grid.setRowStretch(5, 1)
@@ -26228,9 +26257,7 @@ class MonthlyBillingListsPage(QWidget):
         layout.addLayout(filters)
 
         self.patients_loading_label = QLabel("Cargando pacientes…")
-        self.patients_loading_label.setStyleSheet(
-            "color:#075985; font-weight:700; padding:6px;"
-        )
+        self.patients_loading_label.setObjectName("MonthlyLoadingLabel")
         self.patients_loading_label.setVisible(False)
         layout.addWidget(self.patients_loading_label)
 
@@ -26415,7 +26442,7 @@ class MonthlyBillingListsPage(QWidget):
         page.setObjectName("MonthlyExportPage")
         layout = QVBoxLayout(page)
         heading = QLabel("Expediente listo para entregar")
-        heading.setStyleSheet("font-size:18pt; font-weight:800; color:#075985;")
+        heading.setObjectName("ModernTitle")
         layout.addWidget(heading)
         description = QLabel(
             "El archivo incluye dos hojas listas para imprimir: la relación "
@@ -26430,6 +26457,7 @@ class MonthlyBillingListsPage(QWidget):
         self.export_summary.setWordWrap(True)
         layout.addWidget(self.export_summary)
         self.export_checklist = QLabel()
+        self.export_checklist.setObjectName("MonthlyExportChecklist")
         self.export_checklist.setWordWrap(True)
         self.export_checklist.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.export_checklist)
@@ -26740,14 +26768,22 @@ class MonthlyBillingListsPage(QWidget):
                     )
                 self.patients.setItem(row, column, item)
             total += float(data.get("total_snapshot") or 0)
-        self.patient_metrics.setText(
-            f"<b>{len(receipts)}</b> pacientes · "
-            f"<span style='color:#0B6B45'>{complete} listos</span> · "
-            f"<span style='color:#A32121'>{len(receipts) - complete} por revisar</span> · "
-            f"<b>RD$ {total:,.2f}</b>"
-        )
+        self._patient_metric_values = (len(receipts), complete, total)
+        self._render_patient_metrics()
         if hasattr(self, "monthly_workspace"):
             self.monthly_workspace.filled(receipts)
+
+    def _render_patient_metrics(self):
+        count, complete, total = getattr(self, "_patient_metric_values", None) or (
+            0, 0, 0.0
+        )
+        tokens = visual_theme_tokens(bool(getattr(self, "_monthly_design_dark", False)))
+        self.patient_metrics.setText(
+            f"<b>{count}</b> pacientes · "
+            f"<span style='color:{tokens['success_text']}'>{complete} listos</span> · "
+            f"<span style='color:{tokens['danger_text']}'>{count - complete} por revisar</span> · "
+            f"<b>RD$ {total:,.2f}</b>"
+        )
 
     def _candidate_date_bounds(self):
         mode = self.candidate_date_filter.currentData()
@@ -27021,9 +27057,7 @@ class MonthlyBillingListsPage(QWidget):
             self.configuration_status.setText(
                 "✓ Datos guardados. La relación y la factura global usarán esta información."
             )
-            self.configuration_status.setStyleSheet(
-                "color:#0B6B45; font-weight:700; padding:6px;"
-            )
+            set_label_tone(self.configuration_status, "success")
             if not silent:
                 FloatingToast("Datos del envío guardados", self).show()
                 self.load_batches(self.current_batch_id)
@@ -27068,6 +27102,7 @@ class MonthlyBillingListsPage(QWidget):
         self.configuration_status.setText(
             "Editando expediente pendiente. Guarda los cambios para aplicarlos."
         )
+        set_label_tone(self.configuration_status, "info")
 
     def delete_current_batch(self):
         if not self._is_current_batch_editable():
@@ -27409,19 +27444,13 @@ class MonthlyBillingListsPage(QWidget):
             if extra > 0:
                 text += f"<br>• …y {extra} observaciones adicionales."
             self.export_checklist.setText(text)
-            self.export_checklist.setStyleSheet(
-                "background:#FDE7E7; color:#8A1C1C; border:1px solid #E5A3A3; "
-                "border-radius:7px; padding:10px;"
-            )
+            set_label_tone(self.export_checklist, "danger")
         else:
             self.export_checklist.setText(
                 "✓ Expediente completo. Todos los pacientes tienen documento, "
                 "fecha, autorización y valor; los datos fiscales están listos."
             )
-            self.export_checklist.setStyleSheet(
-                "background:#DFF4EA; color:#0B6B45; border:1px solid #9FD8BF; "
-                "border-radius:7px; padding:10px; font-weight:700;"
-            )
+            set_label_tone(self.export_checklist, "success")
         self.export_button.setEnabled(
             batch_is_editable(batch) and bool(receipts)
         )
@@ -35595,14 +35624,19 @@ class MainWindow(QMainWindow):
         billing_lay.addRow("Autorización:", self.authorization_edit)
         billing_lay.addRow(self.payment_combo)
         billing_lay.addRow(self.exemption_reason_edit)
-        patient_group_layout.addLayout(billing_lay)
-        patient_group_layout.addWidget(self.document_flow_hint)
+        # Step 1 of the real flow comes first: verify against Admisión, then
+        # complete or correct the fields below.
         patient_group_layout.addWidget(self.btn_validate_admission)
+        patient_group_layout.addWidget(self.document_flow_hint)
+        patient_group_layout.addLayout(billing_lay)
         patient_group_layout.addStretch(1)
 
         self.patient_scroll = QScrollArea()
         self.patient_scroll.setWidgetResizable(True)
         self.patient_scroll.setFrameShape(QScrollArea.NoFrame)
+        # The viewport shows above the group box title; keep it the page colour.
+        self.patient_scroll.setStyleSheet("QScrollArea {background:transparent;}")
+        self.patient_scroll.viewport().setAutoFillBackground(False)
         self.patient_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.patient_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.patient_scroll.setWidget(billing_group)
@@ -35802,7 +35836,7 @@ class MainWindow(QMainWindow):
         bottom.setContentsMargins(20, 10, 20, 10)
         
         self.lbl_edit_mode = QLabel("")
-        self.lbl_edit_mode.setStyleSheet("color: #c62828; font-weight: bold; font-size: 12pt; border: none;")
+        self.lbl_edit_mode.setObjectName("BillingEditMode")
         
         self.lbl_total = QLabel("Total: RD$ 0.00")
         self.lbl_total.setObjectName("ReceiptTotalLabel")
@@ -35881,7 +35915,11 @@ class MainWindow(QMainWindow):
         for cat, widget in self.source_lists.items():
             widget.itemDoubleClicked.connect(lambda _item, c=cat: self.add_selected_item(category_override=c))
             
-        self.cart_table.itemDoubleClicked.connect(self.remove_current_cart_selection)
+        # Double-click edits the quantity; removing stays on the row's trash
+        # button, Del/Backspace and the context menu.
+        self.cart_table.itemDoubleClicked.connect(
+            lambda item: self.edit_cart_item_qty(item.row()) if item else None
+        )
         QTimer.singleShot(0, self._update_responsive_ui)
         from billing_workspace_design import install_billing_design
         install_billing_design(self, sys.modules[__name__])
@@ -35892,160 +35930,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "display_layout"):
             self.display_layout.schedule_refresh()
 
-    def _update_responsive_ui(self):
-        width = self.width()
-        height = self.height()
-        mode, low_height = main_window_layout_profile(
-            width,
-            height,
-            self.available_screen_height,
-        )
-        if mode == self._responsive_mode and low_height == self._low_height_mode:
-            return
-        self._responsive_mode = mode
-        self._low_height_mode = low_height
-
-        catalog_compact = width < 2300
-        for index, category in enumerate(ALL_CATEGORIES):
-            icon = CAT_EMOJIS.get(category, "")
-            if mode == "wide" and not catalog_compact:
-                label = f"{icon} {category}"
-            elif mode in ("wide", "medium"):
-                label = self.compact_tab_labels.get(category, category)
-            else:
-                label = icon or category[:3]
-            self.tabs.setTabText(index, label)
-            self.tabs.setTabToolTip(index, category)
-
-        compact = mode == "compact"
-        dense = compact or low_height
-        self.lbl_modo_visual.setVisible(not dense)
-        self.theme_control.setMaximumWidth(42 if dense else 164)
-        self.header_subtitle.setVisible(not dense)
-        self.cart_table.setColumnHidden(3, compact)
-        self.btn_import_meds.setVisible(True)
-        self.btn_ars_mgmt.setText("ARS" if dense else "Gestión ARS")
-        self.btn_add_catalog_item.setText("Nuevo ítem")
-        if self.current_admission_attention:
-            attention_id = (
-                self.current_admission_attention.get("attention_id")
-                or self.current_admission_attention.get("admission_atencion_id")
-            )
-            inherited = (
-                str(self.current_admission_attention.get("turn_scope") or "")
-                == "HEREDADA DEL TURNO ANTERIOR"
-            )
-            self.btn_validate_admission.setText(
-                (
-                    f"Atención heredada del turno anterior · #{attention_id}"
-                    if inherited
-                    else f"Paciente validado · #{attention_id}"
-                )
-            )
-        else:
-            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
-        self.btn_import_meds.setText("Importar" if dense else "Importar Word")
-        if self.btn_admin_catalog:
-            self.btn_admin_catalog.setText("CATÁLOGO")
-
-        self.header_layout.setContentsMargins(
-            12 if dense else 20,
-            4 if low_height else 15,
-            12 if dense else 20,
-            4 if low_height else 15,
-        )
-        self.header_widget.setMaximumHeight(72 if low_height else 16777215)
-        if not self.header_logo_pixmap.isNull():
-            logo_width, logo_height = ((84, 46) if low_height else (120, 70))
-            self.header_logo.setPixmap(
-                self.header_logo_pixmap.scaled(
-                    logo_width,
-                    logo_height,
-                    Qt.KeepAspectRatio,
-                    Qt.SmoothTransformation,
-                )
-            )
-        self.header_title.setStyleSheet(
-            f"font-size: {18 if dense else 24}pt; font-weight: 800;"
-        )
-
-        self.nav_layout.setContentsMargins(
-            12 if dense else 20,
-            2 if low_height else 5,
-            12 if dense else 20,
-            2 if low_height else 5,
-        )
-        nav_buttons = [
-            self.btn_view_history,
-            self.btn_receipts_history,
-            getattr(self, "btn_self_pay_history", None),
-            self.btn_audit_workspace,
-            self.btn_view_reports,
-            self.btn_ars_mgmt,
-            self.btn_import_meds,
-            self.btn_admin_catalog,
-            self.btn_admin_users,
-        ]
-        for button in nav_buttons:
-            if button:
-                button.setMaximumHeight(32 if low_height else 16777215)
-        if self.btn_view_history:
-            self.btn_view_history.setText("Acciones" if dense else "Historial de Acciones")
-        self.btn_receipts_history.setText("Recibos" if dense else "Recibos Guardados")
-        if self.btn_audit_workspace:
-            self.btn_audit_workspace.setText(
-                "Auditoría" if dense else "Auditoría Médica"
-            )
-        self.btn_view_reports.setText("Reportes")
-        self.nav_widget.setFixedWidth(150 if dense else 190)
-        if self.btn_admin_users:
-            self.btn_admin_users.setText("Usuarios" if dense else "Gestión de Usuarios")
-        if self.btn_advanced:
-            self.btn_advanced.setText("Opciones" if dense else "Opciones avanzadas")
-            self.btn_advanced.setMinimumWidth(108 if dense else 174)
-        self.btn_logout.setText("Salir" if dense else "Cerrar sesión")
-        self.btn_logout.setMaximumHeight(32 if low_height else 16777215)
-
-        self.content_layout.setContentsMargins(
-            12 if dense else 20,
-            6 if low_height else 15,
-            12 if dense else 20,
-            6 if low_height else 10,
-        )
-        self.billing_layout.setHorizontalSpacing(6 if dense else 8)
-        self.billing_layout.setVerticalSpacing(3 if low_height else 8)
-        patient_width = 290 if dense else 330
-        available_content = max(760, self.width() - self.nav_widget.width() - 40)
-        self.billing_content_splitter.setSizes(
-            [patient_width, max(480, available_content - patient_width)]
-        )
-        catalog_width = 350 if dense else 390
-        self.main_split.setSizes(
-            [catalog_width, max(450, available_content - patient_width - catalog_width)]
-        )
-
-        self.bottom_widget.setMinimumHeight(58 if low_height else 80)
-        self.bottom_layout.setContentsMargins(
-            12 if dense else 20,
-            5 if low_height else 10,
-            12 if dense else 20,
-            5 if low_height else 10,
-        )
-        action_height = 42 if low_height else 55
-        self.btn_generate.setMinimumHeight(action_height)
-        self.btn_reset.setMinimumHeight(action_height)
-        self.btn_cancel_edit.setMinimumHeight(action_height)
-
-        self._update_document_flow_ui()
-        self.btn_reset.setText("Limpiar" if compact else "Limpiar todo")
-        full_name = self.current_user.get("full_name", "Usuario")
-        role = self.current_user.get("role", "").capitalize()
-        short_name = full_name if len(full_name) <= 28 else f"{full_name[:27]}…"
-        self.lbl_user_top.setText(short_name if dense else f"{full_name} · {role}")
-
-    # Esta definición sustituye al ajuste heredado de tres umbrales. Se conserva
-    # el método anterior encima para facilitar compatibilidad con parches viejos,
-    # pero Python utiliza esta implementación centralizada.
+    # The display layout manager owns every responsive decision.
     def _update_responsive_ui(self):
         if hasattr(self, "display_layout"):
             self.display_layout.refresh(force=True)
@@ -36081,13 +35966,7 @@ class MainWindow(QMainWindow):
             self.tabs.setTabToolTip(index, category)
         self.tabs.setUsesScrollButtons(compact and self.width() < 1120)
         self.tabs.setElideMode(Qt.ElideRight if compact else Qt.ElideNone)
-        tab_font = 7 if very_compact else 8 if compact else 9 if profile == PROFILE_STANDARD else 10
-        tab_padding = "2px 3px" if very_compact else "3px 4px" if compact else "5px 8px"
-        self.tabs.setStyleSheet(
-            "QTabBar { margin: 0; padding: 0; } "
-            f"QTabBar::tab {{ min-width: 0; margin: 0; padding: {tab_padding}; "
-            f"font-size: {tab_font}pt; }}"
-        )
+        # Category tab style belongs to BillingItemsPresentation.fit_catalog.
 
         self.lbl_modo_visual.setVisible(not dense)
         self.theme_control.setMaximumWidth(42 if dense else 164)
@@ -36125,14 +36004,14 @@ class MainWindow(QMainWindow):
         vertical_margin = 2 if very_compact else 4 if low_height else 10
         self.header_layout.setContentsMargins(
             outer_margin,
-            4 if low_height else 12,
+            4 if low_height else 8,
             outer_margin,
-            4 if low_height else 12,
+            4 if low_height else 8,
         )
-        self.header_widget.setMaximumHeight(70 if low_height else 16777215)
+        self.header_widget.setMaximumHeight(64 if low_height else 84)
         if not self.header_logo_pixmap.isNull():
             logo_width, logo_height = (
-                (78, 42) if low_height else (104, 58) if dense else (120, 70)
+                (78, 42) if low_height else (100, 52) if dense else (110, 58)
             )
             self.header_logo.setPixmap(
                 self.header_logo_pixmap.scaled(
@@ -36143,7 +36022,7 @@ class MainWindow(QMainWindow):
                 )
             )
         title_size = (
-            15 if very_compact else 17 if dense else 21 if profile == PROFILE_STANDARD else 24
+            15 if very_compact else 17 if dense else 19 if profile == PROFILE_STANDARD else 21
         )
         self.header_title.setStyleSheet(
             f"font-size: {title_size}pt; font-weight: 800;"
@@ -36356,6 +36235,7 @@ class MainWindow(QMainWindow):
             self.is_dark_mode = not self.is_dark_mode
             store_boot_theme_preference(self.is_dark_mode)
             self.setStyleSheet(get_stylesheet(self.is_dark_mode))
+            refresh_button_roles(self, self.is_dark_mode)
             self.apply_button_colors()
             self._restore_billing_original_icons()
             if hasattr(self, "date_edit"):

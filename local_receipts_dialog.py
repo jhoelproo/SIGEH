@@ -16,25 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from receipt_continuity import local_receipt_store
-from sigeh_visual_theme import visual_theme_tokens
+from sigeh_visual_theme import apply_button_role
 
 STATE_LABELS = {
     "PENDING": "Pendiente de sincronización",
     "SYNCED": "Confirmado en central",
     "REVIEW": "Requiere revisión",
 }
-
-
-def _style_action(button, tokens, variant):
-    button.setStyleSheet(
-        f"QPushButton {{ background: {tokens[f'button_{variant}_bg']}; "
-        f"color: {tokens[f'button_{variant}_text']}; "
-        f"border: 1px solid {tokens['border']}; border-radius: 6px; "
-        "padding: 8px 12px; min-height: 22px; font-weight: 600; }"
-        f"QPushButton:hover {{ background: {tokens[f'button_{variant}_hover']}; }}"
-        f"QPushButton:disabled {{ background: {tokens['input_disabled_bg']}; "
-        f"color: {tokens['text_disabled']}; }}"
-    )
 
 
 class LocalReceiptsDialog(QDialog):
@@ -66,10 +54,10 @@ class LocalReceiptsDialog(QDialog):
         self.open_button.setObjectName("ModernPrimaryButton")
         close = QPushButton("Cerrar")
         close.setObjectName("ModernSecondaryButton")
-        tokens = visual_theme_tokens(bool(getattr(main_window, "is_dark_mode", False)))
-        _style_action(refresh, tokens, "secondary")
-        _style_action(self.open_button, tokens, "primary")
-        _style_action(close, tokens, "secondary")
+        dark = bool(getattr(main_window, "is_dark_mode", False))
+        apply_button_role(refresh, "secondary", is_dark=dark)
+        apply_button_role(self.open_button, "primary", is_dark=dark)
+        apply_button_role(close, "secondary", is_dark=dark)
         refresh.clicked.connect(self.refresh)
         self.open_button.clicked.connect(self.open_selected)
         self.table.itemSelectionChanged.connect(self.update_actions)

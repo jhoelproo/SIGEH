@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from admin_workspace_design import admin_styles, admin_table
+from sigeh_visual_theme import apply_button_role, owner_is_dark
 from self_pay_billing import (
     FOREIGN,
     PAYMENT_LABELS,
@@ -131,8 +133,11 @@ class SelfPayHistoryDialog(QDialog):
         self.worker = None
         self.setWindowTitle("Historial de extranjeros y no asegurados")
         self.resize(1100, 650)
+        self.dark = owner_is_dark(parent)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Cobros directos · Pagados, pendientes y exonerados"))
+        heading = QLabel("Cobros directos · Pagados, pendientes y exonerados")
+        heading.setObjectName("AdminTitle")
+        layout.addWidget(heading)
         filters = QHBoxLayout()
         self.start, self.end = QDateEdit(), QDateEdit()
         for field, date in (
@@ -194,11 +199,10 @@ class SelfPayHistoryDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch
+        admin_table(
+            self.table,
+            {0: 110, 2: 110, 3: 130, 4: 120, 5: 120, 6: 150},
+            stretch=1,
         )
         layout.addWidget(self.table)
         self.message = QLabel()
@@ -231,11 +235,29 @@ class SelfPayHistoryDialog(QDialog):
             self.buttons.append(button)
             actions.addWidget(button)
         layout.addLayout(actions)
+        self.apply_theme(self.dark)
         self.search_button.clicked.connect(self.search_receipts)
         self.search.returnPressed.connect(self.search_receipts)
         self.previous.clicked.connect(lambda: self.change_page(-1))
         self.next.clicked.connect(lambda: self.change_page(1))
         self.search.setFocus()
+
+    def apply_theme(self, dark):
+        """Same administrative look as the other SIGEH history windows."""
+        self.dark = bool(dark)
+        self.setStyleSheet(admin_styles(self.dark))
+        for button in self.buttons:
+            text = button.text()
+            role = (
+                "primary"
+                if button is self.search_button
+                else "success"
+                if text.startswith("Nuevo")
+                else "neutral"
+                if text == "Cerrar"
+                else "secondary"
+            )
+            apply_button_role(button, role, is_dark=self.dark)
 
     def filters(self):
         if self.start.date() > self.end.date():

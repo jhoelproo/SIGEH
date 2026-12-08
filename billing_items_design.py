@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_icons import APP_ICONS
+from sigeh_visual_theme import visual_theme_tokens
 
 
 CATEGORY_COLORS = {
@@ -29,16 +30,39 @@ CATEGORY_COLORS = {
     "Honorarios": ("#dfa1ff", "#422052"),
 }
 
+# Light badges keep one hue per category with AA text on a pale surface.
+CATEGORY_COLORS_LIGHT = {
+    "Medicamentos": ("#0B5A8C", "#E1F0FB"),
+    "Materiales": ("#7A4A00", "#FCEFD9"),
+    "Laboratorios": ("#9C1F56", "#FBE6EF"),
+    "Imágenes": ("#7A2E99", "#F3E6FA"),
+    "Procedimientos": ("#0E6660", "#DFF4F2"),
+    "Honorarios": ("#6A2C8A", "#F1E6F8"),
+}
+
+
+def category_colors(raw, dark):
+    """(foreground, background) of a receipt category badge."""
+    table = CATEGORY_COLORS if dark else CATEGORY_COLORS_LIGHT
+    category = next((name for name in table if name in raw), raw.strip())
+    fallback = ("#b9cbdd", "#20384d") if dark else ("#24384D", "#E8EFF6")
+    return category, table.get(category, fallback)
+
 
 def items_palette(dark):
+    """(panel, heading, text, muted, border) taken from the shared tokens."""
+    t = visual_theme_tokens(bool(dark))
     return (
-        ("#0b1d2d", "#10283e", "#edf5ff", "#9bb5ce", "#25435b")
-        if dark
-        else ("#ffffff", "#e9f1fa", "#17324d", "#526b84", "#c1d3e4")
+        t["panel_bg"],
+        t["table_header_bg"],
+        t["text_primary"],
+        t["text_muted"],
+        t["border_subtle"],
     )
 
 
 def items_styles(dark):
+    t = visual_theme_tokens(bool(dark))
     panel, heading, text, muted, border = items_palette(dark)
     return f"""
     QWidget#BillingCatalogCard, QWidget#BillingReceiptCard {{
@@ -54,8 +78,8 @@ def items_styles(dark):
     QLabel#BillingItemsCaption {{ color: {muted}; font-size: 8pt;
         border: none; background: transparent; padding-bottom: 5px;
     }}
-    QLabel#BillingItemCount {{ color: #60c5ff; background: #11395a;
-        border: 1px solid #226396; border-radius: 6px; padding: 4px 8px;
+    QLabel#BillingItemCount {{ color: {t["accent_soft_text"]}; background: {t["accent_soft_bg"]};
+        border: 1px solid {t["accent_soft_border"]}; border-radius: 6px; padding: 4px 8px;
     }}
     QWidget#CatalogColumnHeadings {{ background: {heading};
         border-bottom: 1px solid {border}; min-height: 30px;
@@ -66,34 +90,39 @@ def items_styles(dark):
     QWidget#DesignCatalogRow {{ background: {panel};
         border-bottom: 1px solid {border}; border-radius: 0;
     }}
-    QWidget#DesignCatalogRow[selected="true"] {{ background: #15476b;
-        border: 1px solid #2596e8; border-radius: 5px;
+    QWidget#DesignCatalogRow[selected="true"] {{ background: {t["selection_bg"]};
+        border: 1px solid {t["border_focus"]}; border-radius: 5px;
     }}
     QWidget#DesignCatalogRow QLabel {{ background: transparent; border: none;
         color: {text}; padding: 0; font-size: 9pt;
     }}
-    QWidget#DesignCatalogRow[selected="true"] QLabel {{ color: #edf5ff; }}
+    QWidget#DesignCatalogRow[selected="true"] QLabel {{ color: {t["selection_text"]}; }}
     QLabel#CatalogItemName {{ font-weight: 600; }}
-    QWidget#DesignCatalogRow QLabel#CatalogPrice {{ color: #29afff; font-weight: 700; }}
-    QPushButton#DesignAdd {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-        stop:0 #1499ff,stop:1 #0877d8); color: white; min-height: 25px;
-        padding: 0; border: 1px solid #3da9ff; border-radius: 5px; font-weight: 600;
+    QWidget#DesignCatalogRow QLabel#CatalogPrice {{ color: {t["accent"]}; font-weight: 700; }}
+    QWidget#DesignCatalogRow[selected="true"] QLabel#CatalogPrice {{
+        color: {t["selection_text"]};
     }}
-    QPushButton#DesignAdd:hover {{ background: #259dff; }}
-    QToolButton#DesignStar {{ color: #efb32c; border: none;
+    QPushButton#DesignAdd {{ background: {t["accent_soft_bg"]}; color: {t["accent_soft_text"]};
+        min-height: 25px; padding: 0; border: 1px solid {t["accent_soft_border"]};
+        border-radius: 5px; font-weight: 700;
+    }}
+    QPushButton#DesignAdd:hover {{ background: {t["button_primary_bg"]};
+        color: {t["button_primary_text"]}; border-color: {t["button_primary_bg"]};
+    }}
+    QToolButton#DesignStar {{ color: {t["warning"]}; border: none;
         background: transparent; padding: 0; font-size: 17pt;
     }}
     QWidget#BillingSummaryCard {{ background: {panel}; border: 1px solid {border};
         border-radius: 8px;
     }}
-    QLabel#BillingMedicationSubtotal {{ background: #103955; color: #bce6ff;
-        border: 1px solid #216591; border-radius: 7px; padding: 9px; font-weight: 600;
+    QLabel#BillingMedicationSubtotal {{ background: {t["info_bg"]}; color: {t["info_text"]};
+        border: 1px solid {border}; border-radius: 7px; padding: 9px; font-weight: 600;
     }}
-    QLabel#BillingMaterialSubtotal {{ background: #3b2a18; color: #ffca83;
-        border: 1px solid #795020; border-radius: 7px; padding: 9px; font-weight: 600;
+    QLabel#BillingMaterialSubtotal {{ background: {t["warning_bg"]}; color: {t["warning_text"]};
+        border: 1px solid {border}; border-radius: 7px; padding: 9px; font-weight: 600;
     }}
-    QLabel#DesignTotal {{ background: #073f32; color: #37e79f;
-        border: 1px solid #18775a; border-radius: 7px; padding: 9px; font-weight: 800;
+    QLabel#DesignTotal {{ background: {t["total_bg"]}; color: {t["total_text"]};
+        border: 1px solid {t["total_border"]}; border-radius: 7px; padding: 9px; font-weight: 800;
     }}
     """
 
@@ -108,20 +137,24 @@ def catalog_list_styles(dark):
 
 
 def category_tabs_styles(dark):
+    t = visual_theme_tokens(bool(dark))
     _panel, heading, text, _muted, border = items_palette(dark)
     return (
-        f"QTabBar::tab {{ padding:7px 5px; min-width:0; font-size:8pt; "
+        f"QTabBar::tab {{ padding:7px 5px; min-width:74px; font-size:8pt; "
         f"border:1px solid {border}; border-radius:5px; background:{heading}; color:{text}; }}"
-        "QTabBar::tab:selected { background:#087ee6; color:white; border-color:#31a7ff; }"
+        f"QTabBar::tab:selected {{ background:{t['button_primary_bg']}; "
+        f"color:{t['button_primary_text']}; border-color:{t['button_primary_bg']}; }}"
     )
 
 
 def receipt_table_styles(dark):
+    t = visual_theme_tokens(bool(dark))
     panel, heading, text, _muted, border = items_palette(dark)
     return f"""
     QTableWidget {{ background: {panel}; alternate-background-color: {panel};
         color: {text}; border: 1px solid {border}; border-radius: 7px;
-        gridline-color: {border}; selection-background-color: #165b90;
+        gridline-color: {border}; selection-background-color: {t["selection_bg"]};
+        selection-color: {t["selection_text"]};
     }}
     QTableWidget::item {{ padding: 6px; border: none; }}
     QHeaderView::section {{ background: {heading}; color: {text};
@@ -131,20 +164,20 @@ def receipt_table_styles(dark):
     }}
     QTableCornerButton::section {{ background: {heading}; border: none; }}
     QWidget#CartQuantityHolder, QWidget#CartDeleteHolder {{ background: transparent; }}
-    QSpinBox#CartQuantitySpin {{ background: {heading}; color: {text};
-        border: 1px solid {border}; border-radius: 0; padding: 0; min-height: 0;
+    QSpinBox#CartQuantitySpin {{ background: {t["input_bg"]}; color: {text};
+        border: 1px solid {t["border"]}; border-radius: 0; padding: 0; min-height: 0;
     }}
     QToolButton#CartQuantityUp, QToolButton#CartQuantityDown {{
-        background: {heading}; color: {text}; border: 1px solid {border};
+        background: {heading}; color: {text}; border: 1px solid {t["border"]};
         border-radius: 3px; padding: 0; font-size: 11pt;
     }}
     QToolButton#CartQuantityUp:hover, QToolButton#CartQuantityDown:hover {{
-        background: #216297; color: white;
+        background: {t["button_primary_bg"]}; color: {t["button_primary_text"]};
     }}
-    QToolButton#CartDeleteButton {{ background: #492331;
-        border: 1px solid #693244; border-radius: 5px; padding: 0;
+    QToolButton#CartDeleteButton {{ background: {t["danger_soft_bg"]};
+        border: 1px solid {t["danger_soft_border"]}; border-radius: 5px; padding: 0;
     }}
-    QToolButton#CartDeleteButton:hover {{ background: #78303d; }}
+    QToolButton#CartDeleteButton:hover {{ background: {t["button_danger_bg"]}; }}
     """
 
 
@@ -176,14 +209,12 @@ class ReceiptPresentationDelegate(QStyledItemDelegate):
         elif index.column() in (3, 4):
             clean.text = receipt_money_text(clean.text)
             clean.font.setBold(index.column() == 4)
+            clean.displayAlignment = Qt.AlignRight | Qt.AlignVCenter
         style = option.widget.style() if option.widget else QApplication.style()
         style.drawControl(QStyle.CE_ItemViewItem, clean, painter, option.widget)
 
     def paint_category(self, painter, option, raw):
-        category = next((name for name in CATEGORY_COLORS if name in raw), raw.strip())
-        foreground, background = CATEGORY_COLORS.get(category, ("#b9cbdd", "#20384d"))
-        if not self.dark:
-            foreground, background = "#17324d", "#dfedf9"
+        category, (foreground, background) = category_colors(raw, self.dark)
         painter.save()
         painter.setRenderHint(painter.RenderHint.Antialiasing)
         rect = QRectF(option.rect.adjusted(5, 0, -5, 0))
@@ -238,6 +269,7 @@ class BillingItemsPresentation(QObject):
         self.window = window
         self.dark = True
         self.pending_resize = False
+        self.heading_icons = []
         self.decorate_cards()
         self.delegate = ReceiptPresentationDelegate(window.cart_table)
         window.cart_table.setItemDelegate(self.delegate)
@@ -253,15 +285,18 @@ class BillingItemsPresentation(QObject):
         layout = QHBoxLayout(heading)
         layout.setContentsMargins(0, 0, 0, 6)
         icon = QLabel(heading)
-        icon.setPixmap(
-            APP_ICONS.icon(icon_key, size=24, color="#35b4ff").pixmap(24, 24)
-        )
         icon.setFixedSize(24, 24)
+        self.heading_icons.append((icon, icon_key))
+        self.paint_heading_icon(icon, icon_key)
         layout.addWidget(icon)
         label = QLabel(text, heading)
         label.setObjectName("BillingItemsHeading")
         layout.addWidget(label, 1)
         return heading
+
+    def paint_heading_icon(self, icon, icon_key):
+        color = visual_theme_tokens(self.dark)["accent"]
+        icon.setPixmap(APP_ICONS.icon(icon_key, size=24, color=color).pixmap(24, 24))
 
     def decorate_cards(self):
         window = self.window
@@ -328,6 +363,11 @@ class BillingItemsPresentation(QObject):
             widget.setStyleSheet(catalog_list_styles(dark))
         window.tabs.setStyleSheet(category_tabs_styles(dark))
         window.cart_table.setStyleSheet(receipt_table_styles(dark))
+        for icon, icon_key in self.heading_icons:
+            self.paint_heading_icon(icon, icon_key)
+        catalog = getattr(window, "catalog_workspace", None)
+        if catalog is not None and hasattr(catalog, "apply_theme"):
+            catalog.apply_theme(dark)
         self.delegate.dark = dark
         window.cart_table.viewport().update()
 

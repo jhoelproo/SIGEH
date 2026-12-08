@@ -32,6 +32,70 @@ def apply_diagnosis_popup_theme(view, is_dark):
     )
 
 
+BUTTON_ROLE_KEYS = {
+    "success": "success",
+    "danger": "danger",
+    "warning": "warning",
+    "info": "primary",
+    "report": "primary",
+    "primary": "primary",
+    "neutral": "neutral",
+    "secondary": "secondary",
+}
+
+
+def button_role_styles(role, is_dark=False):
+    """(role key, stylesheet) of a semantic push button.
+
+    The single implementation behind ``CALCULOS_QT.set_button_role`` and the
+    small dialogs that cannot import the main window module.
+    """
+    tokens = visual_theme_tokens(bool(is_dark))
+    role_key = BUTTON_ROLE_KEYS.get(str(role or "").lower(), "primary")
+    base = tokens[f"button_{role_key}_bg"]
+    hover = tokens[f"button_{role_key}_hover"]
+    text = tokens[f"button_{role_key}_text"]
+    pressed = (
+        tokens["button_primary_hover"] if role_key != "neutral" else tokens["border_strong"]
+    )
+    border = (
+        f"1px solid {tokens['border']}" if role_key in {"neutral", "secondary"} else "none"
+    )
+    return role_key, (
+        f"QPushButton {{ background-color: {base}; color: {text}; "
+        f"border: {border}; border-radius: 8px; padding: 8px 14px; "
+        "min-height: 20px; font-weight: 700; }"
+        f"QPushButton:hover {{ background-color: {hover}; }}"
+        f"QPushButton:pressed {{ background-color: {pressed}; padding-top: 9px; padding-bottom: 7px; }}"
+        f"QPushButton:focus {{ outline: none; border: 2px solid {tokens['border_focus']}; }}"
+        f"QPushButton:disabled {{ background-color: {tokens['input_disabled_bg']}; "
+        f"color: {tokens['text_disabled']}; border-color: {tokens['border']}; }}"
+    )
+
+
+def apply_button_role(button, role, *, is_dark=False):
+    role_key, styles = button_role_styles(role, is_dark)
+    button.setProperty("visualRole", role_key)
+    button.setStyleSheet(styles)
+
+
+def owner_is_dark(widget):
+    """Theme of the nearest owner that knows it (page, history or window)."""
+    seen = 0
+    while widget is not None and seen < 32:
+        seen += 1
+        for name in ("_monthly_design_dark", "is_dark_mode"):
+            value = getattr(widget, name, None)
+            if isinstance(value, bool):
+                return value
+        main_window = getattr(widget, "main_window", None)
+        if isinstance(getattr(main_window, "is_dark_mode", None), bool):
+            return main_window.is_dark_mode
+        parent = getattr(widget, "parentWidget", None)
+        widget = parent() if callable(parent) else None
+    return False
+
+
 def visual_theme_tokens(is_dark=False):
     """Return the semantic visual contract shared by Billing and Admisión.
 
@@ -104,6 +168,27 @@ def visual_theme_tokens(is_dark=False):
             "scrollbar_track": "#0D1927",
             "scrollbar_handle": "#3F5C75",
             "scrollbar_hover": "#58728B",
+            # Quiet surfaces: ``border`` stays the >=3:1 control edge, while
+            # ``border_subtle`` separates cards, dividers and table grids.
+            "border_subtle": "#1E344A",
+            "surface_subtle": "#132234",
+            "header_bg": "#0B1929",
+            "header_bg_end": "#132D48",
+            "header_border": "#1F3B57",
+            "header_text": "#FFFFFF",
+            "sidebar_bg": "#0C1826",
+            "accent_soft_bg": "#15324D",
+            "accent_soft_border": "#2A6294",
+            "accent_soft_text": "#8CD2FF",
+            "purple_bg": "#2B1F42",
+            "purple_border": "#6B4CA8",
+            "purple_text": "#DEC4FF",
+            "danger_soft_bg": "#3A1F27",
+            "danger_soft_border": "#8B3B48",
+            "danger_soft_text": "#FFB4BC",
+            "total_bg": "#0E3429",
+            "total_border": "#1F7A59",
+            "total_text": "#6BF0B8",
         }
     else:
         tokens = {
@@ -170,6 +255,25 @@ def visual_theme_tokens(is_dark=False):
             "scrollbar_track": "#E4EAF0",
             "scrollbar_handle": "#9CB0C2",
             "scrollbar_hover": "#718AA1",
+            "border_subtle": "#D6E2EE",
+            "surface_subtle": "#F0F5FA",
+            "header_bg": "#123D6B",
+            "header_bg_end": "#19528A",
+            "header_border": "#0F3257",
+            "header_text": "#FFFFFF",
+            "sidebar_bg": "#F4F8FC",
+            "accent_soft_bg": "#E6F2FC",
+            "accent_soft_border": "#9CC6EA",
+            "accent_soft_text": "#0F5590",
+            "purple_bg": "#F3ECFD",
+            "purple_border": "#C4A8F0",
+            "purple_text": "#5B2EA6",
+            "danger_soft_bg": "#FDECEC",
+            "danger_soft_border": "#E8A5A5",
+            "danger_soft_text": "#9E1C1C",
+            "total_bg": "#E4F6EE",
+            "total_border": "#7FC9A8",
+            "total_text": "#115E3B",
         }
 
     tokens.update(
