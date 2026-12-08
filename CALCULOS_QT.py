@@ -14871,8 +14871,28 @@ def resolve_startup_theme_is_dark(startup_data=None, *, fallback=None) -> bool:
     return load_boot_theme_preference() if fallback is None else bool(fallback)
 
 
+def widget_is_dark(widget) -> bool:
+    """Theme of the nearest owner that knows it (page or main window)."""
+    while widget is not None:
+        for name in ("_monthly_design_dark", "is_dark_mode"):
+            value = getattr(widget, name, None)
+            if isinstance(value, bool):
+                return value
+        widget = widget.parentWidget() if hasattr(widget, "parentWidget") else None
+    return False
+
+
+def set_label_tone(label: QLabel, tone: str) -> None:
+    """Switch a label's ``tone`` property so the themed sheet restyles it."""
+    label.setProperty("tone", tone)
+    label.style().unpolish(label)
+    label.style().polish(label)
+
+
 def refresh_button_roles(root: QWidget, is_dark: bool) -> None:
     """Reapply semantic button roles after a live theme transition."""
+    if not hasattr(root, "findChildren"):
+        return
     for button in root.findChildren(QPushButton):
         role = button.property("visualRole")
         if role:
@@ -24818,8 +24838,10 @@ class MonthlyReceiptEditorDialog(QDialog):
             "registrada."
         )
         hint.setWordWrap(True)
+        hint_tokens = visual_theme_tokens(widget_is_dark(parent))
         hint.setStyleSheet(
-            "background:#EAF4FA; color:#164E63; border:1px solid #BAE6FD; "
+            f"background:{hint_tokens['info_bg']}; color:{hint_tokens['info_text']}; "
+            f"border:1px solid {hint_tokens['border_subtle']}; "
             "border-radius:6px; padding:8px;"
         )
         root.addWidget(hint)
@@ -25001,7 +25023,10 @@ class BatchBillingStatusDialog(QDialog):
         ready = self.ready_receipts()
         root = QVBoxLayout(self)
         title = QLabel("CONFIRMAR COMO FACTURADO")
-        title.setStyleSheet("font-size: 16pt; font-weight: 900; color: #123F83;")
+        title.setStyleSheet(
+            "font-size: 16pt; font-weight: 900; "
+            f"color: {visual_theme_tokens(widget_is_dark(parent))['accent']};"
+        )
         root.addWidget(title)
         total = sum(float(receipt.get("total") or 0) for receipt in ready)
         summary = QLabel(
@@ -25271,7 +25296,7 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         buttons.button(QDialogButtonBox.Cancel).setText("Cerrar")
         self.invoice_button = QPushButton("Revisar y confirmar como facturado")
         self.invoice_button.setAutoDefault(False)
-        set_button_role(self.invoice_button, "success")
+        set_button_role(self.invoice_button, "success", is_dark=widget_is_dark(parent))
         self.invoice_button.clicked.connect(self._invoice_current)
         buttons.addButton(self.invoice_button, QDialogButtonBox.ActionRole)
         buttons.accepted.connect(self._accept_selected)
@@ -25691,13 +25716,31 @@ class MonthlyBillingListsPage(QWidget):
                 background: {tokens["input_bg"]}; border: 1px solid {tokens["border"]}; border-radius: 10px;
             }}
             QSplitter#MonthlyMainSplitter::handle {{
-                background: {tokens["border"]}; margin: 0 3px;
+                background: {tokens["border_subtle"]}; margin: 0 3px;
+            }}
+            QLabel#MonthlyLoadingLabel {{
+                color: {tokens["accent"]}; font-weight: 700; padding: 6px;
+            }}
+            QLabel#MonthlyConfigurationStatus {{ font-weight: 700; padding: 6px; }}
+            QLabel#MonthlyConfigurationStatus[tone="success"] {{
+                color: {tokens["success_text"]};
+            }}
+            QLabel#MonthlyExportChecklist {{ border-radius: 7px; padding: 10px; }}
+            QLabel#MonthlyExportChecklist[tone="danger"] {{
+                background: {tokens["danger_bg"]}; color: {tokens["danger_text"]};
+                border: 1px solid {tokens["danger_soft_border"]};
+            }}
+            QLabel#MonthlyExportChecklist[tone="success"] {{
+                background: {tokens["success_bg"]}; color: {tokens["success_text"]};
+                border: 1px solid {tokens["total_border"]}; font-weight: 700;
             }}
             """
         )
+        refresh_button_roles(self, bool(is_dark))
         from monthly_workspace_design import apply_monthly_design_theme
 
         apply_monthly_design_theme(self, is_dark)
+        self._render_patient_metrics()
 
     def apply_layout_profile(self, snapshot):
         compact = snapshot.applied_profile in (PROFILE_VERY_COMPACT, PROFILE_COMPACT)
@@ -25889,9 +25932,6 @@ class MonthlyBillingListsPage(QWidget):
                 item = QTableWidgetItem(str(value))
                 item.setData(Qt.UserRole, dict(data))
                 if column == 6:
-                    sent = batch_status_label(data.get("status")) == BATCH_SENT
-                    item.setForeground(QColor("#0B6B45" if sent else "#9A5A00"))
-                    item.setBackground(QColor("#DFF4EA" if sent else "#FFF2CC"))
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
@@ -26171,6 +26211,7 @@ class MonthlyBillingListsPage(QWidget):
         save_row.addWidget(self.save_configuration_button)
         grid.addLayout(save_row, 3, 0, 1, 2)
         self.configuration_status = QLabel()
+        self.configuration_status.setObjectName("MonthlyConfigurationStatus")
         self.configuration_status.setWordWrap(True)
         grid.addWidget(self.configuration_status, 4, 0, 1, 2)
         grid.setRowStretch(5, 1)
@@ -26228,9 +26269,7 @@ class MonthlyBillingListsPage(QWidget):
         layout.addLayout(filters)
 
         self.patients_loading_label = QLabel("Cargando pacientes…")
-        self.patients_loading_label.setStyleSheet(
-            "color:#075985; font-weight:700; padding:6px;"
-        )
+        self.patients_loading_label.setObjectName("MonthlyLoadingLabel")
         self.patients_loading_label.setVisible(False)
         layout.addWidget(self.patients_loading_label)
 
@@ -26415,7 +26454,7 @@ class MonthlyBillingListsPage(QWidget):
         page.setObjectName("MonthlyExportPage")
         layout = QVBoxLayout(page)
         heading = QLabel("Expediente listo para entregar")
-        heading.setStyleSheet("font-size:18pt; font-weight:800; color:#075985;")
+        heading.setObjectName("ModernTitle")
         layout.addWidget(heading)
         description = QLabel(
             "El archivo incluye dos hojas listas para imprimir: la relación "
@@ -26430,6 +26469,7 @@ class MonthlyBillingListsPage(QWidget):
         self.export_summary.setWordWrap(True)
         layout.addWidget(self.export_summary)
         self.export_checklist = QLabel()
+        self.export_checklist.setObjectName("MonthlyExportChecklist")
         self.export_checklist.setWordWrap(True)
         self.export_checklist.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.export_checklist)
@@ -26740,14 +26780,22 @@ class MonthlyBillingListsPage(QWidget):
                     )
                 self.patients.setItem(row, column, item)
             total += float(data.get("total_snapshot") or 0)
-        self.patient_metrics.setText(
-            f"<b>{len(receipts)}</b> pacientes · "
-            f"<span style='color:#0B6B45'>{complete} listos</span> · "
-            f"<span style='color:#A32121'>{len(receipts) - complete} por revisar</span> · "
-            f"<b>RD$ {total:,.2f}</b>"
-        )
+        self._patient_metric_values = (len(receipts), complete, total)
+        self._render_patient_metrics()
         if hasattr(self, "monthly_workspace"):
             self.monthly_workspace.filled(receipts)
+
+    def _render_patient_metrics(self):
+        count, complete, total = getattr(self, "_patient_metric_values", None) or (
+            0, 0, 0.0
+        )
+        tokens = visual_theme_tokens(bool(getattr(self, "_monthly_design_dark", False)))
+        self.patient_metrics.setText(
+            f"<b>{count}</b> pacientes · "
+            f"<span style='color:{tokens['success_text']}'>{complete} listos</span> · "
+            f"<span style='color:{tokens['danger_text']}'>{count - complete} por revisar</span> · "
+            f"<b>RD$ {total:,.2f}</b>"
+        )
 
     def _candidate_date_bounds(self):
         mode = self.candidate_date_filter.currentData()
@@ -27021,9 +27069,7 @@ class MonthlyBillingListsPage(QWidget):
             self.configuration_status.setText(
                 "✓ Datos guardados. La relación y la factura global usarán esta información."
             )
-            self.configuration_status.setStyleSheet(
-                "color:#0B6B45; font-weight:700; padding:6px;"
-            )
+            set_label_tone(self.configuration_status, "success")
             if not silent:
                 FloatingToast("Datos del envío guardados", self).show()
                 self.load_batches(self.current_batch_id)
@@ -27068,6 +27114,7 @@ class MonthlyBillingListsPage(QWidget):
         self.configuration_status.setText(
             "Editando expediente pendiente. Guarda los cambios para aplicarlos."
         )
+        set_label_tone(self.configuration_status, "info")
 
     def delete_current_batch(self):
         if not self._is_current_batch_editable():
@@ -27409,19 +27456,13 @@ class MonthlyBillingListsPage(QWidget):
             if extra > 0:
                 text += f"<br>• …y {extra} observaciones adicionales."
             self.export_checklist.setText(text)
-            self.export_checklist.setStyleSheet(
-                "background:#FDE7E7; color:#8A1C1C; border:1px solid #E5A3A3; "
-                "border-radius:7px; padding:10px;"
-            )
+            set_label_tone(self.export_checklist, "danger")
         else:
             self.export_checklist.setText(
                 "✓ Expediente completo. Todos los pacientes tienen documento, "
                 "fecha, autorización y valor; los datos fiscales están listos."
             )
-            self.export_checklist.setStyleSheet(
-                "background:#DFF4EA; color:#0B6B45; border:1px solid #9FD8BF; "
-                "border-radius:7px; padding:10px; font-weight:700;"
-            )
+            set_label_tone(self.export_checklist, "success")
         self.export_button.setEnabled(
             batch_is_editable(batch) and bool(receipts)
         )
@@ -35802,7 +35843,7 @@ class MainWindow(QMainWindow):
         bottom.setContentsMargins(20, 10, 20, 10)
         
         self.lbl_edit_mode = QLabel("")
-        self.lbl_edit_mode.setStyleSheet("color: #c62828; font-weight: bold; font-size: 12pt; border: none;")
+        self.lbl_edit_mode.setObjectName("BillingEditMode")
         
         self.lbl_total = QLabel("Total: RD$ 0.00")
         self.lbl_total.setObjectName("ReceiptTotalLabel")
@@ -36356,6 +36397,7 @@ class MainWindow(QMainWindow):
             self.is_dark_mode = not self.is_dark_mode
             store_boot_theme_preference(self.is_dark_mode)
             self.setStyleSheet(get_stylesheet(self.is_dark_mode))
+            refresh_button_roles(self, self.is_dark_mode)
             self.apply_button_colors()
             self._restore_billing_original_icons()
             if hasattr(self, "date_edit"):

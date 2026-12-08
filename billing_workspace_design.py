@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from catalog_workspace_design import CatalogWorkspace
 from billing_items_design import BillingItemsPresentation
+from sigeh_visual_theme import visual_theme_tokens
 from workspace_design import title, workspace_styles
 from workspace_accents import style_action
 
@@ -104,9 +105,12 @@ def _install_patient_summary(window):
 
 def apply_billing_theme(window, dark):
     window.billing_workspace.setStyleSheet(workspace_styles(dark))
+    tokens = visual_theme_tokens(bool(dark))
     window.header_widget.setStyleSheet(
         "QWidget#HeaderWidget {background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-        "stop:0 #0a1e34,stop:1 #143c61);} QWidget#HeaderWidget QLabel {color:white;}"
+        f"stop:0 {tokens['header_bg']},stop:1 {tokens['header_bg_end']});"
+        f"border-bottom:1px solid {tokens['header_border']};}}"
+        f"QWidget#HeaderWidget QLabel {{color:{tokens['header_text']};}}"
     )
     apply_billing_action_accents(window, dark)
     window.items_presentation.apply_theme(dark)

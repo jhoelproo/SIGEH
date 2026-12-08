@@ -20,7 +20,7 @@ from workspace_design import (
     DetailResponsive,
     metric_row,
     title,
-    workspace_styles,
+    replace_workspace_styles,
 )
 from workspace_selection import RowSelectionChecks
 from workspace_accents import (
@@ -323,7 +323,7 @@ class ReceiptHistoryWorkspace:
 
 def apply_history_design_theme(history, dark):
     history._history_design_dark = bool(dark)
-    history.setStyleSheet(history.styleSheet() + workspace_styles(dark))
+    replace_workspace_styles(history, dark)
     controller = history.history_workspace
     style_action(controller.advanced_button, "blue", dark, filled=False, compact=True)
     apply_metric_theme(history.metrics_widget, dark)

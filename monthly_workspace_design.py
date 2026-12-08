@@ -18,7 +18,7 @@ from workspace_design import (
     DetailResponsive,
     metric_row,
     pill,
-    workspace_styles,
+    replace_workspace_styles,
 )
 from workspace_selection import RowSelectionChecks
 from workspace_accents import (
@@ -128,6 +128,8 @@ class MonthlyWorkspace:
         page.patients.setItemDelegateForColumn(1, self.status_delegate)
         self.batch_status_delegate = StatusBadgeDelegate(page.batches)
         page.batches.setItemDelegateForColumn(4, self.batch_status_delegate)
+        self.saved_status_delegate = StatusBadgeDelegate(page.saved_batches)
+        page.saved_batches.setItemDelegateForColumn(6, self.saved_status_delegate)
         page.patients.setColumnWidth(1, 100)
         page.patients.verticalHeader().setDefaultSectionSize(36)
         page.batches.verticalHeader().setDefaultSectionSize(36)
@@ -219,7 +221,7 @@ class MonthlyWorkspace:
 
 def apply_monthly_design_theme(page, dark):
     page._monthly_design_dark = bool(dark)
-    page.setStyleSheet(page.styleSheet() + workspace_styles(dark))
+    replace_workspace_styles(page, dark)
     controller = page.monthly_workspace
     apply_metric_theme(controller.metrics, dark)
     for key, button in controller.buttons.items():
@@ -244,6 +246,7 @@ def apply_monthly_design_theme(page, dark):
     for table, delegate in (
         (page.patients, controller.status_delegate),
         (page.batches, controller.batch_status_delegate),
+        (page.saved_batches, controller.saved_status_delegate),
     ):
         table.setStyleSheet(table_styles(dark))
         delegate.dark = bool(dark)
