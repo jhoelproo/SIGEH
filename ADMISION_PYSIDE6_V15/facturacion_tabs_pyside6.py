@@ -13850,15 +13850,15 @@ class App:
         tree.pack(fill="both", expand=True, pady=(0, 10))
 
         cols_def = [
-            ("id", "ID", 60, "center"),
+            ("id", "ID", 50, "center"),
             ("fecha", "Fecha", 90, "center"),
-            ("hora", "Hora", 90, "center"),
-            ("nombre", "Nombre", 250, "w"),
-            ("hoja", "Especialidad", 120, "center"),
-            ("ars", "Seguro", 160, "center"),
-            ("nss", "NSS", 125, "center"),
-            ("cedula", "Cédula", 125, "center"),
-            ("tipo", "Tipo", 100, "center"),
+            ("hora", "Hora", 80, "center"),
+            ("nombre", "Nombre", 330, "w"),
+            ("hoja", "Especialidad", 110, "center"),
+            ("ars", "Seguro", 120, "center"),
+            ("nss", "NSS", 110, "center"),
+            ("cedula", "Cédula", 115, "center"),
+            ("tipo", "Tipo", 110, "center"),
         ]
         for c, title, w, anchor in cols_def:
             tree.heading(c, text=title)
@@ -14163,14 +14163,16 @@ class App:
 
         frm_btn = tb.Frame(cont, padding=(12, 10), style="Card.TFrame")
         frm_btn.pack(side="bottom", fill="x", pady=(8, 0))
+        btn_reenviar_gineco = None
 
         tb.Button(frm_btn, text="📄  Abrir hoja", bootstyle=SUCCESS, command=lambda: self.ver_pdf_seleccionado(tree)).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_EDIT_RECORDS):
             tb.Button(frm_btn, text="🖉  Editar atención", bootstyle=SECONDARY, command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar)).pack(side="left", padx=4, ipady=4)
-            tb.Button(
+            btn_reenviar_gineco = tb.Button(
                 frm_btn, text="Reenviar a Ginecología", bootstyle=SECONDARY,
                 command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
-            ).pack(side="left", padx=4, ipady=4)
+            )
+            btn_reenviar_gineco.pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_VOID_RECORDS):
             tb.Button(frm_btn, text="Anular seleccionado", bootstyle=DANGER, command=lambda: self.eliminar_atencion_seleccionada(tree, reordenar_ids=True, refrescar_callback=buscar)).pack(side="left", padx=4, ipady=4)
         tb.Button(frm_btn, text="🛡  Historial sin seguros", bootstyle=WARNING, command=self.abrir_historial_sin_seguros).pack(side="left", padx=4, ipady=4)
@@ -14297,10 +14299,22 @@ class App:
 
         if self._puede(CAP_EDIT_RECORDS):
             menu_historial.add_command(label="🖉 Editar atención", command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar))
-            menu_historial.add_command(
+            accion_reenviar_gineco = menu_historial.add_command(
                 label="Reenviar a Ginecología",
                 command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
             )
+        else:
+            accion_reenviar_gineco = None
+
+        def _ajustar_reenvio_gineco(*_args):
+            # Only gynecology attentions can be resent to Ginecología.
+            visible = self._atencion_es_ginecologia(tree, billing_rows)
+            for control in (btn_reenviar_gineco, accion_reenviar_gineco):
+                if control is not None:
+                    control.setVisible(visible)
+
+        tree.bind("<<TreeviewSelect>>", _ajustar_reenvio_gineco, add="+")
+        _ajustar_reenvio_gineco()
         if self._puede(CAP_EDIT_PATIENT):
             menu_historial.add_command(label="⚙ Editar datos del paciente", command=_editar_paciente_desde_historial)
         if self._puede(CAP_EDIT_RECORDS) or self._puede(CAP_EDIT_PATIENT):
@@ -14311,10 +14325,24 @@ class App:
 
         def _mostrar_menu_historial(event):
             if _seleccionar_fila_click_derecho(event):
+                _ajustar_reenvio_gineco()
                 menu_historial.tk_popup(event.x_root, event.y_root)
 
         tree.bind("<Button-3>", _mostrar_menu_historial)
         tree.bind("<Double-1>", lambda e: self.ver_pdf_seleccionado(tree))
+
+    @staticmethod
+    def _atencion_es_ginecologia(tree, rows=None):
+        selected = tree.selection()
+        if not selected:
+            return False
+        row = (rows or {}).get(selected[0])
+        if row is not None:
+            hoja = row.get("hoja")
+        else:
+            values = tree.item(selected[0], "values")
+            hoja = values[4] if len(values) > 4 else ""
+        return str(hoja or "").strip().upper() == "GINECOLOGIA"
 
     def reenviar_ginecologia_seleccionada(self, tree, rows=None):
         if not self._exigir_permiso(CAP_EDIT_RECORDS, "reenviar a Ginecología"):
@@ -14323,6 +14351,12 @@ class App:
         row = (rows or {}).get(selected[0]) if selected else None
         if not selected or (rows is not None and row is None):
             self._mostrar_dialogo_modal_unico("Ginecología", "Seleccione una atención.")
+            return
+        if not self._atencion_es_ginecologia(tree, rows):
+            self._mostrar_dialogo_modal_unico(
+                "Ginecología",
+                "Solo las atenciones de Ginecología se pueden reenviar a Ginecología.",
+            )
             return
         identity = int(row["id"] if row is not None else tree.item(selected[0], "values")[0])
         global_id = str((row or {}).get("global_attention_id") or "")
@@ -14731,6 +14765,109 @@ class App:
         win.bind("<Escape>", lambda e: win.destroy())
     # ────────────────────────────────────────────────────────────────────────
 
+    def _autocompletar_editor_atencion(self, campos, kind, original, estado, *, parent=None):
+        """Fill the attention editor from the patient a newly typed document belongs to."""
+        widget = campos["Cédula"] if kind == "CEDULA" else campos["NSS"]
+        value = re.sub(r"\D", "", widget.get() or "")
+        valid = (
+            len(value) == 11 and not is_all_zeros(value)
+            if kind == "CEDULA"
+            else is_valid_nss_key(value)
+        )
+        token = (kind, value)
+        if not valid or value == re.sub(r"\D", "", str(original or "")):
+            return None
+        if token == estado.get("ultimo"):
+            return None
+        estado["ultimo"] = token
+        try:
+            patient = (
+                self.db.buscar_paciente(value)
+                if kind == "CEDULA"
+                else self.db.buscar_por_nss(value)
+            )
+        except sqlite3.OperationalError:
+            patient = None
+        if patient:
+            self._aplicar_paciente_editor(campos, patient, kind, parent=parent)
+            return patient
+        runtime = getattr(self.db, "_runtime", None)
+        if runtime is None or bool(getattr(runtime, "offline", False)):
+            return None
+
+        def worker():
+            try:
+                result = runtime.verify_patient_with_cloud(
+                    cedula=value if kind == "CEDULA" else "",
+                    nss=value if kind == "NSS" else "",
+                    timeout_ms=1500,
+                )
+            except Exception as exc:
+                APP_LOG.warning(
+                    "ATTENTION_EDITOR_PATIENT_LOOKUP_FAILED kind=%s error=%s",
+                    kind, type(exc).__name__,
+                )
+                return
+
+            def finish():
+                try:
+                    current = re.sub(r"\D", "", widget.get() or "")
+                except Exception:
+                    return  # The editor was closed meanwhile.
+                if result and current == value:
+                    self._aplicar_paciente_editor(campos, result, kind, parent=parent)
+
+            try:
+                (parent or self.root).after(0, finish)
+            except tk.TclError:
+                pass
+
+        threading.Thread(
+            target=worker, daemon=True, name=f"attention-editor-{kind.lower()}"
+        ).start()
+        return None
+
+    def _aplicar_paciente_editor(self, campos, patient, kind, *, parent=None):
+        """Use the stored patient's data; known values only, nothing is erased."""
+        data = self._patient_mapping(patient)
+        nombre = " ".join(str(data.get("nombre") or "").upper().split())
+        if not nombre:
+            return False
+        actual = " ".join(str(campos["Nombre"].get() or "").upper().split())
+        if actual and actual != nombre:
+            documento = "cédula" if kind == "CEDULA" else "NSS"
+            if not messagebox.askyesno(
+                "Paciente encontrado",
+                f"Esta {documento} pertenece a {nombre}.\n\n"
+                "¿Usar los datos de ese paciente en esta atención?",
+                parent=parent,
+            ):
+                return False
+        nss = str(data.get("nss") or "").strip().upper()
+        valores = {
+            "Nombre": nombre,
+            "Teléfono": data.get("telefono"),
+            "Dirección": data.get("direccion"),
+            "Nacionalidad": data.get("nacionalidad"),
+            "Aseguradora (ARS)": (
+                seguro_para_mostrar(normalizar_seguro(data.get("ars"), nss))
+                if data.get("ars")
+                else ""
+            ),
+            "NSS" if kind == "CEDULA" else "Cédula": (
+                nss if kind == "CEDULA" else data.get("cedula")
+            ),
+        }
+        for label, value in valores.items():
+            value = str(value or "").strip()
+            if value:
+                campos[label].delete(0, tk.END)
+                campos[label].insert(0, value)
+        sexo = normalize_patient_sex(data.get("sexo") or data.get("sex"))
+        if sexo:
+            campos["Sexo"].set(sexo)
+        return True
+
     def _abrir_editor_atencion_desde_tree(self, tree, on_saved=None):
         if not self._exigir_permiso(CAP_EDIT_RECORDS, "modificar una atención registrada"):
             return
@@ -14775,8 +14912,10 @@ class App:
 
         form = tb.Frame(cont, padding=12, style="Card.TFrame")
         form.pack(fill="both", expand=True)
-        form.columnconfigure(1, weight=1)
-        form.columnconfigure(3, weight=1)
+        # The fields live in columns 0 and 2; give them the spare width so a
+        # long name is shown whole.
+        form.columnconfigure(0, weight=1)
+        form.columnconfigure(2, weight=1)
 
         campos = {}
         campos_def = [
@@ -14845,8 +14984,27 @@ class App:
             ent.grid(row=row * 2 + 1, column=col, sticky="ew", padx=6, pady=(0, 6), ipady=3)
             campos[label] = ent
 
+        busqueda_documento = {"ultimo": None}
+
+        def _autocompletar(kind):
+            return self._autocompletar_editor_atencion(
+                campos,
+                kind,
+                at.get("cedula" if kind == "CEDULA" else "nss", ""),
+                busqueda_documento,
+                parent=win,
+            )
+
         try:
-            campos["Cédula"].bind("<KeyRelease>", lambda e: self.limitar_caracteres(campos["Cédula"], 11))
+            campos["Cédula"].bind(
+                "<KeyRelease>",
+                lambda e: (
+                    self.limitar_caracteres(campos["Cédula"], 11),
+                    _autocompletar("CEDULA"),
+                ),
+            )
+            campos["Cédula"].bind("<FocusOut>", lambda e: _autocompletar("CEDULA"))
+            campos["NSS"].bind("<FocusOut>", lambda e: _autocompletar("NSS"))
             campos["Teléfono"].bind("<KeyRelease>", lambda e: self.limitar_caracteres(campos["Teléfono"], 10))
         except Exception:
             pass
