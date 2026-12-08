@@ -25479,6 +25479,9 @@ class MonthlyBatchWorker(QThread):
 class MonthlyBillingListsPage(QWidget):
     """Estación de preparación y emisión de expedientes mensuales por ARS."""
 
+    # Emitted from MonthlyBatchWorker; Qt queues it to the loading label.
+    correction_progress = Signal(str)
+
     def __init__(self, current_user: dict, parent=None):
         super().__init__(parent)
         self.current_user = current_user
@@ -26259,6 +26262,7 @@ class MonthlyBillingListsPage(QWidget):
         self.patients_loading_label = QLabel("Cargando pacientes…")
         self.patients_loading_label.setObjectName("MonthlyLoadingLabel")
         self.patients_loading_label.setVisible(False)
+        self.correction_progress.connect(self.patients_loading_label.setText)
         layout.addWidget(self.patients_loading_label)
 
         self.patients = QTableWidget(0, 10)
@@ -26409,6 +26413,7 @@ class MonthlyBillingListsPage(QWidget):
             action = menu.addAction(button.text())
             action.setEnabled(button.isEnabled())
             action.triggered.connect(button.click)
+        self._add_document_type_menu(menu)
         menu.addSeparator()
         select_all = menu.addAction("Seleccionar todos los visibles")
         select_all.setEnabled(
@@ -26425,6 +26430,33 @@ class MonthlyBillingListsPage(QWidget):
         remove.setEnabled(self.remove_receipt_button.isEnabled())
         remove.triggered.connect(self.remove_receipt_button.click)
         return menu
+
+    def _add_document_type_menu(self, menu):
+        from monthly_receipt_fields import document_type_key, list_document_options
+
+        selected = self._selected_receipts()
+        submenu = menu.addMenu(f"Cambiar tipo de identificación ({len(selected)})")
+        submenu.setObjectName("MonthlyDocumentTypeMenu")
+        submenu.setToolTipsVisible(True)
+        submenu.setEnabled(
+            bool(selected)
+            and self._is_current_batch_editable()
+            and not self._patients_loading
+            and user_has_permission(self.current_user, PERMISSION_MANAGE_BILLING_LISTS)
+        )
+        kinds = {
+            document_type_key(receipt.get("document_type_snapshot") or "NSS")
+            for receipt in selected
+            if receipt.get("recibo_id")
+        }
+        for kind in list_document_options((self.current_batch or {}).get("ars")):
+            action = submenu.addAction(kind)
+            # A type every selected receipt already has is nothing to change.
+            action.setEnabled(kinds != {document_type_key(kind)})
+            action.triggered.connect(
+                lambda _checked=False, kind=kind: self.change_selected_document_type(kind)
+            )
+        return submenu
 
     def _show_patients_context_menu(self, position):
         index = self.patients.indexAt(position)
@@ -27184,22 +27216,149 @@ class MonthlyBillingListsPage(QWidget):
         dialog = MonthlyReceiptEditorDialog(receipt, self)
         if dialog.exec() != QDialog.Accepted:
             return
+        values = dialog.values()
+        self._run_receipt_corrections(
+            [receipt],
+            lambda _receipt: values,
+            busy_text="Guardando corrección…",
+            title="Corregir datos",
+            saved_text=lambda count: "Corrección guardada en el expediente",
+        )
+
+    def change_selected_document_type(self, kind):
+        """Change only the identification type of every selected patient."""
+        from monthly_document_type_bulk import (
+            document_type_correction_values,
+            receipts_needing_document_type,
+        )
+
+        if not self._is_current_batch_editable() or self._patients_loading:
+            return
+        selected = self._selected_receipts()
+        receipts = receipts_needing_document_type(selected, kind)
+        if not receipts:
+            FloatingToast(
+                f"Los seleccionados ya usan {kind} o están POR REVISAR", self
+            ).show()
+            return
+        skipped = len(selected) - len(receipts)
+        note = (
+            f"\n\n{skipped} seleccionado(s) se omitirán: ya usan {kind} "
+            "o todavía no tienen recibo."
+            if skipped
+            else ""
+        )
+        answer = QMessageBox.question(
+            self,
+            "Cambiar tipo de identificación",
+            f"Se cambiará el tipo de identificación a {kind} en "
+            f"{len(receipts)} paciente(s).\n\nEl número no cambia; solo cambia "
+            "cómo se identifica en el listado. La corrección queda registrada "
+            f"en cada recibo.{note}\n\n¿Deseas continuar?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._run_receipt_corrections(
+            receipts,
+            lambda receipt: document_type_correction_values(receipt, kind),
+            busy_text=f"Cambiando a {kind}…",
+            title="Cambiar tipo de identificación",
+            saved_text=lambda count: f"{count} paciente(s) ahora usan {kind}",
+        )
+
+    def _run_receipt_corrections(
+        self, receipts, values_for, *, busy_text, title, saved_text
+    ):
+        """Save corrections and reload the batch without freezing the window."""
+        from monthly_document_type_bulk import failure_report, save_corrections
+
         try:
+            date_from, date_to = self._candidate_date_bounds()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Filtro de fechas", str(exc))
+            return
+        batch_id = int(self.current_batch_id)
+        user = self.current_user
+        view = self._patient_view_state()
+        self._batch_load_token += 1
+        token = self._batch_load_token
+        self._set_patients_loading(True, busy_text)
+        many = len(receipts) > 1
+
+        def update(receipt_id, **values):
             update_monthly_batch_receipt_export_data(
-                self.current_batch_id,
-                int(receipt["recibo_id"]),
-                user=self.current_user,
-                **dialog.values(),
+                batch_id, receipt_id, user=user, **values
             )
+
+        def progress(position, total):
+            if many:
+                self.correction_progress.emit(f"{busy_text} {position} de {total}")
+
+        def operation():
+            saved, failures = save_corrections(receipts, values_for, update, progress)
+            workspace = load_monthly_batch_workspace(
+                batch_id, date_from=date_from, date_to=date_to
+            )
+            return saved, failures, workspace
+
+        def completed(result):
+            saved, failures, workspace = result
+            if token == self._batch_load_token and batch_id == self.current_batch_id:
+                self._apply_batch_workspace(workspace)
+                self._restore_patient_view(view)
+            if saved:
+                refresh_admission = getattr(
+                    self.window(), "_refresh_admission_billing_views", None
+                )
+                if callable(refresh_admission):
+                    refresh_admission()
+                FloatingToast(saved_text(len(saved)), self).show()
+            if failures:
+                heading = (
+                    f"No se pudo corregir {len(failures)} de {len(receipts)} "
+                    "paciente(s):\n\n"
+                    if many
+                    else ""
+                )
+                QMessageBox.critical(
+                    self,
+                    title,
+                    heading + (failure_report(failures) if many else failures[0][1]),
+                )
+
+        def failed(message):
+            if token == self._batch_load_token:
+                self._set_patients_loading(False)
+            QMessageBox.critical(self, title, message)
+            # Receipts saved before the error are already in the database.
             self.load_selected_batch()
-            refresh_admission = getattr(
-                self.window(), "_refresh_admission_billing_views", None
-            )
-            if callable(refresh_admission):
-                refresh_admission()
-            FloatingToast("Corrección guardada en el expediente", self).show()
-        except Exception as exc:
-            QMessageBox.critical(self, "Corregir datos", str(exc))
+
+        self._start_monthly_worker(operation, completed, failed)
+
+    def _patient_view_state(self):
+        keys = {
+            self.patients.item(index.row(), 0).text()
+            for index in self.patients.selectionModel().selectedRows()
+            if self.patients.item(index.row(), 0) is not None
+        }
+        return keys, self.patients.verticalScrollBar().value()
+
+    def _restore_patient_view(self, view):
+        """Keep the user's place in a long list after a correction reloads it."""
+        keys, scroll = view
+        selection = self.patients.selectionModel()
+        flags = (
+            QItemSelectionModel.SelectionFlag.Select
+            | QItemSelectionModel.SelectionFlag.Rows
+        )
+        self.patients.clearSelection()
+        for row in range(self.patients.rowCount()):
+            item = self.patients.item(row, 0)
+            if item is not None and item.text() in keys:
+                selection.select(self.patients.model().index(row, 0), flags)
+        self.patients.verticalScrollBar().setValue(scroll)
 
     def remove_selected_receipt(self):
         receipts = self._selected_receipts()
