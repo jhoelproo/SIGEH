@@ -3566,6 +3566,16 @@ def db_init():
 
 
 _BOOTSTRAP_REQUIRED_SCHEMA = {
+    # Patient lookups and attention sync read these columns on every station.
+    "admission_patient_directory": {
+        "global_patient_id",
+        "cedula_normalized",
+        "nss_normalized",
+        "server_revision",
+        "birth_date",
+        "sex",
+    },
+    "admission_patient_directory_backfills": {"name"},
     "receipt_self_pay": {
         "receipt_id",
         "coverage",
@@ -3746,6 +3756,42 @@ def _read_database_schema_state(con) -> tuple[bool, bool, list[str]]:
     return bool(marker), compatible, missing
 
 
+def _install_patient_directory_columns(con):
+    """Add the directory columns newer stations read, without the full migration."""
+    from patient_directory import (
+        POSTGRES_PATIENT_DIRECTORY_SCHEMA,
+        repair_patient_directory_sex,
+    )
+
+    con.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        ("admission-patient-directory-columns-v1",),
+    )
+    execute_script = getattr(con, "executescript", None)
+    if callable(execute_script):
+        execute_script(POSTGRES_PATIENT_DIRECTORY_SCHEMA)
+    else:
+        for statement in POSTGRES_PATIENT_DIRECTORY_SCHEMA.split(";"):
+            if statement.strip():
+                con.execute(statement)
+    repair_patient_directory_sex(con)
+
+
+def _repair_patient_directory_sex_once():
+    """Run the one-time sex fill a skipped migration never ran; never blocks startup."""
+    from patient_directory import repair_patient_directory_sex
+
+    try:
+        with db_connect() as con:
+            repair_patient_directory_sex(con)
+    except Exception as exc:
+        write_main_app_log(
+            "PATIENT_DIRECTORY_SEX_REPAIR_SKIPPED",
+            stage="DB_MIGRATION_CHECK",
+            details=type(exc).__name__,
+        )
+
+
 def _complete_database_schema_preparation(status):
     from client_security import ensure_schema as ensure_client_security_schema
     from diagnosis_recommendation_schema import ensure_schema
@@ -3754,6 +3800,7 @@ def _complete_database_schema_preparation(status):
         ensure_schema(con)
     with db_connect() as con:
         ensure_client_security_schema(con)
+    _repair_patient_directory_sex_once()
     return status
 
 
@@ -3824,6 +3871,11 @@ def prepare_database_schema() -> str:
             "table:billing_closure_dispatch_policy",
         }
         quantitative_closure_tables = {"table:billing_reporting_policy", "table:billing_close_snapshots"}
+        patient_directory_columns = {
+            "column:admission_patient_directory.birth_date",
+            "column:admission_patient_directory.sex",
+            "table:admission_patient_directory_backfills",
+        }
         if missing and set(missing).issubset({"table:receipt_self_pay", "column:receipt_self_pay.paid_at"}):
             from self_pay_billing import install_schema as install_self_pay_schema
             from billing_close_store import install_close_snapshot_schema
@@ -3844,6 +3896,9 @@ def prepare_database_schema() -> str:
                 from billing_closure_categories import install_closure_categories
 
                 install_closure_categories(con)
+        elif missing and set(missing).issubset(patient_directory_columns):
+            with db_connect() as con:
+                _install_patient_directory_columns(con)
         elif missing and set(missing).issubset(operational_snapshot_columns):
             with db_connect() as con:
                 if "column:admission_operational_sessions.operational_revision" in missing:
