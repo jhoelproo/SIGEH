@@ -7370,6 +7370,9 @@ class AdmissionDocumentResolver:
             "Embarazada": bool(payload.get("pregnant") or payload.get("embarazada")),
             "Edad_num": int(age) if age not in (None, "") else None,
             "Unidad": payload.get("age_unit") or payload.get("unidad") or "Años",
+            "FechaNacimiento": payload.get("birth_date")
+            or payload.get("fecha_nacimiento")
+            or "",
             "Cédula": payload.get("cedula") or projection.get("cedula_snapshot") or "",
             "Teléfono": payload.get("phone") or payload.get("telefono") or "",
             "Dirección": payload.get("address") or payload.get("direccion") or "",

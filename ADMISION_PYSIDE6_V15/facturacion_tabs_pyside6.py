@@ -5569,6 +5569,10 @@ def crear_pdf_temporal(hoja, datos, mostrar_error=True):
             draw_text_auto(c, 63, 579, f"{d['Nombre']}", base_size=12, max_len=32, min_size=8)
             c.drawString(53, 560, f"{d['Sexo']}")
             c.drawString(135, 560, f"{d['Edad']}")
+            # Only the General sheet has a "Fecha de Nacimiento" line.
+            nacimiento = display_birth_date(d.get("FechaNacimiento"))
+            if nacimiento:
+                c.drawString(298, 560, nacimiento)
             
             draw_text_auto(c, 83, 542, f"{d['ARS_DISPLAY']}", base_size=12, max_len=20, min_size=8)
             
@@ -14411,6 +14415,9 @@ class App:
             "Sexo": atencion.get("sexo", "") or "Femenino",
             "Edad_num": atencion.get("edad_num"),
             "Unidad": atencion.get("unidad", "Años"),
+            "FechaNacimiento": atencion.get("fecha_nacimiento")
+            or atencion.get("birth_date")
+            or "",
             "Cédula": atencion.get("cedula", ""),
             "Teléfono": atencion.get("telefono", "") or "",
             "Dirección": atencion.get("direccion", ""),
