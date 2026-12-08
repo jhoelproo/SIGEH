@@ -256,6 +256,13 @@ class MonthlyWorkspace:
         for tabs in (page.section_tabs, page.steps):
             tabs.tabBar().setExpanding(False)
         page.section_tabs.setIconSize(QSize(18, 18))
+        sync = page.candidate_date_filter.currentData() == "CUSTOM"
+        for widget in (
+            page.candidate_date_from,
+            page.candidate_date_separator,
+            page.candidate_date_to,
+        ):
+            widget.setVisible(sync)
         self._group_configuration()
 
     def _group_configuration(self):
@@ -277,13 +284,6 @@ class MonthlyWorkspace:
         grid.addWidget(totals, 1, 0)
         grid.addWidget(ars, 0, 1, 2, 1)
         grid.addWidget(institution, 2, 0, 1, 2)
-        sync = page.candidate_date_filter.currentData() == "CUSTOM"
-        for widget in (
-            page.candidate_date_from,
-            page.candidate_date_separator,
-            page.candidate_date_to,
-        ):
-            widget.setVisible(sync)
 
     def _compact_header(self):
         page = self.page
