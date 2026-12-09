@@ -62,6 +62,27 @@ CREATE TABLE ars(id INT,nombre TEXT,billing_enabled BOOLEAN);
 """
 
 
+def _grant_current_user(folder):
+    """Let initdb and postgres, which drop admin rights, use this folder.
+
+    Run elevated (GitHub's Windows runner), Python creates folders owned by
+    the Administrators group. initdb and postgres run with that group
+    disabled, cannot see the folder and fail with "could not create
+    directory ...: File exists". Granting the user itself avoids that; for a
+    normal user it changes nothing.
+    """
+    if os.name != "nt":
+        return
+    import getpass
+
+    subprocess.run(
+        ["icacls", str(folder), "/grant", f"{getpass.getuser()}:(OI)(CI)F"],
+        check=True,
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
 def _run_logged(command, log_path, flags, *, extra_log=None):
     """Run a PostgreSQL tool; on failure put its own output in the error.
 
@@ -100,6 +121,7 @@ def server(tmp_path_factory):
             "Disposable PostgreSQL binaries unavailable; no production fallback"
         )
     root = tmp_path_factory.mktemp("billing-consistency-pg")
+    _grant_current_user(root)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
