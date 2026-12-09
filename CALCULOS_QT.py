@@ -642,8 +642,6 @@ BATCH_STATUSES = (
 BATCH_EDITABLE_STATUSES = {BATCH_PENDING, BATCH_DRAFT}
 BATCH_SENT_STATUSES = {BATCH_SENT, BATCH_CLOSED}
 MONTHLY_ARS_EXCLUDED_NORMALIZED = {"senasa subsidiado"}
-TRANSITIONAL_ARS_LOAD_START = "2026-07-01"
-TRANSITIONAL_ARS_LOAD_END = "2026-07-31"
 
 # Este módulo factura únicamente ARS privadas. La clave elimina espacios,
 # mayúsculas y variantes de escritura para que un valor antiguo no pueda
@@ -24892,11 +24890,35 @@ class MonthlyReceiptEditorDialog(QDialog):
 
     def _install_service_date(self):
         initial_date = QDate.fromString(self._original_service_date[:10], "yyyy-MM-dd")
+        self._service_date_readable = initial_date.isValid()
+        self._service_date_touched = False
         self.service_date = QDateEdit(
             initial_date if initial_date.isValid() else QDate.currentDate()
         )
         self.service_date.setCalendarPopup(True)
         self.service_date.setDisplayFormat("dd-MM-yyyy")
+        if not self._service_date_readable:
+            # The picker needs some date; today must not be saved by accident.
+            self.service_date.setToolTip(
+                "La fecha guardada no se puede leer"
+                f" («{self._original_service_date or 'vacía'}»). Se conserva tal"
+                " cual salvo que elijas otra fecha aquí."
+            )
+        self.service_date.dateChanged.connect(self._mark_service_date_touched)
+
+    def _mark_service_date_touched(self, _date=None):
+        self._service_date_touched = True
+
+    def _service_date_values(self):
+        if self._service_date_readable:
+            return {
+                "service_date": self.service_date.date().toString("yyyy-MM-dd"),
+                "expected_service_date": self._original_service_date or None,
+            }
+        if not self._service_date_touched:
+            return {}
+        # An unreadable stored date cannot be compared; the chosen date wins.
+        return {"service_date": self.service_date.date().toString("yyyy-MM-dd")}
 
     @staticmethod
     def _add_correction_control(form, row, column, caption, control):
@@ -24913,8 +24935,7 @@ class MonthlyReceiptEditorDialog(QDialog):
             "specialty": self._normalize_specialty(self.specialty.currentText()),
             "patient_name": self.patient_name.text().strip(),
             "expected_patient_name": self._original_patient_name,
-            "service_date": self.service_date.date().toString("yyyy-MM-dd"),
-            "expected_service_date": self._original_service_date or None,
+            **self._service_date_values(),
             # Unchanged text keeps the stored diagnosis exactly as it is.
             **(
                 {
@@ -26237,8 +26258,10 @@ class MonthlyBillingListsPage(QWidget):
         self.candidate_date_filter.addItem("Últimos 90 días", 90)
         self.candidate_date_filter.addItem("Rango personalizado", "CUSTOM")
         self.candidate_date_filter.setCurrentIndex(5)
-        self.candidate_date_from = QDateEdit(QDate(2026, 7, 1))
-        self.candidate_date_to = QDateEdit(QDate(2026, 7, 31))
+        # Until a batch opens, the current month; each batch then uses its own.
+        month_start = QDate.currentDate().addDays(1 - QDate.currentDate().day())
+        self.candidate_date_from = QDateEdit(month_start)
+        self.candidate_date_to = QDateEdit(month_start.addMonths(1).addDays(-1))
         for date_edit in (self.candidate_date_from, self.candidate_date_to):
             date_edit.setCalendarPopup(True)
             date_edit.setDisplayFormat("dd-MM-yyyy")
@@ -26536,6 +26559,10 @@ class MonthlyBillingListsPage(QWidget):
         return page
 
     def _apply_batches(self, rows, select_id=None):
+        self._batch_periods = {
+            int(data["id"]): (int(data["period_year"]), int(data["period_month"]))
+            for data in rows
+        }
         self._fill_saved_batches(rows)
         self.batches.blockSignals(True)
         self.batches.setRowCount(0)
@@ -26832,13 +26859,10 @@ class MonthlyBillingListsPage(QWidget):
             if start > end:
                 raise ValueError("La fecha inicial no puede ser posterior a la final.")
             bounds = (start.toString("yyyy-MM-dd"), end.toString("yyyy-MM-dd"))
-            if bounds == (TRANSITIONAL_ARS_LOAD_START, TRANSITIONAL_ARS_LOAD_END):
-                label = "Carga transitoria julio 2026: 01-07-2026 a 31-07-2026."
-            else:
-                label = (
-                    f"Filtro activo: {start.toString('dd-MM-yyyy')} a "
-                    f"{end.toString('dd-MM-yyyy')}."
-                )
+            label = (
+                f"Filtro activo: {start.toString('dd-MM-yyyy')} a "
+                f"{end.toString('dd-MM-yyyy')}."
+            )
         else:
             days = int(mode)
             start = today.addDays(-(days - 1))
@@ -26857,6 +26881,37 @@ class MonthlyBillingListsPage(QWidget):
         except ValueError as exc:
             self.candidate_date_label.setText(str(exc))
             return
+
+    def _set_candidate_range_to_batch_month(self, batch_id):
+        """Opening a batch shows the receipts of its month; reloads keep the
+        range the user chose by hand."""
+        self._candidate_range_batch_id = batch_id
+        period = getattr(self, "_batch_periods", {}).get(int(batch_id))
+        if not period:
+            return
+        start = QDate(period[0], period[1], 1)
+        controls = (
+            self.candidate_date_filter,
+            self.candidate_date_from,
+            self.candidate_date_to,
+        )
+        for control in controls:
+            control.blockSignals(True)
+        try:
+            self.candidate_date_filter.setCurrentIndex(
+                self.candidate_date_filter.findData("CUSTOM")
+            )
+            self.candidate_date_from.setDate(start)
+            self.candidate_date_to.setDate(start.addMonths(1).addDays(-1))
+        finally:
+            for control in controls:
+                control.blockSignals(False)
+        for control in (
+            self.candidate_date_from,
+            self.candidate_date_separator,
+            self.candidate_date_to,
+        ):
+            control.setVisible(True)
 
     def _candidate_custom_date_changed(self, _date=None):
         if self.candidate_date_filter.currentData() == "CUSTOM":
@@ -27036,6 +27091,8 @@ class MonthlyBillingListsPage(QWidget):
             self._reset_configuration_form()
             return
         batch_id = int(self.batches.item(row, 0).text())
+        if batch_id != getattr(self, "_candidate_range_batch_id", None):
+            self._set_candidate_range_to_batch_month(batch_id)
         self.current_batch_id = batch_id
         self.current_batch = None
         self.current_receipts = []

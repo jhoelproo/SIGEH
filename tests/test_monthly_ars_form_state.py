@@ -426,7 +426,12 @@ class MonthlyArsFormStateTests(unittest.TestCase):
             self.page._candidate_date_bounds(),
             ("2026-07-01", "2026-07-31"),
         )
-        self.assertIn("Carga transitoria julio 2026", self.page.candidate_date_label.text())
+        # The range is the month of the open batch (July 2026 in this
+        # fixture); the fixed "Carga transitoria julio 2026" label is gone.
+        self.assertEqual(
+            self.page.candidate_date_label.text(),
+            "Filtro activo: 01-07-2026 a 31-07-2026.",
+        )
         for date_edit in (
             self.page.candidate_date_from,
             self.page.candidate_date_to,
