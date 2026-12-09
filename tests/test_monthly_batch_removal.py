@@ -174,7 +174,14 @@ class MonthlyBatchRemovalPostgresTests(unittest.TestCase):
             "postgresql://preview_admin@127.0.0.1:55432/postgres",
         )
         cls.database_name = "ars_removal_qa_" + uuid.uuid4().hex[:12]
-        cls.admin = psycopg2.connect(cls.admin_url)
+        try:
+            cls.admin = psycopg2.connect(cls.admin_url, connect_timeout=3)
+        except psycopg2.OperationalError as exc:
+            # Only a disposable QA server is used; without one, skip loudly.
+            raise unittest.SkipTest(
+                "QA PostgreSQL unavailable (set HOSPITAL_E2E_ADMIN_URL): "
+                + str(exc).strip().splitlines()[0]
+            )
         cls.admin.autocommit = True
         with cls.admin.cursor() as cursor:
             cursor.execute(f'CREATE DATABASE "{cls.database_name}"')
