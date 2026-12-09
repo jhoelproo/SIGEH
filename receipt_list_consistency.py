@@ -129,7 +129,7 @@ def lock_receipt(connection, receipt_id):
                   admission_cedula_snapshot,specialty_snapshot,verification_bypassed,
                   admission_atencion_id,estado_documento,review_status,review_reason,
                   fecha,username,admission_global_attention_id,admission_source_instance_id,
-                  insurance_document_type,insurance_document_number
+                  insurance_document_type,insurance_document_number,dx
            FROM recibos WHERE id=%s AND COALESCE(is_deleted,0)=0 FOR UPDATE""",
         (int(receipt_id),),
     ).fetchone()
@@ -241,13 +241,14 @@ def write_receipt_metadata(connection, current, changes, actor, stamp, policy):
             "fecha",
             "insurance_document_type",
             "insurance_document_number",
+            "dx",
         )
     }
     state, review, reason = policy(current, values["numero_autorizacion"])
     connection.execute(
         """UPDATE recibos SET nombre=%s,numero_autorizacion=%s,admission_nss_snapshot=%s,
                admission_cedula_snapshot=%s,specialty_snapshot=%s,
-               fecha=%s,insurance_document_type=%s,insurance_document_number=%s,
+               fecha=%s,insurance_document_type=%s,insurance_document_number=%s,dx=%s,
                autorizacion_at=CASE WHEN numero_autorizacion IS DISTINCT FROM %s
                    THEN %s ELSE autorizacion_at END,
                autorizacion_por=CASE WHEN numero_autorizacion IS DISTINCT FROM %s

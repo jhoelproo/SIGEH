@@ -27,6 +27,7 @@ def form(monkeypatch):
         "nacionalidad": "DOMINICANA",
         "ars": "SIN SEGURO",
         "edad": "30",
+        "nacimiento": "",
     }
     for name, value in fields.items():
         getattr(window, f"entry_{name}").get.return_value = value

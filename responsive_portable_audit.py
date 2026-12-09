@@ -77,12 +77,6 @@ def distribution_record(root: Path) -> dict:
             else ""
         ),
         "portable_env_present": (root / ".env").is_file(),
-        "internal_admission_source_present": (
-            root
-            / "_internal"
-            / "admission_source"
-            / "facturacion_tabs.py"
-        ).is_file(),
     }
 
 
@@ -156,12 +150,6 @@ def source_evidence(source_root: Path) -> dict:
             "screenChanged.connect",
             "save_splitter",
             "restore_splitter",
-        ),
-        "integrated_admission.py": (
-            "def resolve_admission_source",
-            "def _launch_in_process",
-            "def pump_embedded_events",
-            "pid=os.getpid()",
         ),
         "build_app.spec": (
             'ROOT / "CALCULOS_QT.py"',

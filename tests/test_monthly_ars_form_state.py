@@ -20,6 +20,16 @@ class _Toast:
         pass
 
 
+def run_worker_now(operation, succeeded, failed):
+    """Stand-in for MonthlyBatchWorker: same callbacks, no thread."""
+    try:
+        result = operation()
+    except Exception as exc:
+        failed(str(exc))
+        return
+    succeeded(result)
+
+
 class MonthlyArsFormStateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -217,16 +227,27 @@ class MonthlyArsFormStateTests(unittest.TestCase):
 
     def test_edit_single_patient_cancel_success_error_and_unbilled_attention(self):
         self._select_id(1)
-        self._load_test_patients()
+        rows = self._load_test_patients()
         with patch.object(app, "FloatingToast", _Toast):
             self.page.edit_selected_patient()
             self._select_two_patients()
             self.page.edit_selected_patient()
             self.page.patients.selectRow(0)
+            # The save now runs in MonthlyBatchWorker and reloads the batch
+            # there (it used to block the window); run that worker inline.
             with (
                 patch.object(app, "MonthlyReceiptEditorDialog") as editor,
                 patch.object(app, "update_monthly_batch_receipt_export_data") as update,
-                patch.object(self.page, "load_selected_batch") as reload,
+                patch.object(
+                    app,
+                    "load_monthly_batch_workspace",
+                    return_value={
+                        "batch": self._get(1), "receipts": rows, "available": []
+                    },
+                ) as reload,
+                patch.object(
+                    self.page, "_start_monthly_worker", side_effect=run_worker_now
+                ),
                 patch.object(app.QMessageBox, "critical") as error,
             ):
                 editor.return_value.exec.return_value = QDialog.Rejected

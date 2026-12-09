@@ -14,13 +14,22 @@ from urllib.parse import parse_qs, urlparse
 CANONICAL_DATABASE_KEY = "DATABASE_URL"
 INVALID_DATABASE_KEYS = ("DATABASE_URS", "DATABASE_URI", "SUPABASE_DB_URL")
 SEALED_DATABASE_FILE = "database_url.protected"
+# Station-wide copy, outside the install folder and outside OneDrive. Before,
+# every copy belonged to one Windows user or one folder, so another user on the
+# same PC, or a fresh copy of SIGEH, ended in CONFIGURATION_MISSING and needed
+# the repair tool.
+STATION_CONFIG_DIRECTORY = "SIGEH"
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+_CRYPTPROTECT_LOCAL_MACHINE = 0x4
 BUNDLED_DATABASE_FILE = "database_url.bundle"
 _DPAPI_ENTROPY = b"HospitalFacturacion:DatabaseUrl:v1"
 # Set with DATABASE_URL to seal that URL with DPAPI on this station (provisioning).
 SEAL_REQUEST_KEY = "SIGEH_SEAL_DATABASE_URL"
 # Legacy portable bundle (<= 1.3.18). Its key is in the public source, so the
 # bundle only hid the URL; anyone with the file could read it. It is no longer
-# produced. An existing bundle is read once, sealed with DPAPI and removed.
+# produced. An existing bundle is sealed with DPAPI but kept: it is the only
+# copy that works for every Windows user, and deleting it left stations
+# without a connection.
 _BUNDLE_KEY_MATERIAL = b"HospitalFacturacion:PortableDatabaseConfig:v1"
 _BUNDLE_PREFIX = b"HOSPITAL_DB_BUNDLE_V1:"
 _VERSIONED_INSTALL_DIRECTORY = re.compile(
@@ -53,8 +62,13 @@ def read_protected_env(path: Path) -> dict[str, str]:
     return values
 
 
-def _dpapi(value: bytes, *, protect: bool) -> bytes:
-    """Protege o recupera bytes con DPAPI del usuario de Windows actual."""
+def _dpapi(value: bytes, *, protect: bool, machine: bool = False) -> bytes:
+    """Protege o recupera bytes con DPAPI.
+
+    ``machine`` seals for this computer: any Windows user on it can read the
+    value, but it cannot be decrypted on another computer. Unprotecting works
+    for both scopes.
+    """
     if os.name != "nt":
         raise RuntimeError("La configuración protegida requiere Windows.")
 
@@ -75,14 +89,17 @@ def _dpapi(value: bytes, *, protect: bool) -> bytes:
         len(_DPAPI_ENTROPY), ctypes.cast(entropy, ctypes.POINTER(ctypes.c_byte))
     )
     target_blob = _DataBlob()
+    flags = _CRYPTPROTECT_UI_FORBIDDEN
     if protect:
+        if machine:
+            flags |= _CRYPTPROTECT_LOCAL_MACHINE
         success = crypt32.CryptProtectData(
             ctypes.byref(source_blob),
             None,
             ctypes.byref(entropy_blob),
             None,
             None,
-            0,
+            flags,
             ctypes.byref(target_blob),
         )
     else:
@@ -92,7 +109,7 @@ def _dpapi(value: bytes, *, protect: bool) -> bytes:
             ctypes.byref(entropy_blob),
             None,
             None,
-            0,
+            flags,
             ctypes.byref(target_blob),
         )
     if not success:
@@ -103,12 +120,18 @@ def _dpapi(value: bytes, *, protect: bool) -> bytes:
         kernel32.LocalFree(target_blob.pbData)
 
 
-def write_sealed_database_url(path: Path, database_url: str) -> None:
-    """Guarda DATABASE_URL cifrada con DPAPI; nunca la registra ni la imprime."""
+def write_sealed_database_url(
+    path: Path, database_url: str, *, machine: bool = True
+) -> None:
+    """Guarda DATABASE_URL cifrada con DPAPI; nunca la registra ni la imprime.
+
+    Sealed for the computer by default, so every Windows user of the station
+    can read it.
+    """
     value = str(database_url or "").strip()
     if not value:
         raise ValueError("DATABASE_URL está vacía.")
-    sealed = _dpapi(value.encode("utf-8"), protect=True)
+    sealed = _dpapi(value.encode("utf-8"), protect=True, machine=machine)
     payload = base64.b64encode(sealed).decode("ascii")
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="ascii", dir=path.parent, prefix=".database-", delete=False
@@ -209,6 +232,32 @@ def _bundled_config_paths(root: Path) -> tuple[Path, ...]:
     return tuple(paths)
 
 
+def station_database_path(environment: Mapping[str, str]) -> Path | None:
+    """%PROGRAMDATA%/SIGEH/database_url.protected, shared by every station user."""
+    program_data = str(environment.get("PROGRAMDATA") or "").strip()
+    if not program_data:
+        return None
+    return Path(program_data) / STATION_CONFIG_DIRECTORY / SEALED_DATABASE_FILE
+
+
+def remember_station_database_url(
+    environment: Mapping[str, str], database_url: str
+) -> bool:
+    """Keep the station-wide sealed copy current; False if it cannot be written."""
+    target = station_database_path(environment)
+    value = str(database_url or "").strip()
+    if target is None or not value:
+        return False
+    if read_sealed_database_url(target) == value:
+        return True
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_sealed_database_url(target, value, machine=True)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return read_sealed_database_url(target) == value
+
+
 def _resolve_database_url_with_source(
     root: Path,
     environment: Mapping[str, str],
@@ -217,15 +266,25 @@ def _resolve_database_url_with_source(
     if inherited_value:
         return inherited_value, "environment"
 
+    # The bundle goes first, as in 1.3.18: the repair tool installs a bundle,
+    # and a fresh one must win over an older sealed copy (e.g. after a
+    # password rotation).  The sealed copies are kept in step with it.
+    for path in _bundled_config_paths(root):
+        bundled_value = read_bundled_database_url(path)
+        if bundled_value:
+            return bundled_value, "portable_bundle"
+
     for config_root in (root, root / "_internal"):
         sealed_value = read_sealed_database_url(config_root / SEALED_DATABASE_FILE)
         if sealed_value:
             return sealed_value, "dpapi_protected"
 
-    for path in _bundled_config_paths(root):
-        bundled_value = read_bundled_database_url(path)
-        if bundled_value:
-            return bundled_value, "portable_bundle"
+    station_path = station_database_path(environment)
+    if station_path is not None:
+        station_value = read_sealed_database_url(station_path)
+        if station_value:
+            return station_value, "station_protected"
+
     for config_root in (root, root / "_internal"):
         local_value = str(
             read_protected_env(config_root / ".env").get(CANONICAL_DATABASE_KEY) or ""
@@ -316,7 +375,7 @@ def resolve_database_url(
 
 
 def seal_station_database_url(root: Path, database_url: str) -> bool:
-    """Store the URL with DPAPI for this Windows user; False if sealing is unavailable."""
+    """Store the URL with DPAPI for this computer; False if sealing is unavailable."""
     target = Path(root) / SEALED_DATABASE_FILE
     try:
         write_sealed_database_url(target, database_url)
@@ -326,15 +385,16 @@ def seal_station_database_url(root: Path, database_url: str) -> bool:
 
 
 def migrate_bundled_database_url(root: Path, database_url: str) -> bool:
-    """Replace a legacy bundle on disk with a DPAPI-sealed copy of the same URL."""
-    if not seal_station_database_url(root, database_url):
-        return False
-    for config_root in (Path(root), Path(root) / "_internal"):
-        try:
-            (config_root / BUNDLED_DATABASE_FILE).unlink(missing_ok=True)
-        except OSError:
-            pass
-    return True
+    """Add a DPAPI-sealed copy next to a legacy bundle, which is kept.
+
+    Deleting the bundle broke every other Windows user of the station and any
+    copy synchronized to another computer: a DPAPI copy only opens where it
+    was sealed.
+    """
+    target = Path(root) / SEALED_DATABASE_FILE
+    if read_sealed_database_url(target) == str(database_url).strip():
+        return True
+    return seal_station_database_url(root, database_url)
 
 
 def install_database_url_for_child(

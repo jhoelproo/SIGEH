@@ -57,7 +57,7 @@ if SELF_TEST_MODE:
     SELF_TEST_DATA_DIR = tempfile.mkdtemp(prefix="generador_hojas_selftest_")
     os.environ["EMERGENCIAS_DATA_DIR"] = SELF_TEST_DATA_DIR
 
-from emergency_core.backup import BackupManager
+from emergency_core.backup import BackupManager, PendingSyncError
 from emergency_core.db_migrations import LATEST_SCHEMA_VERSION, migrate_database
 from emergency_core.integration_events import (
     build_attention_event_ref,
@@ -83,6 +83,23 @@ from emergency_core.session_context import (
 from emergency_core.single_instance import SingleInstanceGuard
 from primary_transfer_ui import request_primary_transfer
 from gui_blocking_work import run_without_freezing
+from admission_demographics import normalize_patient_sex
+from admission_identity import (
+    get_patient_key,
+    is_all_zeros,
+    is_valid_cedula_key,
+    is_valid_nss_key,
+    nombre_tiene_prefijo_rn,
+    normalizar_nombre_clave,
+    patient_identity_key_from_row,
+)
+from patient_birth_date import (
+    BirthDateError,
+    age_at,
+    display_birth_date,
+    parse_birth_date,
+    stored_birth_date,
+)
 
 # PDF / Excel
 from reportlab.pdfgen import canvas
@@ -969,60 +986,9 @@ def limpiar_nombre_rn_para_db(nombre: str) -> str:
     return patient_autocomplete_name(nombre)
 
 
-def nombre_tiene_prefijo_rn(nombre: str) -> bool:
-    return bool(re.match(r"^\s*RN\s*[-–—:]\s*", str(nombre or ""), flags=re.IGNORECASE))
-
-
-# -------------------------------
-# HELPERS DE VALIDACIÓN
-# -------------------------------
-def is_all_zeros(s: str) -> bool:
-    s = (s or "").strip()
-    return len(s) > 0 and set(s) == {"0"}
-
-
-def is_valid_nss_key(nss: str) -> bool:
-    if not nss:
-        return False
-    nss = nss.strip().upper()
-    if nss in ["N/S", r"N\\S", "NS", "NO", "SIN SEGURO", ""]:
-        return False
-    if not nss.isdigit():
-        return False
-    if is_all_zeros(nss):
-        return False
-    if len(nss) < 3:
-        return False
-    return True
-
-
-def is_valid_cedula_key(cedula: str) -> bool:
-    if not cedula:
-        return False
-    ced = cedula.strip()
-    return ced.isdigit() and len(ced) == 11 and not is_all_zeros(ced)
-
-
-def normalizar_nombre_clave(nombre: str) -> str:
-    return re.sub(r"\s+", " ", str(nombre or "").strip()).upper()
-
-
-def get_patient_key(nss: str, cedula: str):
-    if is_valid_nss_key(nss):
-        return nss.strip().upper()
-    if is_valid_cedula_key(cedula):
-        return cedula.strip()
-    return None
-
-
-def patient_identity_key_from_row(row: dict):
-    nss = (row.get("nss") or "").strip().upper()
-    cedula = (row.get("cedula") or "").strip()
-    if is_valid_nss_key(nss):
-        return ("NSS", nss)
-    if is_valid_cedula_key(cedula):
-        return ("CEDULA", cedula)
-    return ("ROW", row.get("id"))
+# Sexo preseleccionado al registrar un paciente nuevo (ver App.var_sexo).
+# Las reglas de identidad (cédula, NSS, claves) viven en admission_identity.
+DEFAULT_NEW_PATIENT_SEX = "Femenino"
 
 
 def _detectar_campos_invertidos(nss_raw: str, ars_raw: str):
@@ -2278,6 +2244,10 @@ class DatabaseManager:
 
         direccion = (datos.get("Dirección", "") or "").strip()
         nacionalidad = (datos.get("Nacionalidad", "") or "").strip()
+        # Empty keeps the known birth date; a new one corrects it.
+        fecha_nacimiento = stored_birth_date(datos.get("FechaNacimiento"))
+        # The latest attention's sex is the patient's; empty keeps the known one.
+        sexo = normalize_patient_sex(datos.get("Sexo"))
         ars_canonico = normalizar_seguro(datos.get("Aseguradora (ARS)", ""), nss)
         cedula_db = cedula_clean if cedula_valida else None
         nss_db = nss_clean if nss_valido else None
@@ -2299,12 +2269,14 @@ class DatabaseManager:
                     nacionalidad=COALESCE(NULLIF(?,''),nacionalidad),ars=?,
                     nss=?,nss_clean=?,cedula_clean=COALESCE(?,cedula_clean),
                     telefono_clean=COALESCE(?,telefono_clean),provisional=0,
+                    fecha_nacimiento=COALESCE(NULLIF(?,''),fecha_nacimiento),
+                    sexo=COALESCE(NULLIF(?,''),sexo),
                     requiere_revision=0,updated_at=datetime('now','localtime')
                 WHERE id=?
                 """,
                 (
                     nombre,cedula_db,telefono_db,direccion,nacionalidad,ars_canonico,
-                    nss_db,nss_db,cedula_db,telefono_db,patient_id,
+                    nss_db,nss_db,cedula_db,telefono_db,fecha_nacimiento,sexo,patient_id,
                 ),
             )
         else:
@@ -2313,12 +2285,14 @@ class DatabaseManager:
                 """
                 INSERT INTO pacientes(
                     nombre,cedula,telefono,direccion,nacionalidad,ars,nss,
-                    nss_clean,cedula_clean,telefono_clean,provisional,requiere_revision
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    nss_clean,cedula_clean,telefono_clean,provisional,requiere_revision,
+                    fecha_nacimiento,sexo
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     nombre,cedula_db,telefono_db,direccion,nacionalidad,ars_canonico,
                     nss_db,nss_db,cedula_db,telefono_db,provisional,int(revision_nss),
+                    fecha_nacimiento or None,sexo or None,
                 ),
             )
             patient_id = int(cursor.lastrowid)
@@ -2492,8 +2466,9 @@ class DatabaseManager:
                         paciente_id,dia_operativo_id,turno_id,nss,nombre,sexo,edad_num,unidad,
                         cedula,telefono,direccion,nacionalidad,ars,hoja,fecha,hora,tipo_atencion,
                         estado,es_reingreso,atencion_origen_id,motivo_reingreso,autorizado_por,
-                        identidad_estado,requiere_revision,nss_clean,cedula_clean,telefono_clean
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVA',?,?,?,?,?,?,?,?,?)
+                        identidad_estado,requiere_revision,nss_clean,cedula_clean,telefono_clean,
+                        fecha_nacimiento
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVA',?,?,?,?,?,?,?,?,?,?)
                 ''', (
                     paciente_id,
                     dia_operativo_id,
@@ -2521,6 +2496,7 @@ class DatabaseManager:
                     nss_clean or None,
                     cedula_clean or None,
                     telefono_clean or None,
+                    stored_birth_date(datos.get('FechaNacimiento')) or None,
                 ))
             except sqlite3.IntegrityError as exc:
                 conn.rollback()
@@ -3191,6 +3167,10 @@ class DatabaseManager:
                     "global_patient_id", "server_revision",
                 ):
                     data[field] = patient_master.get(field)
+            # The record's sex wins; an older record without one shows the last visit's.
+            data["sexo"] = normalize_patient_sex(
+                patient_master.get("sexo")
+            ) or normalize_patient_sex((dict(attention) if attention else {}).get("sexo"))
             return data
 
     def _resolver_paciente_para_eliminacion(self, conn, paciente_id: int):
@@ -3423,6 +3403,8 @@ class DatabaseManager:
             "nacionalidad": (nuevos.get("Nacionalidad") or "").strip(),
             "nss": re.sub(r"\D", "", nss),
             "ars": normalizar_seguro(nuevos.get("Aseguradora (ARS)", ""), nss),
+            # Empty keeps the stored sex.
+            "sexo": normalize_patient_sex(nuevos.get("Sexo")),
         }
 
     @staticmethod
@@ -3491,7 +3473,12 @@ class DatabaseManager:
                 patient_id,
             ),
         )
-        return cur.rowcount
+        updated = cur.rowcount
+        if values.get("sexo"):
+            cur.execute(
+                "UPDATE pacientes SET sexo=? WHERE id=?", (values["sexo"], patient_id)
+            )
+        return updated
 
     @staticmethod
     def _replace_patient_edit_identifiers(cur, patient_id, identifiers):
@@ -3987,6 +3974,14 @@ class DatabaseManager:
                         (paciente_id, tipo, valor),
                     )
 
+            if "sexo" in changed_fields:
+                # A corrected sex is a fact about the patient, not only this visit.
+                cur.execute(
+                    "UPDATE pacientes SET sexo=?,updated_at=datetime('now','localtime') "
+                    "WHERE id=?",
+                    (sexo, paciente_id),
+                )
+
             after = dict(cur.execute("SELECT * FROM atenciones WHERE id=?", (int(atencion_id),)).fetchone())
             self._registrar_auditoria_conn(
                 conn,
@@ -4460,6 +4455,13 @@ def _dataset_turno_central(db, *, turn_id=None, operational_source_id=None):
     return rows, effective_turn_id, effective_source_id
 
 
+def _texto_excel_seguro(valor):
+    """Keep typed names and ARS from running as Excel formulas."""
+    if isinstance(valor, str) and valor[:1] in ("=", "+", "-", "@"):
+        return "'" + valor
+    return valor
+
+
 def construir_hoja_listado_pacientes(
     ws,
     filas,
@@ -4480,8 +4482,8 @@ def construir_hoja_listado_pacientes(
         ws.merge_cells(rng)
     ws['A1'] = "ASISTENCIA DE PACIENTES A EMERGENCIA"
     ws['A2'] = "ASEGURADOS Y NO ASEGURADOS"
-    ws['A3'] = str(encabezado_linea_3 or "")
-    ws['A4'] = str(encabezado_linea_4 or "")
+    ws['A3'] = _texto_excel_seguro(str(encabezado_linea_3 or ""))
+    ws['A4'] = _texto_excel_seguro(str(encabezado_linea_4 or ""))
     ws['A5'] = "NO."
     ws['B5'] = "NOMBRE"
     ws['C5'] = "ESPECIALIDAD"
@@ -4495,9 +4497,13 @@ def construir_hoja_listado_pacientes(
     for numero, fila in enumerate(filas, start=1):
         ws.append([
             numero,
-            str(fila.get("nombre") or fila.get("patient_name") or "SIN NOMBRE").upper(),
+            _texto_excel_seguro(
+                str(fila.get("nombre") or fila.get("patient_name") or "SIN NOMBRE").upper()
+            ),
             listing_classification(fila),
-            fila.get("ars_display", fila.get("canonical_ars", fila.get("ars", "SIN SEGURO"))),
+            _texto_excel_seguro(
+                fila.get("ars_display", fila.get("canonical_ars", fila.get("ars", "SIN SEGURO")))
+            ),
             str(fila.get("global_attention_id") or ""),
         ])
     aplicar_formato_excel(ws)
@@ -5563,6 +5569,10 @@ def crear_pdf_temporal(hoja, datos, mostrar_error=True):
             draw_text_auto(c, 63, 579, f"{d['Nombre']}", base_size=12, max_len=32, min_size=8)
             c.drawString(53, 560, f"{d['Sexo']}")
             c.drawString(135, 560, f"{d['Edad']}")
+            # Only the General sheet has a "Fecha de Nacimiento" line.
+            nacimiento = display_birth_date(d.get("FechaNacimiento"))
+            if nacimiento:
+                c.drawString(298, 560, nacimiento)
             
             draw_text_auto(c, 83, 542, f"{d['ARS_DISPLAY']}", base_size=12, max_len=20, min_size=8)
             
@@ -6453,6 +6463,10 @@ def crear_excel_reporte_estadistico(resumen, destino=None):
     )
 
     resumen_ws = wb.create_sheet("RESUMEN ESTADÍSTICO")
+
+    def _fila(*valores):
+        resumen_ws.append([_texto_excel_seguro(valor) for valor in valores])
+
     total = int(resumen.get("total_patients", reportable_patient_count(resumen)) or 0)
     sin_seguro = int(
         resumen.get("uninsured_patients", resumen.get("cantidad_sin_seguro", 0)) or 0
@@ -6481,6 +6495,11 @@ def crear_excel_reporte_estadistico(resumen, destino=None):
         ("Medicina General", int(resumen.get("general_patients", 0) or 0)),
         ("Pediatría", int(resumen.get("pediatric_patients", 0) or 0)),
         ("Ginecología", int(resumen.get("gynecology_patients", 0) or 0)),
+        *(
+            [("Personas distintas", int(resumen["distinct_patients"]))]
+            if "distinct_patients" in resumen
+            else []
+        ),
         ("Turno seleccionado", resumen.get("turn_label") or resumen.get("turno_resumen") or "Todos los turnos"),
         ("Período utilizado", resumen.get("period_label") or resumen.get("periodo_texto") or ""),
         ("Fecha desde", _report_excel_datetime(resumen.get("start_at"))),
@@ -6493,23 +6512,23 @@ def crear_excel_reporte_estadistico(resumen, destino=None):
         ("Fecha/hora de generación", generated_label),
     ]
     for label, value in summary_rows:
-        resumen_ws.append([label, value])
-    resumen_ws.append([])
-    resumen_ws.append(["CONTEO POR ESPECIALIDAD", "Cantidad"])
+        _fila(label, value)
+    _fila()
+    _fila("CONTEO POR ESPECIALIDAD", "Cantidad")
     for especialidad, cantidad in (
         resumen.get("by_specialty") or resumen.get("por_especialidad") or []
     ):
-        resumen_ws.append([especialidad, int(cantidad)])
-    resumen_ws.append([])
-    resumen_ws.append(["CONTEO POR ARS", "Cantidad"])
+        _fila(especialidad, int(cantidad))
+    _fila()
+    _fila("CONTEO POR ARS", "Cantidad")
     for ars, cantidad in resumen.get("by_ars") or resumen.get("por_seguro") or []:
-        resumen_ws.append([ars, int(cantidad)])
+        _fila(ars, int(cantidad))
     representatives_by_turn = resumen.get("representatives_by_turn") or ()
     if representatives_by_turn:
-        resumen_ws.append([])
-        resumen_ws.append(["REPRESENTANTES POR TURNO", "Representante(s)"])
+        _fila()
+        _fila("REPRESENTANTES POR TURNO", "Representante(s)")
         for turn_label, representatives in representatives_by_turn:
-            resumen_ws.append([turn_label, ", ".join(representatives)])
+            _fila(turn_label, ", ".join(representatives))
     _aplicar_formato_resumen_estadistico(resumen_ws)
     if resumen_ws["B2"].value != len(registros):
         wb.close()
@@ -7049,8 +7068,9 @@ class App:
         self.entry_nombre.grid(row=3, column=0, columnspan=3, sticky="ew", padx=(4, 24), pady=(0, 10), ipady=6)
 
         self.lbl_sexo = lbl("Sexo", 2, 3, 2)
-        # Sin valor por defecto: el personal debe elegir el sexo explícitamente.
-        self.var_sexo = tk.StringVar(value="")
+        # Un paciente nuevo empieza en Femenino: la gran mayoría de las
+        # pacientes que atiende el hospital son mujeres (decisión del hospital).
+        self.var_sexo = tk.StringVar(value=DEFAULT_NEW_PATIENT_SEX)
         
         sexo_frame = tb.Frame(self.frame)
         self.sexo_frame = sexo_frame
@@ -7077,6 +7097,24 @@ class App:
         self.combo_unidad = tb.Combobox(self.frame, textvariable=self.unidad_edad,
                                         values=["Días", "Meses", "Años"], state="readonly")
         self.combo_unidad.grid(row=5, column=1, columnspan=2, sticky="ew", padx=(0, 24), pady=(0, 10), ipady=6)
+
+        # Optional: when known, the age is derived from it and locked, so it
+        # cannot go stale between visits (patient_birth_date).
+        self.lbl_nacimiento = lbl("Fecha de nacimiento", 4, 0)
+        self.entry_nacimiento = tb.Entry(self.frame)
+        try:
+            self.entry_nacimiento.setPlaceholderText("DD/MM/AAAA")
+            # The age column is narrow once the birth date sits before it.
+            self.entry_edad.setMinimumWidth(64)
+        except AttributeError:
+            pass
+        self.entry_nacimiento.grid(row=5, column=0, sticky="ew", padx=(4, 8), pady=(0, 10), ipady=6)
+        self.entry_nacimiento.bind(
+            "<KeyRelease>", lambda e: self._actualizar_edad_desde_nacimiento()
+        )
+        self.entry_nacimiento.bind(
+            "<FocusOut>", lambda e: self._actualizar_edad_desde_nacimiento()
+        )
 
         self.var_urgencia = tk.BooleanVar(value=False)
         self.check_urgencia = tb.Checkbutton(
@@ -7238,7 +7276,7 @@ class App:
         self.menu_contextual.add_command(label="Copiar", command=self._copiar)
         self.menu_contextual.add_command(label="Pegar", command=self._pegar)
         self.menu_contextual.add_command(label="Cortar", command=self._cortar)
-        for w in [self.entry_nombre, self.entry_edad, self.entry_cedula, self.entry_telefono,
+        for w in [self.entry_nombre, self.entry_nacimiento, self.entry_edad, self.entry_cedula, self.entry_telefono,
                   self.entry_direccion, self.entry_nacionalidad, self.entry_ars, self.entry_nss]:
             w.bind("<Button-3>", self.mostrar_menu_contextual)
 
@@ -7259,6 +7297,7 @@ class App:
 
         self.all_entries = [
             self.entry_nombre,
+            self.entry_nacimiento,
             self.entry_edad,
             self.entry_cedula,
             self.entry_telefono,
@@ -7273,7 +7312,7 @@ class App:
         self._configurar_accesibilidad_teclado()
 
         # FASE 9B: Vincular FocusIn/Out para Ctrl+Z por campo
-        for _w in (self.entry_nombre, self.entry_edad, self.entry_cedula,
+        for _w in (self.entry_nombre, self.entry_nacimiento, self.entry_edad, self.entry_cedula,
                    self.entry_telefono, self.entry_direccion,
                    self.entry_nacionalidad, self.entry_ars, self.entry_nss):
             try:
@@ -7681,6 +7720,7 @@ class App:
         """Keep form controls above their font-derived usable height."""
         entries = (
             "entry_nombre",
+            "entry_nacimiento",
             "entry_edad",
             "entry_cedula",
             "entry_telefono",
@@ -8369,7 +8409,7 @@ class App:
                 pass
 
             field_labels = (
-                self.lbl_nombre, self.lbl_sexo, self.lbl_edad, self.lbl_cedula,
+                self.lbl_nombre, self.lbl_sexo, self.lbl_nacimiento, self.lbl_edad, self.lbl_cedula,
                 self.lbl_telefono, self.lbl_direccion, self.lbl_nacionalidad,
                 self.lbl_ars, self.lbl_nss,
             )
@@ -8417,7 +8457,7 @@ class App:
                 f"QLineEdit:disabled{{color:{muted};background:{elevated_bg};}}"
             )
             for widget in (
-                self.entry_nombre, self.entry_edad, self.entry_cedula,
+                self.entry_nombre, self.entry_nacimiento, self.entry_edad, self.entry_cedula,
                 self.entry_telefono, self.entry_direccion, self.entry_nacionalidad,
                 self.entry_ars, self.entry_nss,
             ):
@@ -8915,27 +8955,29 @@ class App:
                 (self.entry_nombre, 3, 0, 6, "ew", (4, 4)),
                 (self.lbl_sexo, 4, 0, 6, "w", (4, 4)),
                 (self.sexo_frame, 5, 0, 6, "w", (4, 4)),
-                (self.lbl_edad, 6, 0, 6, "w", (4, 4)),
-                (self.entry_edad, 7, 0, 4, "ew", (4, 8)),
-                (self.combo_unidad, 7, 4, 2, "ew", (0, 4)),
-                (self.check_urgencia, 8, 0, 6, "w", (4, 4)),
-                (self.lbl_cedula, 9, 0, 6, "w", (4, 4)),
-                (self.entry_cedula, 10, 0, 6, "ew", (4, 4)),
-                (self.lbl_telefono, 11, 0, 6, "w", (4, 4)),
-                (self.entry_telefono, 12, 0, 6, "ew", (4, 4)),
-                (self.lbl_direccion, 13, 0, 6, "w", (4, 4)),
-                (self.entry_direccion, 14, 0, 6, "ew", (4, 4)),
-                (self.lbl_nacionalidad, 15, 0, 6, "w", (4, 4)),
-                (self.entry_nacionalidad, 16, 0, 6, "ew", (4, 4)),
-                (self.lbl_ars, 17, 0, 6, "w", (4, 4)),
-                (self.entry_ars, 18, 0, 6, "ew", (4, 4)),
-                (self.ars_detectado_label, 19, 0, 6, "w", (4, 4)),
-                (self.ars_suggestions, 20, 0, 6, "ew", (4, 4)),
-                (self.lbl_nss, 21, 0, 4, "w", (4, 4)),
-                (self.nss_detectado_label, 21, 4, 2, "w", (4, 4)),
-                (self.entry_nss, 22, 0, 6, "ew", (4, 4)),
-                (self.form_actions_separator, 23, 0, 6, "ew", (4, 4)),
-                (self.form_buttons, 24, 0, 6, "e", (4, 4)),
+                (self.lbl_nacimiento, 6, 0, 6, "w", (4, 4)),
+                (self.entry_nacimiento, 7, 0, 6, "ew", (4, 4)),
+                (self.lbl_edad, 8, 0, 6, "w", (4, 4)),
+                (self.entry_edad, 9, 0, 4, "ew", (4, 8)),
+                (self.combo_unidad, 9, 4, 2, "ew", (0, 4)),
+                (self.check_urgencia, 10, 0, 6, "w", (4, 4)),
+                (self.lbl_cedula, 11, 0, 6, "w", (4, 4)),
+                (self.entry_cedula, 12, 0, 6, "ew", (4, 4)),
+                (self.lbl_telefono, 13, 0, 6, "w", (4, 4)),
+                (self.entry_telefono, 14, 0, 6, "ew", (4, 4)),
+                (self.lbl_direccion, 15, 0, 6, "w", (4, 4)),
+                (self.entry_direccion, 16, 0, 6, "ew", (4, 4)),
+                (self.lbl_nacionalidad, 17, 0, 6, "w", (4, 4)),
+                (self.entry_nacionalidad, 18, 0, 6, "ew", (4, 4)),
+                (self.lbl_ars, 19, 0, 6, "w", (4, 4)),
+                (self.entry_ars, 20, 0, 6, "ew", (4, 4)),
+                (self.ars_detectado_label, 21, 0, 6, "w", (4, 4)),
+                (self.ars_suggestions, 22, 0, 6, "ew", (4, 4)),
+                (self.lbl_nss, 23, 0, 4, "w", (4, 4)),
+                (self.nss_detectado_label, 23, 4, 2, "w", (4, 4)),
+                (self.entry_nss, 24, 0, 6, "ew", (4, 4)),
+                (self.form_actions_separator, 25, 0, 6, "ew", (4, 4)),
+                (self.form_buttons, 26, 0, 6, "e", (4, 4)),
             )
         else:
             layout = (
@@ -8943,9 +8985,11 @@ class App:
                 (self.entry_nombre, 3, 0, 3, "ew", (4, 24)),
                 (self.lbl_sexo, 2, 3, 2, "w", (4, 10)),
                 (self.sexo_frame, 3, 3, 3, "w", (4, 4)),
-                (self.lbl_edad, 4, 0, 1, "w", (4, 10)),
-                (self.entry_edad, 5, 0, 1, "ew", (4, 8)),
-                (self.combo_unidad, 5, 1, 2, "ew", (0, 24)),
+                (self.lbl_nacimiento, 4, 0, 1, "w", (4, 10)),
+                (self.entry_nacimiento, 5, 0, 1, "ew", (4, 8)),
+                (self.lbl_edad, 4, 1, 2, "w", (4, 10)),
+                (self.entry_edad, 5, 1, 1, "ew", (4, 8)),
+                (self.combo_unidad, 5, 2, 1, "ew", (0, 24)),
                 (self.check_urgencia, 5, 3, 3, "w", (4, 4)),
                 (self.lbl_cedula, 6, 0, 3, "w", (4, 10)),
                 (self.entry_cedula, 7, 0, 3, "ew", (4, 24)),
@@ -8979,6 +9023,7 @@ class App:
             gap_y = max(3, int(profile.vertical_gap))
             left_entries = (
                 self.entry_nombre,
+                self.entry_nacimiento,
                 self.entry_edad,
                 self.combo_unidad,
                 self.entry_cedula,
@@ -8996,6 +9041,7 @@ class App:
             for label in (
                 self.lbl_nombre,
                 self.lbl_sexo,
+                self.lbl_nacimiento,
                 self.lbl_edad,
                 self.lbl_cedula,
                 self.lbl_telefono,
@@ -9537,6 +9583,7 @@ class App:
             self.entry_nombre,
             self.lbl_sexo_m,
             self.lbl_sexo_f,
+            self.entry_nacimiento,
             self.entry_edad,
             self.combo_unidad,
             self.check_urgencia,
@@ -11698,6 +11745,7 @@ class App:
                 try:
                     mapping = {
                         "entry_nombre": "Nombre",
+                        "entry_nacimiento": "Fecha de nacimiento",
                         "entry_edad": "Edad",
                         "entry_cedula": "Cédula",
                         "entry_telefono": "Teléfono",
@@ -12055,6 +12103,8 @@ class App:
             "ars": self.entry_ars,
             "cedula": self.entry_cedula,
             "nss": self.entry_nss,
+            "fecha_nacimiento": self.entry_nacimiento,
+            "sexo": self.var_sexo,
         }
         for field, widget in widgets.items():
             if field not in self._patient_autofill_baseline:
@@ -12080,6 +12130,16 @@ class App:
             "nacionalidad": (self.entry_nacionalidad, data.get("nacionalidad")),
             "ars": (self.entry_ars, seguro_para_mostrar(data.get("ars") or "")),
         }
+        nacimiento = display_birth_date(
+            data.get("fecha_nacimiento") or data.get("birth_date")
+        )
+        escrito = str(self.entry_nacimiento.get() or "")
+        # Unknown birth date: keep what staff typed, but drop one that came
+        # from the previously autofilled patient.
+        if nacimiento or (
+            escrito and escrito == self._patient_autofill_baseline.get("fecha_nacimiento")
+        ):
+            fields["fecha_nacimiento"] = (self.entry_nacimiento, nacimiento)
         if include_cedula:
             fields["cedula"] = (self.entry_cedula, data.get("cedula"))
         if include_nss:
@@ -12092,10 +12152,52 @@ class App:
                 self._replace_entry_value(widget, value)
         finally:
             self._suspend_autocomplete = False
+        sexo = self._apply_patient_sex(data, respect_dirty=respect_dirty)
         self._patient_autofill_baseline = {
             field: str(widget.get() or "") for field, (widget, _value) in fields.items()
         }
+        if sexo:
+            self._patient_autofill_baseline["sexo"] = sexo
+        self._actualizar_edad_desde_nacimiento()
         self._actualizar_deteccion_seguro()
+        return True
+
+    def _apply_patient_sex(self, data, *, respect_dirty=False):
+        """Mark the stored sex; «Embarazada» belongs to the visit and is never filled."""
+        sexo = normalize_patient_sex(data.get("sexo") or data.get("sex"))
+        if respect_dirty and "sexo" in self._patient_fields_modified_by_user:
+            return ""
+        if sexo:
+            self.var_sexo.set(sexo)
+        elif self.var_sexo.get() == self._patient_autofill_baseline.get("sexo"):
+            # Unknown sex: drop the one that came from the previous patient.
+            self.var_sexo.set(DEFAULT_NEW_PATIENT_SEX)
+        return sexo
+
+    def _bloquear_edad_calculada(self, bloquear):
+        for widget in (self.entry_edad, self.combo_unidad):
+            try:
+                widget.setEnabled(not bloquear)
+            except AttributeError:
+                widget.configure(state="disabled" if bloquear else "normal")
+
+    def _mostrar_edad_calculada(self, nacimiento):
+        edad, unidad = age_at(nacimiento)
+        # str(): a newborn's age is 0, which _replace_entry_value would blank.
+        self._replace_entry_value(self.entry_edad, str(edad))
+        self.unidad_edad.set(unidad)
+        self._bloquear_edad_calculada(True)
+
+    def _actualizar_edad_desde_nacimiento(self):
+        """A complete, valid birth date fills and locks the age; else it stays editable."""
+        try:
+            nacimiento = parse_birth_date(self.entry_nacimiento.get())
+        except BirthDateError:
+            nacimiento = None
+        if nacimiento is None:
+            self._bloquear_edad_calculada(False)
+            return False
+        self._mostrar_edad_calculada(nacimiento)
         return True
 
     def _schedule_cloud_patient_lookup(self, kind, value):
@@ -12313,6 +12415,7 @@ class App:
                 "nombre":      self.entry_nombre.get(),
                 "edad":        self.entry_edad.get(),
                 "edad_unit":   self.unidad_edad.get(),
+                "fecha_nacimiento": self.entry_nacimiento.get(),
                 "cedula":      self.entry_cedula.get(),
                 "telefono":    self.entry_telefono.get(),
                 "direccion":   self.entry_direccion.get(),
@@ -12341,13 +12444,15 @@ class App:
             self.entry_nombre.delete(0, tk.END);       self.entry_nombre.insert(0, form.get("nombre", ""))
             self.entry_edad.delete(0, tk.END);         self.entry_edad.insert(0, form.get("edad", ""))
             self.unidad_edad.set(form.get("edad_unit", "Años"))
+            self.entry_nacimiento.delete(0, tk.END);   self.entry_nacimiento.insert(0, form.get("fecha_nacimiento", ""))
+            self._actualizar_edad_desde_nacimiento()
             self.entry_cedula.delete(0, tk.END);       self.entry_cedula.insert(0, form.get("cedula", ""))
             self.entry_telefono.delete(0, tk.END);     self.entry_telefono.insert(0, form.get("telefono", ""))
             self.entry_direccion.delete(0, tk.END);    self.entry_direccion.insert(0, form.get("direccion", ""))
             self.entry_nacionalidad.delete(0, tk.END); self.entry_nacionalidad.insert(0, form.get("nacionalidad", ""))
             self.entry_ars.delete(0, tk.END);          self.entry_ars.insert(0, form.get("ars", ""))
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
-            self.var_sexo.set(form.get("sexo") or "")
+            self.var_sexo.set(form.get("sexo") or DEFAULT_NEW_PATIENT_SEX)
             self.var_embarazada.set(form.get("embarazada", False))
             self.var_urgencia.set(form.get("urgencia", False))
 
@@ -12380,6 +12485,7 @@ class App:
         """
         estado_previo = (
             (self.entry_nombre.get() or "").strip()
+            + (self.entry_nacimiento.get() or "").strip()
             + (self.entry_edad.get() or "").strip()
             + (self.entry_cedula.get() or "").strip()
             + (self.entry_telefono.get() or "").strip()
@@ -12394,7 +12500,9 @@ class App:
             self._push_undo_action("restaurar formulario limpiado", _undo)
 
         self.entry_nombre.delete(0, tk.END)
+        self.entry_nacimiento.delete(0, tk.END)
         self.entry_edad.delete(0, tk.END)
+        self._bloquear_edad_calculada(False)
         self.entry_cedula.delete(0, tk.END)
         self.entry_telefono.delete(0, tk.END)
         self.entry_direccion.delete(0, tk.END)
@@ -12407,7 +12515,7 @@ class App:
         self._verified_cloud_identity = None
         self._local_patient_revision = 0
         self._final_revalidation_ready = False
-        self.var_sexo.set("")
+        self.var_sexo.set(DEFAULT_NEW_PATIENT_SEX)
         self.var_embarazada.set(False)
         try:
             self.var_urgencia.set(False)
@@ -12453,6 +12561,15 @@ class App:
         elif not bool(self.app_settings.get("validation_allow_missing_phone", False)):
             self._highlight_error(self.entry_telefono, "El teléfono es obligatorio según las preferencias actuales.")
             return None
+
+        try:
+            nacimiento = parse_birth_date(self.entry_nacimiento.get())
+        except BirthDateError as error:
+            self._highlight_error(self.entry_nacimiento, str(error))
+            return None
+        if nacimiento is not None:
+            # Recomputed now: the form may have been open since yesterday.
+            self._mostrar_edad_calculada(nacimiento)
 
         edad_txt = (self.entry_edad.get() or "").strip()
         if edad_txt == "" or not edad_txt.isdigit():
@@ -12527,6 +12644,7 @@ class App:
             "Sexo": sexo,
             "Edad_num": edad,
             "Unidad": unidad,
+            "FechaNacimiento": nacimiento.isoformat() if nacimiento else "",
             "Cédula": cedula,
             "Teléfono": telefono,
             "Dirección": direccion,
@@ -13736,15 +13854,15 @@ class App:
         tree.pack(fill="both", expand=True, pady=(0, 10))
 
         cols_def = [
-            ("id", "ID", 60, "center"),
+            ("id", "ID", 50, "center"),
             ("fecha", "Fecha", 90, "center"),
-            ("hora", "Hora", 90, "center"),
-            ("nombre", "Nombre", 250, "w"),
-            ("hoja", "Especialidad", 120, "center"),
-            ("ars", "Seguro", 160, "center"),
-            ("nss", "NSS", 125, "center"),
-            ("cedula", "Cédula", 125, "center"),
-            ("tipo", "Tipo", 100, "center"),
+            ("hora", "Hora", 80, "center"),
+            ("nombre", "Nombre", 330, "w"),
+            ("hoja", "Especialidad", 110, "center"),
+            ("ars", "Seguro", 120, "center"),
+            ("nss", "NSS", 110, "center"),
+            ("cedula", "Cédula", 115, "center"),
+            ("tipo", "Tipo", 110, "center"),
         ]
         for c, title, w, anchor in cols_def:
             tree.heading(c, text=title)
@@ -14049,14 +14167,16 @@ class App:
 
         frm_btn = tb.Frame(cont, padding=(12, 10), style="Card.TFrame")
         frm_btn.pack(side="bottom", fill="x", pady=(8, 0))
+        btn_reenviar_gineco = None
 
         tb.Button(frm_btn, text="📄  Abrir hoja", bootstyle=SUCCESS, command=lambda: self.ver_pdf_seleccionado(tree)).pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_EDIT_RECORDS):
             tb.Button(frm_btn, text="🖉  Editar atención", bootstyle=SECONDARY, command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar)).pack(side="left", padx=4, ipady=4)
-            tb.Button(
+            btn_reenviar_gineco = tb.Button(
                 frm_btn, text="Reenviar a Ginecología", bootstyle=SECONDARY,
                 command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
-            ).pack(side="left", padx=4, ipady=4)
+            )
+            btn_reenviar_gineco.pack(side="left", padx=4, ipady=4)
         if self._puede(CAP_VOID_RECORDS):
             tb.Button(frm_btn, text="Anular seleccionado", bootstyle=DANGER, command=lambda: self.eliminar_atencion_seleccionada(tree, reordenar_ids=True, refrescar_callback=buscar)).pack(side="left", padx=4, ipady=4)
         tb.Button(frm_btn, text="🛡  Historial sin seguros", bootstyle=WARNING, command=self.abrir_historial_sin_seguros).pack(side="left", padx=4, ipady=4)
@@ -14183,10 +14303,22 @@ class App:
 
         if self._puede(CAP_EDIT_RECORDS):
             menu_historial.add_command(label="🖉 Editar atención", command=lambda: self._abrir_editor_atencion_desde_tree(tree, buscar))
-            menu_historial.add_command(
+            accion_reenviar_gineco = menu_historial.add_command(
                 label="Reenviar a Ginecología",
                 command=lambda: self.reenviar_ginecologia_seleccionada(tree, billing_rows),
             )
+        else:
+            accion_reenviar_gineco = None
+
+        def _ajustar_reenvio_gineco(*_args):
+            # Only gynecology attentions can be resent to Ginecología.
+            visible = self._atencion_es_ginecologia(tree, billing_rows)
+            for control in (btn_reenviar_gineco, accion_reenviar_gineco):
+                if control is not None:
+                    control.setVisible(visible)
+
+        tree.bind("<<TreeviewSelect>>", _ajustar_reenvio_gineco, add="+")
+        _ajustar_reenvio_gineco()
         if self._puede(CAP_EDIT_PATIENT):
             menu_historial.add_command(label="⚙ Editar datos del paciente", command=_editar_paciente_desde_historial)
         if self._puede(CAP_EDIT_RECORDS) or self._puede(CAP_EDIT_PATIENT):
@@ -14197,10 +14329,24 @@ class App:
 
         def _mostrar_menu_historial(event):
             if _seleccionar_fila_click_derecho(event):
+                _ajustar_reenvio_gineco()
                 menu_historial.tk_popup(event.x_root, event.y_root)
 
         tree.bind("<Button-3>", _mostrar_menu_historial)
         tree.bind("<Double-1>", lambda e: self.ver_pdf_seleccionado(tree))
+
+    @staticmethod
+    def _atencion_es_ginecologia(tree, rows=None):
+        selected = tree.selection()
+        if not selected:
+            return False
+        row = (rows or {}).get(selected[0])
+        if row is not None:
+            hoja = row.get("hoja")
+        else:
+            values = tree.item(selected[0], "values")
+            hoja = values[4] if len(values) > 4 else ""
+        return str(hoja or "").strip().upper() == "GINECOLOGIA"
 
     def reenviar_ginecologia_seleccionada(self, tree, rows=None):
         if not self._exigir_permiso(CAP_EDIT_RECORDS, "reenviar a Ginecología"):
@@ -14209,6 +14355,12 @@ class App:
         row = (rows or {}).get(selected[0]) if selected else None
         if not selected or (rows is not None and row is None):
             self._mostrar_dialogo_modal_unico("Ginecología", "Seleccione una atención.")
+            return
+        if not self._atencion_es_ginecologia(tree, rows):
+            self._mostrar_dialogo_modal_unico(
+                "Ginecología",
+                "Solo las atenciones de Ginecología se pueden reenviar a Ginecología.",
+            )
             return
         identity = int(row["id"] if row is not None else tree.item(selected[0], "values")[0])
         global_id = str((row or {}).get("global_attention_id") or "")
@@ -14263,6 +14415,9 @@ class App:
             "Sexo": atencion.get("sexo", "") or "Femenino",
             "Edad_num": atencion.get("edad_num"),
             "Unidad": atencion.get("unidad", "Años"),
+            "FechaNacimiento": atencion.get("fecha_nacimiento")
+            or atencion.get("birth_date")
+            or "",
             "Cédula": atencion.get("cedula", ""),
             "Teléfono": atencion.get("telefono", "") or "",
             "Dirección": atencion.get("direccion", ""),
@@ -14617,6 +14772,109 @@ class App:
         win.bind("<Escape>", lambda e: win.destroy())
     # ────────────────────────────────────────────────────────────────────────
 
+    def _autocompletar_editor_atencion(self, campos, kind, original, estado, *, parent=None):
+        """Fill the attention editor from the patient a newly typed document belongs to."""
+        widget = campos["Cédula"] if kind == "CEDULA" else campos["NSS"]
+        value = re.sub(r"\D", "", widget.get() or "")
+        valid = (
+            len(value) == 11 and not is_all_zeros(value)
+            if kind == "CEDULA"
+            else is_valid_nss_key(value)
+        )
+        token = (kind, value)
+        if not valid or value == re.sub(r"\D", "", str(original or "")):
+            return None
+        if token == estado.get("ultimo"):
+            return None
+        estado["ultimo"] = token
+        try:
+            patient = (
+                self.db.buscar_paciente(value)
+                if kind == "CEDULA"
+                else self.db.buscar_por_nss(value)
+            )
+        except sqlite3.OperationalError:
+            patient = None
+        if patient:
+            self._aplicar_paciente_editor(campos, patient, kind, parent=parent)
+            return patient
+        runtime = getattr(self.db, "_runtime", None)
+        if runtime is None or bool(getattr(runtime, "offline", False)):
+            return None
+
+        def worker():
+            try:
+                result = runtime.verify_patient_with_cloud(
+                    cedula=value if kind == "CEDULA" else "",
+                    nss=value if kind == "NSS" else "",
+                    timeout_ms=1500,
+                )
+            except Exception as exc:
+                APP_LOG.warning(
+                    "ATTENTION_EDITOR_PATIENT_LOOKUP_FAILED kind=%s error=%s",
+                    kind, type(exc).__name__,
+                )
+                return
+
+            def finish():
+                try:
+                    current = re.sub(r"\D", "", widget.get() or "")
+                except Exception:
+                    return  # The editor was closed meanwhile.
+                if result and current == value:
+                    self._aplicar_paciente_editor(campos, result, kind, parent=parent)
+
+            try:
+                (parent or self.root).after(0, finish)
+            except tk.TclError:
+                pass
+
+        threading.Thread(
+            target=worker, daemon=True, name=f"attention-editor-{kind.lower()}"
+        ).start()
+        return None
+
+    def _aplicar_paciente_editor(self, campos, patient, kind, *, parent=None):
+        """Use the stored patient's data; known values only, nothing is erased."""
+        data = self._patient_mapping(patient)
+        nombre = " ".join(str(data.get("nombre") or "").upper().split())
+        if not nombre:
+            return False
+        actual = " ".join(str(campos["Nombre"].get() or "").upper().split())
+        if actual and actual != nombre:
+            documento = "cédula" if kind == "CEDULA" else "NSS"
+            if not messagebox.askyesno(
+                "Paciente encontrado",
+                f"Esta {documento} pertenece a {nombre}.\n\n"
+                "¿Usar los datos de ese paciente en esta atención?",
+                parent=parent,
+            ):
+                return False
+        nss = str(data.get("nss") or "").strip().upper()
+        valores = {
+            "Nombre": nombre,
+            "Teléfono": data.get("telefono"),
+            "Dirección": data.get("direccion"),
+            "Nacionalidad": data.get("nacionalidad"),
+            "Aseguradora (ARS)": (
+                seguro_para_mostrar(normalizar_seguro(data.get("ars"), nss))
+                if data.get("ars")
+                else ""
+            ),
+            "NSS" if kind == "CEDULA" else "Cédula": (
+                nss if kind == "CEDULA" else data.get("cedula")
+            ),
+        }
+        for label, value in valores.items():
+            value = str(value or "").strip()
+            if value:
+                campos[label].delete(0, tk.END)
+                campos[label].insert(0, value)
+        sexo = normalize_patient_sex(data.get("sexo") or data.get("sex"))
+        if sexo:
+            campos["Sexo"].set(sexo)
+        return True
+
     def _abrir_editor_atencion_desde_tree(self, tree, on_saved=None):
         if not self._exigir_permiso(CAP_EDIT_RECORDS, "modificar una atención registrada"):
             return
@@ -14661,8 +14919,10 @@ class App:
 
         form = tb.Frame(cont, padding=12, style="Card.TFrame")
         form.pack(fill="both", expand=True)
-        form.columnconfigure(1, weight=1)
-        form.columnconfigure(3, weight=1)
+        # The fields live in columns 0 and 2; give them the spare width so a
+        # long name is shown whole.
+        form.columnconfigure(0, weight=1)
+        form.columnconfigure(2, weight=1)
 
         campos = {}
         campos_def = [
@@ -14731,8 +14991,27 @@ class App:
             ent.grid(row=row * 2 + 1, column=col, sticky="ew", padx=6, pady=(0, 6), ipady=3)
             campos[label] = ent
 
+        busqueda_documento = {"ultimo": None}
+
+        def _autocompletar(kind):
+            return self._autocompletar_editor_atencion(
+                campos,
+                kind,
+                at.get("cedula" if kind == "CEDULA" else "nss", ""),
+                busqueda_documento,
+                parent=win,
+            )
+
         try:
-            campos["Cédula"].bind("<KeyRelease>", lambda e: self.limitar_caracteres(campos["Cédula"], 11))
+            campos["Cédula"].bind(
+                "<KeyRelease>",
+                lambda e: (
+                    self.limitar_caracteres(campos["Cédula"], 11),
+                    _autocompletar("CEDULA"),
+                ),
+            )
+            campos["Cédula"].bind("<FocusOut>", lambda e: _autocompletar("CEDULA"))
+            campos["NSS"].bind("<FocusOut>", lambda e: _autocompletar("NSS"))
             campos["Teléfono"].bind("<KeyRelease>", lambda e: self.limitar_caracteres(campos["Teléfono"], 10))
         except Exception:
             pass
@@ -14992,7 +15271,7 @@ class App:
             ("Nombre", "Cédula"),
             ("Teléfono", "NSS"),
             ("Aseguradora (ARS)", "Nacionalidad"),
-            ("Dirección", None),
+            ("Dirección", "Sexo"),
         ]
 
         row_base = 4
@@ -15023,7 +15302,14 @@ class App:
                     background="#0E1B2B"
                 ).grid(row=r, column=2, sticky="w", padx=(5, 4), pady=5)
 
-                ent_der = tb.Entry(patient_card)
+                if campo_der == "Sexo":
+                    # Empty means "unknown": saving it keeps the stored sex.
+                    ent_der = tb.Combobox(
+                        patient_card, state="readonly", values=["Femenino", "Masculino"]
+                    )
+                    ent_der.current(-1)
+                else:
+                    ent_der = tb.Entry(patient_card)
                 ent_der.grid(row=r, column=3, sticky="ew", padx=(0, 5), pady=5, ipady=4)
                 campos[campo_der] = ent_der
             else:
@@ -15058,6 +15344,9 @@ class App:
                 f"P:{int(data['paciente_id'])}" if data.get("paciente_id") else ident
             )
             original_identidad["paciente_id"] = data.get("paciente_id")
+            # The version seen when the record was opened: saving over a newer
+            # edit from another station is refused instead of overwriting it.
+            original_identidad["server_revision"] = data.get("server_revision")
             valores = {
                 "Nombre": data.get("nombre", ""),
                 "Cédula": data.get("cedula", ""),
@@ -15066,8 +15355,15 @@ class App:
                 "Dirección": data.get("direccion", ""),
                 "Nacionalidad": data.get("nacionalidad", ""),
                 "Aseguradora (ARS)": seguro_para_mostrar(normalizar_seguro(data.get("ars", ""), data.get("nss", ""))),
+                "Sexo": normalize_patient_sex(data.get("sexo")),
             }
             for k, ent in campos.items():
+                if k == "Sexo":
+                    if valores["Sexo"]:
+                        ent.set(valores["Sexo"])
+                    else:
+                        ent.current(-1)
+                    continue
                 ent.delete(0, tk.END)
                 ent.insert(0, valores.get(k, ""))
 
@@ -15206,6 +15502,10 @@ class App:
             nueva_ars = _get_ars(nuevos, nuevo_nss)
             vieja_ars = _get_ars(snapshot_paciente, viejo_nss)
 
+            # An empty selector keeps the stored sex, so it is never a change.
+            nuevo_sexo = normalize_patient_sex(nuevos.get("Sexo"))
+            viejo_sexo = normalize_patient_sex(snapshot_paciente.get("sexo"))
+
             hay_cambios = (
                 nuevo_nombre != viejo_nombre or
                 nueva_cedula != vieja_cedula or
@@ -15213,7 +15513,8 @@ class App:
                 nuevo_nss != viejo_nss or
                 nueva_ars != vieja_ars or
                 nueva_direccion != vieja_direccion or
-                nueva_nacionalidad != vieja_nacionalidad
+                nueva_nacionalidad != vieja_nacionalidad or
+                bool(nuevo_sexo and nuevo_sexo != viejo_sexo)
             )
 
             if not hay_cambios:
@@ -15256,13 +15557,27 @@ class App:
                 campos["Aseguradora (ARS)"].focus_set()
                 return
 
+            def _recordar_version_guardada(identidad):
+                # Our own save moved the version; the form stays open for more edits.
+                if original_identidad["valor"] == identidad:
+                    actual = self.db.buscar_paciente_para_edicion(identidad) or {}
+                    original_identidad["server_revision"] = actual.get("server_revision")
+
             try:
                 snapshot_paciente = self.db.buscar_paciente_para_edicion(original_identidad["valor"])
+                version = (
+                    {"revision_vista": original_identidad.get("server_revision")}
+                    if getattr(self.db, "uses_central_history", False)
+                    else {}
+                )
                 at_count, pac_count = self.db.actualizar_datos_paciente_por_identidad(
                     original_identidad["valor"],
                     nuevos,
                     actualizar_ficha=True,
+                    **version,
                 )
+                identidad_guardada = original_identidad["valor"]
+                _recordar_version_guardada(identidad_guardada)
 
                 def _undo_edit_paciente():
                     if not snapshot_paciente:
@@ -15276,6 +15591,7 @@ class App:
                         "Dirección": snapshot_paciente.get("direccion", ""),
                         "Nacionalidad": snapshot_paciente.get("nacionalidad", ""),
                         "Aseguradora (ARS)": snapshot_paciente.get("ars", ""),
+                        "Sexo": snapshot_paciente.get("sexo", ""),
                     }
                     ident_undo = (
                         f"P:{snapshot_paciente.get('paciente_id')}"
@@ -15287,6 +15603,7 @@ class App:
                         anteriores,
                         actualizar_ficha=True,
                     )
+                    _recordar_version_guardada(identidad_guardada)
                     self._reconstruir_excel_si_necesario("deshacer edición paciente", antes=nuevos, despues=anteriores, forzar=False)
                     self._invalidar_caches_datos()
                     self._refrescar_resumen_en_vivo()
@@ -15340,10 +15657,13 @@ class App:
             campos["Dirección"].delete(0, tk.END)
             campos["Nacionalidad"].delete(0, tk.END)
             campos["Aseguradora (ARS)"].delete(0, tk.END)
+            campos["Sexo"].current(-1)
             buscar_var.set("")
             for i in resultados_tree.get_children():
                 resultados_tree.delete(i)
-            original_identidad.update({"valor": "", "paciente_id": None})
+            original_identidad.update(
+                {"valor": "", "paciente_id": None, "server_revision": None}
+            )
             try:
                 btn_eliminar.configure(state=tk.DISABLED)
             except (NameError, tk.TclError):
@@ -15355,6 +15675,11 @@ class App:
             paciente_id = original_identidad.get("paciente_id")
             if not paciente_id:
                 messagebox.showwarning("Eliminar paciente", "Primero busque y cargue el paciente que desea eliminar.", parent=win)
+                return
+
+            bloqueo = getattr(self.db, "purga_fisica_no_disponible", "")
+            if bloqueo:
+                messagebox.showinfo("Eliminar paciente", bloqueo, parent=win)
                 return
 
             try:
@@ -16076,6 +16401,10 @@ class App:
                     row = revision_nss_seleccionada()
                     if not row:
                         return
+                    bloqueo = getattr(self.db, "fusion_fichas_no_disponible", "")
+                    if tipo == "FUSIONAR_CON_EXISTENTE" and bloqueo:
+                        messagebox.showinfo("Revisión NSS", bloqueo, parent=win)
+                        return
                     motivo = simpledialog.askstring(
                         "Motivo administrativo",
                         f"Acción: {descripcion}\n\nExplique el criterio utilizado:",
@@ -16249,6 +16578,18 @@ class App:
                     folder = respaldo_seleccionado()
                     if not folder:
                         backup_status.set("Seleccione un respaldo para restaurar")
+                        return
+                    try:
+                        pendientes = self.db.backup_manager.unsent_sync_events()
+                    except Exception as exc:
+                        messagebox.showerror("Restaurar base de datos", str(exc), parent=win)
+                        return
+                    if pendientes:
+                        messagebox.showwarning(
+                            "Restaurar base de datos",
+                            str(PendingSyncError(pendientes)),
+                            parent=win,
+                        )
                         return
                     actor = self._solicitar_autorizacion_admin(
                         "RESTAURAR_BASE_DE_DATOS", parent=win, force=True

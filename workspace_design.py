@@ -12,15 +12,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sigeh_visual_theme import visual_theme_tokens
 from workspace_accents import MetricCard
 
 
 def workspace_styles(dark):
-    background, panel, text, muted, border = (
-        ("#071725", "#0d2134", "#edf5ff", "#aec4dc", "#25435f")
-        if dark
-        else ("#edf3fa", "#ffffff", "#152f4d", "#55708d", "#c6d6e7")
+    """Workspace rules drawn only from the shared token authority."""
+    t = visual_theme_tokens(bool(dark))
+    background, panel, text, muted = (
+        t["content_bg"], t["panel_bg"], t["text_primary"], t["text_muted"]
     )
+    quiet = t["border_subtle"]
     return f"""
     QWidget {{ font-family: 'Segoe UI'; font-size: 9pt; }}
     QLabel, QGroupBox, QPushButton, QLineEdit, QComboBox, QToolButton,
@@ -29,39 +31,58 @@ def workspace_styles(dark):
     QLineEdit#ModernSearch {{ min-height: 22px; padding: 3px 7px; }}
     QWidget#DesignSurface {{ background: {background}; color: {text}; }}
     QWidget#DesignCard, QWidget#DesignDetail {{ background: {panel};
-        border: 1px solid {border}; border-radius: 10px; }}
-    QLabel#DesignTitle {{ color: {text}; font-size: 15pt; font-weight: 800;
-        border: none; background: transparent; padding: 4px; }}
+        border: 1px solid {quiet}; border-radius: 10px; }}
+    QLabel#DesignTitle {{ color: {text}; font-size: 13pt; font-weight: 800;
+        border: none; background: transparent; padding: 2px 4px; }}
     QLabel#DesignCaption {{ color: {muted}; border: none; background: transparent; }}
     QLabel#DesignValue {{ color: {text}; border: none; background: transparent;
         font-weight: 700; padding: 4px 0; }}
-    QLabel#DesignTotal {{ color: #38df9c; background: #073f32; border-radius: 8px;
-        border: 1px solid #147854; padding: 12px; font-size: 18pt; font-weight: 800; }}
-    QPushButton#DesignPill {{ background: {panel}; color: {text}; border: 1px solid {border};
+    QLabel#DesignTotal {{ color: {t["total_text"]}; background: {t["total_bg"]};
+        border-radius: 8px; border: 1px solid {t["total_border"]}; padding: 12px;
+        font-size: 18pt; font-weight: 800; }}
+    QPushButton#DesignPill {{ background: {panel}; color: {text}; border: 1px solid {quiet};
         border-radius: 8px; padding: 7px 10px; font-weight: 700; }}
-    QPushButton#DesignPill:checked {{ background: #1069bd; color: white; border-color: #35a8ff; }}
-    QPushButton#DesignAdd {{ background: #087deb; color: white; padding: 5px 10px;
-        border: 1px solid #36a4fc; border-radius: 6px; font-weight: 700; }}
-    QPushButton#DesignAdd:hover {{ background: #2398ff; }}
-    QWidget#DesignCatalogRow {{ background: {panel}; border-bottom: 1px solid {border}; }}
-    QWidget#DesignCatalogRow[selected="true"] {{ background: #20598a; color: white; }}
+    QPushButton#DesignPill:checked {{ background: {t["selection_bg"]};
+        color: {t["selection_text"]}; border-color: {t["border_focus"]}; }}
+    QPushButton#DesignAdd {{ background: {t["button_primary_bg"]};
+        color: {t["button_primary_text"]}; padding: 5px 10px;
+        border: 1px solid {t["button_primary_bg"]}; border-radius: 6px; font-weight: 700; }}
+    QPushButton#DesignAdd:hover {{ background: {t["button_primary_hover"]}; }}
+    QWidget#DesignCatalogRow {{ background: {panel}; border-bottom: 1px solid {quiet}; }}
+    QWidget#DesignCatalogRow[selected="true"] {{ background: {t["selection_bg"]};
+        color: {t["selection_text"]}; }}
     QWidget#DesignCatalogRow QLabel {{ background: transparent; border: none; color: {text}; }}
-    QWidget#DesignCatalogRow[selected="true"] QLabel {{ color: white; }}
-    QToolButton#DesignStar {{ color: #e5a92d; border: none; background: transparent; font-size: 18pt; }}
-    QGroupBox#DesignPatient {{ background: {panel}; border: 1px solid {border};
+    QWidget#DesignCatalogRow[selected="true"] QLabel {{ color: {t["selection_text"]}; }}
+    QToolButton#DesignStar {{ color: {t["warning"]}; border: none; background: transparent;
+        font-size: 18pt; }}
+    QGroupBox#DesignPatient {{ background: {panel}; border: 1px solid {quiet};
         border-radius: 10px; padding: 12px; margin-top: 15px; font-weight: 700; }}
     QGroupBox#DesignPatient::title {{ color: {text}; padding: 0 8px; }}
     QWidget#HeaderWidget {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0,
-        stop:0 #0a1e34,stop:1 #143c61); color: white; border-bottom: 1px solid #28577c; }}
-    QWidget#NavWidget {{ background: #0a1d30; border-right: 1px solid #25435f; }}
+        stop:0 {t["header_bg"]},stop:1 {t["header_bg_end"]}); color: {t["header_text"]};
+        border-bottom: 1px solid {t["header_border"]}; }}
+    QWidget#NavWidget {{ background: {t["sidebar_bg"]}; border-right: 1px solid {quiet}; }}
+    QLabel#BillingEditMode {{ color: {t["danger_text"]}; font-weight: 700;
+        font-size: 11pt; border: none; background: transparent; }}
     QWidget#NavWidget QPushButton {{ text-align: left; padding: 9px; border-radius: 7px; }}
     QWidget#DesignDetail QScrollArea, QWidget#DesignDetail QWidget#DetailContents {{
         background: {panel}; border: none; }}
-    QTableWidget {{ gridline-color: {border}; selection-background-color: #155c9a; }}
+    QTableWidget {{ gridline-color: {quiet}; selection-background-color: {t["selection_bg"]};
+        selection-color: {t["selection_text"]}; }}
     QTableWidget::item {{ padding: 5px; }}
-    QHeaderView::section {{ background: {panel}; color: {text};
-        padding: 8px 5px; border: 1px solid {border}; font-weight: 700; }}
+    QHeaderView::section {{ background: {t["table_header_bg"]}; color: {text};
+        padding: 8px 5px; border: none; border-right: 1px solid {quiet};
+        border-bottom: 1px solid {quiet}; font-weight: 700; }}
     """
+
+
+WORKSPACE_MARKER = "/* sigeh-workspace-styles */"
+
+
+def replace_workspace_styles(widget, dark):
+    """Swap the workspace block of ``widget``'s sheet; never stack copies."""
+    base = widget.styleSheet().split(WORKSPACE_MARKER, 1)[0]
+    widget.setStyleSheet(base + WORKSPACE_MARKER + workspace_styles(dark))
 
 
 def title(text):
@@ -144,7 +165,9 @@ class DetailPanel(QWidget):
 
 
 def fit_detail_panel(panel, width, minimum=1250):
-    panel.setVisible(width >= minimum)
+    """Show the panel on wide surfaces unless the user chose otherwise."""
+    forced = panel.property("forced")
+    panel.setVisible(bool(forced) if forced is not None else width >= minimum)
 
 
 class DetailResponsive(QObject):
@@ -152,10 +175,17 @@ class DetailResponsive(QObject):
         super().__init__(surface)
         self.panel = panel
         self.minimum = minimum
+        self.surface = surface
+        self.fitted = None
         surface.installEventFilter(self)
         fit_detail_panel(panel, surface.width(), minimum)
 
+    def refit(self):
+        fit_detail_panel(self.panel, self.surface.width(), self.minimum)
+        if self.fitted is not None:
+            self.fitted(not self.panel.isHidden())
+
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Resize:
-            fit_detail_panel(self.panel, watched.width(), self.minimum)
+            self.refit()
         return False

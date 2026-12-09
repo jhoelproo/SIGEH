@@ -45,13 +45,7 @@ def _attention(*, name="PACIENTE CONTROLADO", status="ACTIVA", sheet=False):
     )
 
 
-@pytest.mark.parametrize(
-    "module_name",
-    (
-        "admission_source.facturacion_tabs",
-        "ADMISION_PYSIDE6_V15.facturacion_tabs_pyside6",
-    ),
-)
+@pytest.mark.parametrize("module_name", ("ADMISION_PYSIDE6_V15.facturacion_tabs_pyside6",))
 def test_rectification_rejects_an_ambiguous_short_reason(module_name):
     module = __import__(module_name, fromlist=["DatabaseManager"])
 

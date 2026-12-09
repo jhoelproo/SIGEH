@@ -1,7 +1,9 @@
-"""Emergency form: sex is never preselected (UX phase 1).
+"""Emergency form: a new patient starts as Femenino.
 
-A preselected "Femenino" was silently recorded for male patients whenever
-staff skipped the field. Synthetic widgets only; no database.
+UX phase 1 removed this preselection. The hospital asked to restore it
+because the vast majority of its patients are women. A record without sex
+is still rejected, and the patient editor does not invent one. Synthetic
+widgets only; no database.
 """
 
 from __future__ import annotations
@@ -45,25 +47,51 @@ def sex_buttons(form):
     return form.lbl_sexo_m.isChecked(), form.lbl_sexo_f.isChecked()
 
 
-def test_new_form_has_no_sex_selected(admission):
-    assert admission.var_sexo.get() == ""
-    assert sex_buttons(admission) == (False, False)
-    # "Embarazada" only applies once Femenino is chosen.
-    assert not admission.check_embarazada.winfo_ismapped()
+def test_new_patient_form_preselects_femenino(admission):
+    assert admission.var_sexo.get() == "Femenino"
+    assert sex_buttons(admission) == (False, True)
+    admission.lbl_sexo_m.setChecked(True)
+    assert admission.var_sexo.get() == "Masculino"
+    assert sex_buttons(admission) == (True, False)
 
 
-def test_clearing_the_form_does_not_preselect_a_sex(admission, monkeypatch):
+def test_clearing_the_form_returns_to_femenino_for_the_next_patient(
+    admission, monkeypatch
+):
     admission.lbl_sexo_m.setChecked(True)
     assert admission.var_sexo.get() == "Masculino"
     monkeypatch.setattr(admission, "_preguntar_limpiar", lambda *a, **k: True, raising=False)
     admission.limpiar_campos()
-    assert admission.var_sexo.get() == ""
-    assert sex_buttons(admission) == (False, False)
+    assert admission.var_sexo.get() == "Femenino"
+    assert sex_buttons(admission) == (False, True)
 
 
 def test_form_without_sex_is_not_accepted(admission, monkeypatch):
     errors = []
     monkeypatch.setattr(admission, "_highlight_error", lambda widget, message: errors.append(message))
     admission.entry_nombre.insert(0, "PACIENTE SINTETICO")
+    admission.var_sexo.set("")
     assert admission._validar_campos_o_alertar() is None
     assert errors == ["Seleccione explícitamente el sexo del paciente."]
+
+
+def test_admission_source_defaults_new_patients_to_femenino():
+    import ast
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "ADMISION_PYSIDE6_V15/facturacion_tabs_pyside6.py"
+    )
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    values = {
+        node.targets[0].id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Constant)
+    }
+    assert values.get("DEFAULT_NEW_PATIENT_SEX") == "Femenino"
+    text = source.read_text(encoding="utf-8")
+    assert 'self.var_sexo = tk.StringVar(value=DEFAULT_NEW_PATIENT_SEX)' in text
+    assert 'self.var_sexo.set(DEFAULT_NEW_PATIENT_SEX)' in text

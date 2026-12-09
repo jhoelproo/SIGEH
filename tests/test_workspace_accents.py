@@ -21,10 +21,15 @@ from tests.test_workspace_design import app as app
 
 
 def test_sidebar_and_catalog_add_have_vivid_accents(billing):
+    # Phase 3 hierarchy: "Nuevo ítem" is the sidebar's only filled action;
+    # other navigation is neutral, and the bottom "Añadir" is the secondary
+    # keyboard path because every catalog row has its own add button.
     assert billing.btn_add_catalog_item.property("accentTone") == "green"
-    assert billing.btn_import_meds.property("accentTone") == "amber"
+    assert "qlineargradient" in billing.btn_add_catalog_item.styleSheet()
+    assert billing.btn_import_meds.property("accentTone") == "neutral"
+    assert "qlineargradient" not in billing.btn_import_meds.styleSheet()
     assert billing.btn_add.property("accentTone") == "green"
-    assert "qlineargradient" in billing.btn_add.styleSheet()
+    assert "qlineargradient" not in billing.btn_add.styleSheet()
 
 
 def test_catalog_pagination_color_preserves_first_last_behavior(billing):
@@ -246,7 +251,7 @@ def test_original_main_window_color_pass_keeps_new_styles(billing):
     arrow = QToolButton(billing.catalog_panel)
     arrow.setObjectName("SpinArrowBtn")
     app.MainWindow.apply_button_colors(billing)
-    assert "qlineargradient" in billing.btn_add.styleSheet()
+    assert billing.btn_add.property("accentTone") == "green"
     assert "qlineargradient" in billing.btn_add_catalog_item.styleSheet()
     assert arrow.property("accentTone") == "blue"
     controller = billing.catalog_workspace

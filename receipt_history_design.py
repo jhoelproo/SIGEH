@@ -20,7 +20,7 @@ from workspace_design import (
     DetailResponsive,
     metric_row,
     title,
-    workspace_styles,
+    replace_workspace_styles,
 )
 from workspace_selection import RowSelectionChecks
 from workspace_accents import (
@@ -323,7 +323,7 @@ class ReceiptHistoryWorkspace:
 
 def apply_history_design_theme(history, dark):
     history._history_design_dark = bool(dark)
-    history.setStyleSheet(history.styleSheet() + workspace_styles(dark))
+    replace_workspace_styles(history, dark)
     controller = history.history_workspace
     style_action(controller.advanced_button, "blue", dark, filled=False, compact=True)
     apply_metric_theme(history.metrics_widget, dark)
@@ -331,21 +331,23 @@ def apply_history_design_theme(history, dark):
     controller.status_delegate.dark = bool(dark)
     controller.row_delegate.dark = bool(dark)
     history.table.viewport().update()
-    for button, tone in (
-        (history.btn_open_receipt, "blue"),
-        (history.btn_edit_receipt, "blue"),
-        (history.btn_authorization, "blue"),
-        (history.btn_validate_receipt, "green"),
-        (history.btn_bulk_invoice, "green"),
-        (history.btn_delete_receipt, "red"),
-        (history.btn_search, "blue"),
-        (history.btn_clear_filters, "blue"),
-        (history.btn_trash, "amber"),
+    # Validation and bulk invoicing are the decisions; the rest navigate.
+    for button, tone, filled in (
+        (history.btn_open_receipt, "blue", False),
+        (history.btn_edit_receipt, "blue", False),
+        (history.btn_authorization, "blue", False),
+        (history.btn_validate_receipt, "green", True),
+        (history.btn_bulk_invoice, "green", True),
+        (history.btn_delete_receipt, "red", False),
+        (history.btn_search, "blue", True),
+        (history.btn_clear_filters, "neutral", False),
+        (history.btn_trash, "amber", False),
     ):
-        style_action(button, tone, dark, compact=True)
+        style_action(button, tone, dark, filled=filled, compact=True)
     for key, button in controller.details.buttons.items():
+        validate = key == "validate"
         style_action(
-            button, "green" if key == "validate" else "blue", dark, compact=True
+            button, "green" if validate else "blue", dark, filled=validate, compact=True
         )
     for card in history.metrics_widget.findChildren(QWidget, "DesignMetricCard"):
         for button in card.findChildren(QPushButton):

@@ -17,7 +17,21 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from sigeh_visual_theme import visual_theme_tokens
+
 RECOMMENDATION_ROLE = int(Qt.ItemDataRole.UserRole) + 1267
+
+
+def recommended_styles(dark):
+    """Row, badge, diagnosis and name rules of a system recommendation."""
+    t = visual_theme_tokens(bool(dark))
+    return (
+        f"QWidget#DesignCatalogRow {{ border-left: 4px solid {t['purple_border']}; "
+        f"background: {t['purple_bg']}; border-radius: 5px; }}",
+        f"color:{t['purple_text']};font-size:9px;font-weight:700;background:transparent;",
+        f"color:{t['text_secondary']};font-size:10px;background:transparent;",
+        f"color:{t['text_primary']};background:transparent;",
+    )
 
 
 class IntegratedCatalogDelegate(QStyledItemDelegate):
@@ -247,7 +261,12 @@ class CatalogWorkspace:
         label.setAttribute(Qt.WA_TransparentForMouseEvents)
         suggestion = item.data(RECOMMENDATION_ROLE)
         if suggestion:
-            label = self.recommended_label(row, label, suggestion)
+            label = self.recommended_label(
+                row,
+                label,
+                suggestion,
+                dark=bool(getattr(self.window, "is_dark_mode", True)),
+            )
         price_label = QLabel(f"RD$ {float(price):,.2f}")
         price_label.setObjectName("CatalogPrice")
         price_label.setToolTip(price_label.text())
@@ -274,30 +293,39 @@ class CatalogWorkspace:
         return row
 
     @staticmethod
-    def recommended_label(row, name_label, suggestion):
+    def recommended_label(row, name_label, suggestion, dark=True):
         row.recommended = True
         row.setProperty("recommendation", True)
-        row.setStyleSheet(
-            "QWidget#DesignCatalogRow { border-left: 5px solid #b768ff; "
-            "background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #48246b,stop:1 #17243c); "
-            "border-radius: 5px; }"
-        )
         column = QWidget()
         column.setMinimumWidth(0)
         layout = QVBoxLayout(column)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(1)
         badge = QLabel("Recomendado por el sistema")
-        badge.setStyleSheet(
-            "color:#e6c6ff;font-size:9px;font-weight:700;background:transparent;"
-        )
         diagnosis = CatalogNameLabel("Para: " + "; ".join(suggestion["diagnoses"]))
-        diagnosis.setStyleSheet("color:#d6c4ed;font-size:10px;background:transparent;")
-        name_label.setStyleSheet("color:#ffffff;background:transparent;")
+        row.recommendation_labels = (badge, diagnosis, name_label)
+        CatalogWorkspace.paint_recommended(row, dark)
         layout.addWidget(badge)
         layout.addWidget(name_label)
         layout.addWidget(diagnosis)
         return column
+
+    @staticmethod
+    def paint_recommended(row, dark):
+        row_style, badge_style, diagnosis_style, name_style = recommended_styles(dark)
+        row.setStyleSheet(row_style)
+        badge, diagnosis, name_label = row.recommendation_labels
+        badge.setStyleSheet(badge_style)
+        diagnosis.setStyleSheet(diagnosis_style)
+        name_label.setStyleSheet(name_style)
+
+    def apply_theme(self, dark):
+        """Repaint visible recommendations; other rows follow the card sheet."""
+        for widget in self.window.source_lists.values():
+            for index in range(widget.count()):
+                row = widget.itemWidget(widget.item(index))
+                if getattr(row, "recommendation_labels", None):
+                    self.paint_recommended(row, dark)
 
     def add(self, widget, item):
         widget.setCurrentItem(item)

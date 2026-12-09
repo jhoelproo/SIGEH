@@ -9,6 +9,12 @@ def qt_application():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.fixture(autouse=True)
+def isolated_program_data(tmp_path_factory, monkeypatch):
+    """The launcher keeps a station copy under %PROGRAMDATA%; never the real one."""
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path_factory.mktemp("programdata")))
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_teardown(item):
     yield

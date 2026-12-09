@@ -30,9 +30,11 @@ from admission_contract import (
     assess_coverage,
     normalize_service_type,
 )
-from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, patient_autocomplete_name, restore_attention_demographics
+from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, normalize_patient_sex, patient_autocomplete_name, restore_attention_demographics
+from patient_birth_date import stored_birth_date
 from patient_directory import (
     POSTGRES_PATIENT_DIRECTORY_SCHEMA,
+    repair_patient_directory_sex,
     upsert_patient_from_attention_connection,
 )
 from sqlite_write_coordinator import (
@@ -1831,6 +1833,7 @@ def install_central_hybrid_schema(connection: Any) -> None:
 
     repair_urgency_projection(connection)
     repair_admission_authorship(connection)
+    repair_patient_directory_sex(connection)
 
 
 class OfflineAdmissionStore:
@@ -1918,6 +1921,11 @@ class OfflineAdmissionStore:
             self._add_column(con, "pacientes", "nss_clean", "TEXT")
             self._add_column(con, "pacientes", "version", "INTEGER NOT NULL DEFAULT 1")
             self._add_column(con, "pacientes", "origin_device_id", "TEXT")
+            # Also added by the v20 migration; repeated here so the outbox
+            # triggers never reference a missing column.
+            self._add_column(con, "pacientes", "fecha_nacimiento", "TEXT")
+            self._add_column(con, "pacientes", "sexo", "TEXT")
+            self._add_column(con, "atenciones", "fecha_nacimiento", "TEXT")
             self._add_column(con, "atenciones", "global_attention_id", "TEXT")
             self._add_column(con, "atenciones", "global_patient_id", "TEXT")
             self._add_column(
@@ -2146,6 +2154,7 @@ class OfflineAdmissionStore:
                               'turn_id',COALESCE(c.operational_turn_id,a.turno_id),
                               'local_turn_id',a.turno_id,'name',a.nombre,'sex',a.sexo,
                               'age',a.edad_num,'age_unit',a.unidad,
+                              'birth_date',a.fecha_nacimiento,
                               'cedula',a.cedula,'phone',a.telefono,
                               'address',a.direccion,'nationality',a.nacionalidad,
                               'ars',a.ars,'nss',a.nss,'detail_sheet',a.hoja,
@@ -2187,7 +2196,7 @@ class OfflineAdmissionStore:
               WHERE a.id=NEW.id AND c.singleton=1;
             END;
             CREATE TRIGGER trg_admission_sync_attention_update
-            AFTER UPDATE OF nombre,sexo,edad_num,unidad,cedula,telefono,direccion,nacionalidad,
+            AFTER UPDATE OF nombre,sexo,edad_num,unidad,fecha_nacimiento,cedula,telefono,direccion,nacionalidad,
                             ars,hoja,fecha,hora,tipo_atencion,estado,nss,turno_id,
                             es_reingreso,atencion_origen_id,motivo_reingreso,autorizado_por
             ON atenciones
@@ -2249,6 +2258,7 @@ class OfflineAdmissionStore:
                               'turn_id',COALESCE(a.operational_turn_id,a.turno_id),
                               'local_turn_id',a.turno_id,'name',a.nombre,'sex',a.sexo,
                               'age',a.edad_num,'age_unit',a.unidad,
+                              'birth_date',a.fecha_nacimiento,
                               'cedula',a.cedula,'phone',a.telefono,
                               'address',a.direccion,'nationality',a.nacionalidad,
                               'ars',a.ars,'nss',a.nss,'detail_sheet',a.hoja,
@@ -3486,6 +3496,15 @@ class OfflineAdmissionStore:
                     ).fetchone()
                 if patient:
                     patient_id = int(patient[0])
+                    remote_sex = normalize_patient_sex(payload.get("sex"))
+                    if remote_sex and "sexo" in patient_columns:
+                        # Fill a missing sex only: a replayed older event never
+                        # overrides what this station already knows.
+                        con.execute(
+                            "UPDATE pacientes SET sexo=? WHERE id=? "
+                            "AND TRIM(COALESCE(sexo,''))=''",
+                            (remote_sex, patient_id),
+                        )
                 elif existing:
                     patient_id = int(
                         con.execute(
@@ -3498,9 +3517,10 @@ class OfflineAdmissionStore:
                         "pacientes",
                         {
                             "nombre": patient_autocomplete_name(payload.get("name")) or "SIN NOMBRE",
-                            "sexo": str(payload.get("sex") or ""),
+                            "sexo": normalize_patient_sex(payload.get("sex")) or None,
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
+                            "fecha_nacimiento": stored_birth_date(payload.get("birth_date")) or None,
                             "cedula": str(payload.get("cedula") or ""),
                             "telefono": str(payload.get("phone") or ""),
                             "direccion": str(payload.get("address") or ""),
@@ -3570,6 +3590,8 @@ class OfflineAdmissionStore:
                     }
                     updates.update({
                         column: (_as_int_or_none(payload[field]) if field == "age"
+                                 else stored_birth_date(payload[field]) or None
+                                 if field == "birth_date"
                                  else str(payload[field] or ""))
                         for field, column in ATTENTION_DEMOGRAPHIC_FIELDS.items()
                         if field in payload
@@ -3610,6 +3632,7 @@ class OfflineAdmissionStore:
                             "sexo": str(payload.get("sex") or ""),
                             "edad_num": _as_int_or_none(payload.get("age")),
                             "unidad": str(payload.get("age_unit") or "Años"),
+                            "fecha_nacimiento": stored_birth_date(payload.get("birth_date")) or None,
                             "cedula": str(payload.get("cedula") or ""),
                             "telefono": str(payload.get("phone") or ""),
                             "direccion": str(payload.get("address") or ""),
@@ -8207,6 +8230,8 @@ class AdmissionCloudRepository:
                 nationality=str(payload.get("nationality") or ""),
                 ars=ars,
                 server_revision=int(version),
+                birth_date=str(payload.get("birth_date") or ""),
+                sex=str(payload.get("sex") or ""),
             )
         snapshot_hash = hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")

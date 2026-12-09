@@ -92,10 +92,12 @@ def test_v18_migration_adds_rectification_audit_columns_after_verified_backup(
             row[1] for row in connection.execute("PRAGMA table_info(atenciones)")
         }
         migration = connection.execute(
-            "SELECT name,details_json FROM schema_migrations WHERE version=19"
+            "SELECT name,details_json FROM schema_migrations WHERE version=?",
+            (db_migrations.LATEST_SCHEMA_VERSION,),
         ).fetchone()
     assert set(correction_columns) <= migrated_columns
+    # One step brings any v11-v19 station to the latest schema.
     assert migration == (
-        "attention_rectification_audit_metadata",
-        '{"from_version": 18}',
+        "patient_birth_date_and_sex",
+        '{"from_version": 18, "patients_with_sex": 0}',
     )

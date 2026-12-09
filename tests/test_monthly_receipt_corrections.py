@@ -280,6 +280,10 @@ def test_saved_list_name_refreshes_admission_consumer(qt, monkeypatch):
             app, "FloatingToast", lambda *_args: SimpleNamespace(show=lambda: None)
         )
         monkeypatch.setattr(page, "load_selected_batch", lambda: None)
+        from tests.test_monthly_ars_form_state import run_worker_now
+
+        # The save runs in MonthlyBatchWorker; run it inline here.
+        monkeypatch.setattr(page, "_start_monthly_worker", run_worker_now)
         page.edit_selected_patient()
         assert update.call_args.kwargs["patient_name"] == "NOMBRE CORREGIDO"
         refresh.assert_called_once()

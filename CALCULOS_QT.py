@@ -95,7 +95,9 @@ from client_security import (
     require_password_strength,
 )
 from update_controls import UpdateCheckControl
+from diagnostic_export import create_diagnostic_button
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
+from sigeh_visual_theme import apply_button_role, owner_is_dark
 from self_pay_billing import (
     COVERAGE_LABELS,
     CONTRIBUTIVE_TARIFF,
@@ -3565,6 +3567,16 @@ def db_init():
 
 
 _BOOTSTRAP_REQUIRED_SCHEMA = {
+    # Patient lookups and attention sync read these columns on every station.
+    "admission_patient_directory": {
+        "global_patient_id",
+        "cedula_normalized",
+        "nss_normalized",
+        "server_revision",
+        "birth_date",
+        "sex",
+    },
+    "admission_patient_directory_backfills": {"name"},
     "receipt_self_pay": {
         "receipt_id",
         "coverage",
@@ -3745,6 +3757,42 @@ def _read_database_schema_state(con) -> tuple[bool, bool, list[str]]:
     return bool(marker), compatible, missing
 
 
+def _install_patient_directory_columns(con):
+    """Add the directory columns newer stations read, without the full migration."""
+    from patient_directory import (
+        POSTGRES_PATIENT_DIRECTORY_SCHEMA,
+        repair_patient_directory_sex,
+    )
+
+    con.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        ("admission-patient-directory-columns-v1",),
+    )
+    execute_script = getattr(con, "executescript", None)
+    if callable(execute_script):
+        execute_script(POSTGRES_PATIENT_DIRECTORY_SCHEMA)
+    else:
+        for statement in POSTGRES_PATIENT_DIRECTORY_SCHEMA.split(";"):
+            if statement.strip():
+                con.execute(statement)
+    repair_patient_directory_sex(con)
+
+
+def _repair_patient_directory_sex_once():
+    """Run the one-time sex fill a skipped migration never ran; never blocks startup."""
+    from patient_directory import repair_patient_directory_sex
+
+    try:
+        with db_connect() as con:
+            repair_patient_directory_sex(con)
+    except Exception as exc:
+        write_main_app_log(
+            "PATIENT_DIRECTORY_SEX_REPAIR_SKIPPED",
+            stage="DB_MIGRATION_CHECK",
+            details=type(exc).__name__,
+        )
+
+
 def _complete_database_schema_preparation(status):
     from client_security import ensure_schema as ensure_client_security_schema
     from diagnosis_recommendation_schema import ensure_schema
@@ -3753,6 +3801,7 @@ def _complete_database_schema_preparation(status):
         ensure_schema(con)
     with db_connect() as con:
         ensure_client_security_schema(con)
+    _repair_patient_directory_sex_once()
     return status
 
 
@@ -3823,6 +3872,11 @@ def prepare_database_schema() -> str:
             "table:billing_closure_dispatch_policy",
         }
         quantitative_closure_tables = {"table:billing_reporting_policy", "table:billing_close_snapshots"}
+        patient_directory_columns = {
+            "column:admission_patient_directory.birth_date",
+            "column:admission_patient_directory.sex",
+            "table:admission_patient_directory_backfills",
+        }
         if missing and set(missing).issubset({"table:receipt_self_pay", "column:receipt_self_pay.paid_at"}):
             from self_pay_billing import install_schema as install_self_pay_schema
             from billing_close_store import install_close_snapshot_schema
@@ -3843,6 +3897,9 @@ def prepare_database_schema() -> str:
                 from billing_closure_categories import install_closure_categories
 
                 install_closure_categories(con)
+        elif missing and set(missing).issubset(patient_directory_columns):
+            with db_connect() as con:
+                _install_patient_directory_columns(con)
         elif missing and set(missing).issubset(operational_snapshot_columns):
             with db_connect() as con:
                 if "column:admission_operational_sessions.operational_revision" in missing:
@@ -7287,8 +7344,12 @@ class AdmissionDocumentResolver:
                 "La identidad del documento no coincide con la atención seleccionada."
             )
         from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, restore_attention_demographics
+        # The sheet does not print the birth date: attentions saved before
+        # it existed must not cost an extra query.
         if resolved_identity.global_attention_id and any(
-            field not in payload for field in ATTENTION_DEMOGRAPHIC_FIELDS
+            field not in payload
+            for field in ATTENTION_DEMOGRAPHIC_FIELDS
+            if field != "birth_date"
         ):
             with self.connection_factory() as con:
                 payload = restore_attention_demographics(
@@ -7309,6 +7370,9 @@ class AdmissionDocumentResolver:
             "Embarazada": bool(payload.get("pregnant") or payload.get("embarazada")),
             "Edad_num": int(age) if age not in (None, "") else None,
             "Unidad": payload.get("age_unit") or payload.get("unidad") or "Años",
+            "FechaNacimiento": payload.get("birth_date")
+            or payload.get("fecha_nacimiento")
+            or "",
             "Cédula": payload.get("cedula") or projection.get("cedula_snapshot") or "",
             "Teléfono": payload.get("phone") or payload.get("telefono") or "",
             "Dirección": payload.get("address") or payload.get("direccion") or "",
@@ -10028,6 +10092,7 @@ def _query_monthly_batch_receipts(con, batch_id: int, included: bool = True):
                    r.insurance_document_type AS receipt_document_type,
                    r.insurance_document_number AS receipt_document_number,
                    r.specialty_snapshot AS receipt_specialty,
+                   r.dx AS receipt_diagnosis,
                    CASE WHEN NULLIF(TRIM(COALESCE(r.specialty_snapshot,'')),'') IS NULL
                    THEN (SELECT jsonb_build_object('specialty',p.specialty,
                          'latest_payload_json',jsonb_build_object(
@@ -10881,6 +10946,8 @@ def update_monthly_batch_receipt_export_data(
     expected_patient_name: str | None = None,
     service_date: str | None = None,
     expected_service_date: str | None = None,
+    diagnosis: str | None = None,
+    expected_diagnosis: str | None = None,
 ) -> None:
     user, _permission_username = _require_receipt_permission(user, PERMISSION_MANAGE_BILLING_LISTS, "Tu rol no puede corregir listados mensuales.")
     from receipt_list_consistency import normalize_list_metadata
@@ -10904,6 +10971,7 @@ def update_monthly_batch_receipt_export_data(
         monthly_metadata_changes,
         optional_service_date,
         require_expected_date,
+        require_expected_diagnosis,
     )
 
     patient_name = optional_patient_name(patient_name)
@@ -10936,6 +11004,7 @@ def update_monthly_batch_receipt_export_data(
             raise ValueError("Solo se pueden corregir expedientes pendientes.")
         require_expected_name(receipt, expected_patient_name)
         require_expected_date(receipt, expected_service_date)
+        require_expected_diagnosis(receipt, expected_diagnosis)
         changes = monthly_metadata_changes(
             receipt,
             document_type=document_type,
@@ -10944,6 +11013,7 @@ def update_monthly_batch_receipt_export_data(
             specialty=specialty,
             patient_name=patient_name,
             service_date=service_date,
+            diagnosis=diagnosis,
         )
         update_header_key(con, receipt, changes, username, _guard_active_receipt_duplicate)
         if patient_name is not None:
@@ -14706,35 +14776,7 @@ def get_effective_price(category: str, stored_price: float) -> float:
     return round(stored_price, 2)
 
 def set_button_role(button: QPushButton, role: str, *, is_dark: bool = False):
-    tokens = visual_theme_tokens(bool(is_dark))
-    role_key = {
-        "success": "success",
-        "danger": "danger",
-        "warning": "warning",
-        "info": "primary",
-        "report": "primary",
-        "primary": "primary",
-        "neutral": "neutral",
-        "secondary": "secondary",
-    }.get(str(role or "").lower(), "primary")
-    button.setProperty("visualRole", role_key)
-    base = tokens[f"button_{role_key}_bg"]
-    hover = tokens[f"button_{role_key}_hover"]
-    text = tokens[f"button_{role_key}_text"]
-    pressed = tokens["button_primary_hover"] if role_key != "neutral" else tokens["border_strong"]
-    border = f"1px solid {tokens['border']}" if role_key in {"neutral", "secondary"} else "none"
-    disabled_bg = tokens["input_disabled_bg"]
-    disabled_text = tokens["text_disabled"]
-    disabled_border = tokens["border"]
-    button.setStyleSheet(
-        f"QPushButton {{ background-color: {base}; color: {text}; "
-        f"border: {border}; border-radius: 8px; padding: 8px 14px; "
-        "min-height: 20px; font-weight: 700; }"
-        f"QPushButton:hover {{ background-color: {hover}; }}"
-        f"QPushButton:pressed {{ background-color: {pressed}; padding-top: 9px; padding-bottom: 7px; }}"
-        f"QPushButton:focus {{ outline: none; border: 2px solid {tokens['border_focus']}; }}"
-        f"QPushButton:disabled {{ background-color: {disabled_bg}; color: {disabled_text}; border-color: {disabled_border}; }}"
-    )
+    apply_button_role(button, role, is_dark=bool(is_dark))
 
 
 def apply_combo_popup_theme(combo: QComboBox, is_dark: bool) -> None:
@@ -14805,8 +14847,22 @@ def resolve_startup_theme_is_dark(startup_data=None, *, fallback=None) -> bool:
     return load_boot_theme_preference() if fallback is None else bool(fallback)
 
 
+def widget_is_dark(widget) -> bool:
+    """Theme of the nearest owner that knows it (page or main window)."""
+    return owner_is_dark(widget)
+
+
+def set_label_tone(label: QLabel, tone: str) -> None:
+    """Switch a label's ``tone`` property so the themed sheet restyles it."""
+    label.setProperty("tone", tone)
+    label.style().unpolish(label)
+    label.style().polish(label)
+
+
 def refresh_button_roles(root: QWidget, is_dark: bool) -> None:
     """Reapply semantic button roles after a live theme transition."""
+    if not hasattr(root, "findChildren"):
+        return
     for button in root.findChildren(QPushButton):
         role = button.property("visualRole")
         if role:
@@ -24746,13 +24802,16 @@ class MonthlyReceiptEditorDialog(QDialog):
         root.addWidget(patient)
 
         hint = QLabel(
-            "El nombre, la fecha, la identificación, la autorización y la especialidad "
-            "se actualizan en el recibo y sus listados pendientes. Si está vinculado, "
-            "también se corrigen en Admisión. La corrección queda registrada."
+            "El nombre, la fecha, la identificación, la autorización, la especialidad "
+            "y el diagnóstico se actualizan en el recibo y sus listados pendientes. "
+            "Si está vinculado, también se corrigen en Admisión. La corrección queda "
+            "registrada."
         )
         hint.setWordWrap(True)
+        hint_tokens = visual_theme_tokens(widget_is_dark(parent))
         hint.setStyleSheet(
-            "background:#EAF4FA; color:#164E63; border:1px solid #BAE6FD; "
+            f"background:{hint_tokens['info_bg']}; color:{hint_tokens['info_text']}; "
+            f"border:1px solid {hint_tokens['border_subtle']}; "
             "border-radius:6px; padding:8px;"
         )
         root.addWidget(hint)
@@ -24791,6 +24850,23 @@ class MonthlyReceiptEditorDialog(QDialog):
             receipt.get("specialty_snapshot") or "EMERGENCIOLOGÍA", choices
         )
         self._install_service_date()
+        self._original_diagnosis = str(
+            receipt.get("receipt_diagnosis") or receipt.get("dx") or ""
+        )
+        self.diagnosis = QLineEdit(self._original_diagnosis)
+        self.diagnosis.setPlaceholderText("Diagnóstico del recibo")
+        self.diagnosis.setMaxLength(300)
+        controller = getattr(
+            parent.window() if parent is not None else None,
+            "recommendation_controller",
+            None,
+        )
+        if controller is not None:
+            from diagnosis_recommendation_ui import DiagnosisCompletion
+
+            self._diagnosis_completion = DiagnosisCompletion(
+                self.diagnosis, controller.catalog, self
+            )
         self.document_label = QLabel(self.document_type.currentText())
         self.document_type.currentTextChanged.connect(self.document_label.setText)
         for row, column, caption, control in (
@@ -24799,6 +24875,7 @@ class MonthlyReceiptEditorDialog(QDialog):
             (4, 0, self.document_label, self.document_number),
             (4, 1, "Especialidad", self.specialty),
             (6, 0, "Fecha de servicio", self.service_date),
+            (6, 1, "Diagnóstico", self.diagnosis),
         ):
             self._add_correction_control(form, row, column, caption, control)
         self.document_number.setMaxLength(24)
@@ -24838,6 +24915,15 @@ class MonthlyReceiptEditorDialog(QDialog):
             "expected_patient_name": self._original_patient_name,
             "service_date": self.service_date.date().toString("yyyy-MM-dd"),
             "expected_service_date": self._original_service_date or None,
+            # Unchanged text keeps the stored diagnosis exactly as it is.
+            **(
+                {
+                    "diagnosis": self.diagnosis.text().strip(),
+                    "expected_diagnosis": self._original_diagnosis,
+                }
+                if self.diagnosis.text().strip() != self._original_diagnosis.strip()
+                else {}
+            ),
         }
 
 
@@ -24887,6 +24973,208 @@ def run_billing_status_dialog(parent, receipt, target, actor):
         QMessageBox.critical(parent, "Estado de facturación", str(exc))
         return False
     return True
+
+
+class BatchBillingStatusDialog(QDialog):
+    """Review several receipts and confirm the ready ones as invoiced at once."""
+
+    def __init__(self, receipts, actor=None, parent=None):
+        super().__init__(parent)
+        self.actor = dict(actor or {})
+        self.setWindowTitle("Confirmar como facturado")
+        self.setMinimumWidth(820)
+        self.rows = []
+        for receipt in receipts:
+            try:
+                preflight = get_receipt_audit_preflight(int(receipt["id"]), self.actor)
+            except Exception as exc:
+                preflight = {"ready": False, "blockers": [str(exc)], "warnings": []}
+            self.rows.append((receipt, preflight))
+        ready = self.ready_receipts()
+        root = QVBoxLayout(self)
+        title = QLabel("CONFIRMAR COMO FACTURADO")
+        title.setStyleSheet(
+            "font-size: 16pt; font-weight: 900; "
+            f"color: {visual_theme_tokens(widget_is_dark(parent))['accent']};"
+        )
+        root.addWidget(title)
+        total = sum(float(receipt.get("total") or 0) for receipt in ready)
+        summary = QLabel(
+            f"{len(ready)} de {len(self.rows)} recibo(s) listos para confirmar · "
+            f"RD$ {total:,.2f}. Los que requieren corrección no se confirmarán."
+        )
+        summary.setWordWrap(True)
+        summary.setObjectName("AuditSummary")
+        root.addWidget(summary)
+        self.table = QTableWidget(len(self.rows), 5)
+        self.table.setHorizontalHeaderLabels(
+            ["Recibo", "Paciente", "Total", "Diagnóstico", "Prevalidación"]
+        )
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        for row, (receipt, preflight) in enumerate(self.rows):
+            state = (
+                "LISTO"
+                if self._is_ready(preflight)
+                else "REQUIERE CORRECCIÓN: " + "; ".join(preflight.get("blockers") or [])
+            )
+            for column, value in enumerate((
+                receipt.get("numero", ""),
+                receipt.get("nombre", ""),
+                f"RD$ {float(receipt.get('total') or 0):,.2f}",
+                receipt.get("dx") or "Pendiente",
+                state,
+            )):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                self.table.setItem(row, column, item)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.table.setColumnWidth(1, 220)
+        self.table.setColumnWidth(3, 170)
+        root.addWidget(self.table, 1)
+        checklist_group = QGroupBox(
+            "Lista de verificación de auditoría (se aplica a cada recibo listo)"
+        )
+        checklist_layout = QVBoxLayout(checklist_group)
+        self.checkboxes = {}
+        for key, label in AUDIT_CHECKLIST_ITEMS.items():
+            checkbox = QCheckBox(label)
+            checkbox.setEnabled(bool(ready))
+            self.checkboxes[key] = checkbox
+            checklist_layout.addWidget(checkbox)
+        evidence = QLabel(
+            "Cada recibo guardará esta lista, su prevalidación, su riesgo, el usuario "
+            "y la hora como evidencia de auditoría."
+        )
+        evidence.setWordWrap(True)
+        checklist_layout.addWidget(evidence)
+        root.addWidget(checklist_group)
+        form = QFormLayout()
+        self.reference = QLineEdit()
+        self.reference.setPlaceholderText(
+            "Número de factura, lote o referencia externa (opcional)"
+        )
+        self.observation = QTextEdit()
+        self.observation.setPlaceholderText("Observación de auditoría (opcional)")
+        self.observation.setMaximumHeight(80)
+        self.unlinked_reason = QLineEdit()
+        self.unlinked_reason.setPlaceholderText(
+            "Motivo obligatorio para los recibos sin atención vinculada"
+        )
+        form.addRow("Referencia:", self.reference)
+        if self._needs_unlinked_reason():
+            form.addRow("Motivo sin vínculo:", self.unlinked_reason)
+        form.addRow("Observación:", self.observation)
+        root.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
+        ok = buttons.button(QDialogButtonBox.Ok)
+        ok.setText(f"Confirmar {len(ready)} como facturado(s)")
+        ok.setEnabled(bool(ready))
+        set_button_role(ok, "success")
+        buttons.button(QDialogButtonBox.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    @staticmethod
+    def _is_ready(preflight):
+        return bool(preflight.get("ready")) and not preflight.get("blockers")
+
+    def ready_receipts(self):
+        return [receipt for receipt, preflight in self.rows if self._is_ready(preflight)]
+
+    def _needs_unlinked_reason(self):
+        return any(
+            self._is_ready(preflight) and not preflight.get("admission_attention_id")
+            for _receipt, preflight in self.rows
+        )
+
+    def _accept(self):
+        if not self.ready_receipts():
+            return
+        if self._needs_unlinked_reason() and len(self.unlinked_reason.text().strip()) < 8:
+            QMessageBox.warning(
+                self,
+                "Motivo requerido",
+                "Indica un motivo claro para confirmar recibos sin atención vinculada.",
+            )
+            self.unlinked_reason.setFocus()
+            return
+        if not all(checkbox.isChecked() for checkbox in self.checkboxes.values()):
+            QMessageBox.warning(
+                self,
+                "Lista incompleta",
+                "Debes confirmar todos los puntos de la lista de verificación.",
+            )
+            return
+        self.accept()
+
+    def values_for(self, receipt):
+        preflight = next(
+            found for item, found in self.rows if item is receipt
+        )
+        return {
+            "reason": (
+                self.unlinked_reason.text().strip()
+                if not preflight.get("admission_attention_id")
+                else ""
+            ),
+            "reason_code": "",
+            "observation": self.observation.toPlainText().strip(),
+            "reference": self.reference.text().strip(),
+            "checklist": {
+                key: checkbox.isChecked() for key, checkbox in self.checkboxes.items()
+            },
+        }
+
+
+def confirm_receipts_as_invoiced(parent, receipt_ids, actor) -> list[int]:
+    """Review and confirm several receipts in one step; return the confirmed IDs."""
+    receipt_ids = list(dict.fromkeys(int(value) for value in receipt_ids))
+    if not receipt_ids or not user_has_permission(actor, PERMISSION_VALIDATE_RECEIPT):
+        return []
+    try:
+        receipts = [get_recibo_data(receipt_id) for receipt_id in receipt_ids]
+    except Exception as exc:
+        QMessageBox.critical(parent, "Consultar recibo", str(exc))
+        return []
+    receipts = [receipt for receipt in receipts if receipt]
+    if len(receipts) == 1:
+        confirmed = run_billing_status_dialog(
+            parent, receipts[0], BILLING_INVOICED, actor
+        )
+        return [int(receipts[0]["id"])] if confirmed else []
+    dialog = BatchBillingStatusDialog(receipts, actor=actor, parent=parent)
+    if dialog.exec() != QDialog.Accepted:
+        return []
+    confirmed, failures = [], []
+    QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+        for receipt in dialog.ready_receipts():
+            try:
+                change_receipt_billing_status(
+                    int(receipt["id"]), BILLING_INVOICED, actor,
+                    **dialog.values_for(receipt),
+                )
+                confirmed.append(int(receipt["id"]))
+            except Exception as exc:
+                failures.append(f"Recibo {receipt.get('numero', '')}: {exc}")
+    finally:
+        QApplication.restoreOverrideCursor()
+    if failures:
+        QMessageBox.warning(
+            parent,
+            "Confirmar como facturado",
+            f"Se confirmaron {len(confirmed)} recibo(s). No se pudieron confirmar:\n"
+            + "\n".join(failures),
+        )
+    return confirmed
+
+
+def invoice_pending(receipt) -> bool:
+    """A receipt that can still be confirmed as invoiced."""
+    status = receipt.get("estado_facturacion") or BILLING_UNCLASSIFIED
+    return status in (BILLING_PENDING, BILLING_UNCLASSIFIED)
 
 
 class MonthlyBatchCandidateSelectionDialog(QDialog):
@@ -24978,7 +25266,7 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         buttons.button(QDialogButtonBox.Cancel).setText("Cerrar")
         self.invoice_button = QPushButton("Revisar y confirmar como facturado")
         self.invoice_button.setAutoDefault(False)
-        set_button_role(self.invoice_button, "success")
+        set_button_role(self.invoice_button, "success", is_dark=widget_is_dark(parent))
         self.invoice_button.clicked.connect(self._invoice_current)
         buttons.addButton(self.invoice_button, QDialogButtonBox.ActionRole)
         buttons.accepted.connect(self._accept_selected)
@@ -25062,45 +25350,46 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         self._update_summary(len(matching_keys), message)
         self._update_invoice_action()
 
+    def _invoice_targets(self) -> list[str]:
+        """Checked receipts still to invoice; without checks, the current row."""
+        keys = self.selected_keys_in_source_order()
+        if not keys:
+            row = selected_table_row(self.table)
+            keys = [self.table.item(row, 0).text()] if row is not None else []
+        return [
+            key for key in keys
+            if key.startswith("R:") and invoice_pending(self._candidate_by_key[key])
+        ]
+
     def _selected_invoice_candidate(self):
-        row = selected_table_row(self.table)
-        if row is None:
-            return None
-        key = self.table.item(row, 0).text()
-        candidate = self._candidate_by_key[key]
-        status = candidate.get("estado_facturacion") or BILLING_UNCLASSIFIED
-        if key.startswith("R:") and status in (BILLING_PENDING, BILLING_UNCLASSIFIED):
-            return row, key, candidate
-        return None
+        targets = self._invoice_targets()
+        return targets or None
 
     def _update_invoice_action(self):
         allowed = user_has_permission(self.billing_actor, PERMISSION_VALIDATE_RECEIPT)
+        targets = self._invoice_targets() if allowed else []
         self.invoice_button.setVisible(allowed)
-        self.invoice_button.setEnabled(
-            allowed and self._selected_invoice_candidate() is not None
-        )
+        self.invoice_button.setText(f"Confirmar como facturado ({len(targets)})")
+        self.invoice_button.setEnabled(bool(targets))
 
     def _invoice_current(self):
-        selected = self._selected_invoice_candidate()
-        if selected is None or not user_has_permission(
-            self.billing_actor, PERMISSION_VALIDATE_RECEIPT
-        ):
+        keys = self._invoice_targets()
+        if not keys:
             return
-        row, key, candidate = selected
-        try:
-            receipt = get_recibo_data(int(key[2:]))
-        except Exception as exc:
-            QMessageBox.critical(self, "Consultar recibo", str(exc))
+        confirmed = confirm_receipts_as_invoiced(
+            self, [int(key[2:]) for key in keys], self.billing_actor
+        )
+        if not confirmed:
             return
-        if not run_billing_status_dialog(
-            self, receipt, BILLING_INVOICED, self.billing_actor
-        ):
-            return
-        self.confirmed_receipt_ids.add(int(key[2:]))
-        candidate["estado_facturacion"] = BILLING_INVOICED
-        self.table.item(row, 11).setText(billing_status_label(BILLING_INVOICED))
+        label = billing_status_label(BILLING_INVOICED)
+        for row in range(self.table.rowCount()):
+            key = self.table.item(row, 0).text()
+            if key.startswith("R:") and int(key[2:]) in confirmed:
+                self._candidate_by_key[key]["estado_facturacion"] = BILLING_INVOICED
+                self.table.item(row, 11).setText(label)
+        self.confirmed_receipt_ids.update(confirmed)
         self._update_invoice_action()
-        FloatingToast("Recibo confirmado como facturado", self).show()
+        FloatingToast(f"{len(confirmed)} recibo(s) confirmados como facturados", self).show()
 
     def _update_summary(self, visible_count: int, message: str | None = None):
         selected_count = len(self.selected_candidate_keys)
@@ -25136,6 +25425,7 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
         else:
             self.selected_candidate_keys.discard(candidate_key)
         self._apply_filter()
+        self._update_invoice_action()
 
     def _clear_search(self, _checked=False):
         self.search_input.clear()
@@ -25191,6 +25481,9 @@ class MonthlyBatchWorker(QThread):
 
 class MonthlyBillingListsPage(QWidget):
     """Estación de preparación y emisión de expedientes mensuales por ARS."""
+
+    # Emitted from MonthlyBatchWorker; Qt queues it to the loading label.
+    correction_progress = Signal(str)
 
     def __init__(self, current_user: dict, parent=None):
         super().__init__(parent)
@@ -25374,7 +25667,7 @@ class MonthlyBillingListsPage(QWidget):
                 top: -1px; background: {tokens["input_bg"]};
             }}
             QTabWidget#MonthlySectionTabs QTabBar::tab {{
-                min-height: 26px; padding: 10px 18px; margin: 0 4px 0 0;
+                min-height: 20px; padding: 6px 16px; margin: 0 4px 0 0;
                 border: 1px solid {tokens["border"]}; border-radius: 8px 8px 0 0;
                 background: {tokens["alt_bg"]}; color: {tokens["text"]}; font-weight: 800;
             }}
@@ -25396,13 +25689,48 @@ class MonthlyBillingListsPage(QWidget):
                 background: {tokens["input_bg"]}; border: 1px solid {tokens["border"]}; border-radius: 10px;
             }}
             QSplitter#MonthlyMainSplitter::handle {{
-                background: {tokens["border"]}; margin: 0 3px;
+                background: {tokens["border_subtle"]}; margin: 0 3px;
+            }}
+            QWidget#ModernHeaderCard[compact="true"] {{ min-height: 0px; }}
+            QLabel#ModernHeaderIcon[compact="true"] {{
+                min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;
+                border-radius: 8px;
+            }}
+            QLabel#ModernTitle[compact="true"] {{ font-size: 14pt; }}
+            QFrame#AvailableCandidatesBar {{
+                background: {tokens["surface_subtle"]};
+                border: 1px solid {tokens["border_subtle"]};
+                border-left: 3px solid {tokens["accent"]}; border-radius: 8px;
+            }}
+            QFrame#AvailableCandidatesBar QLabel {{ background: transparent; border: none; }}
+            QLabel#AvailableCandidatesTitle {{
+                color: {tokens["text_primary"]}; font-weight: 800;
+            }}
+            QLabel#AvailableCandidatesCount {{ color: {tokens["text_secondary"]}; }}
+            QLabel#MonthlyHint {{ color: {tokens["text_muted"]}; font-size: 8pt; }}
+            QLabel#MonthlyLoadingLabel {{
+                color: {tokens["accent"]}; font-weight: 700; padding: 6px;
+            }}
+            QLabel#MonthlyConfigurationStatus {{ font-weight: 700; padding: 6px; }}
+            QLabel#MonthlyConfigurationStatus[tone="success"] {{
+                color: {tokens["success_text"]};
+            }}
+            QLabel#MonthlyExportChecklist {{ border-radius: 7px; padding: 10px; }}
+            QLabel#MonthlyExportChecklist[tone="danger"] {{
+                background: {tokens["danger_bg"]}; color: {tokens["danger_text"]};
+                border: 1px solid {tokens["danger_soft_border"]};
+            }}
+            QLabel#MonthlyExportChecklist[tone="success"] {{
+                background: {tokens["success_bg"]}; color: {tokens["success_text"]};
+                border: 1px solid {tokens["total_border"]}; font-weight: 700;
             }}
             """
         )
+        refresh_button_roles(self, bool(is_dark))
         from monthly_workspace_design import apply_monthly_design_theme
 
         apply_monthly_design_theme(self, is_dark)
+        self._render_patient_metrics()
 
     def apply_layout_profile(self, snapshot):
         compact = snapshot.applied_profile in (PROFILE_VERY_COMPACT, PROFILE_COMPACT)
@@ -25413,9 +25741,11 @@ class MonthlyBillingListsPage(QWidget):
             margin, margin, margin, margin
         )
         self.monthly_root_layout.setSpacing(spacing)
-        self.section_tabs.tabBar().setExpanding(not compact)
+        # Section and step tabs stay content-sized so they do not compete
+        # with the full-width module tabs above them.
+        self.section_tabs.tabBar().setExpanding(False)
         self.section_tabs.tabBar().setUsesScrollButtons(compact)
-        self.steps.tabBar().setExpanding(not compact)
+        self.steps.tabBar().setExpanding(False)
         self.steps.tabBar().setUsesScrollButtons(compact)
         nav_width = 225 if compact else 280 if standard else 320
         self.monthly_navigator.setMinimumWidth(nav_width)
@@ -25434,8 +25764,10 @@ class MonthlyBillingListsPage(QWidget):
                 (nav_width, 480 if compact else 620),
             )
         row_height = 30 if compact else 34
+        self.saved_batches.verticalHeader().setDefaultSectionSize(row_height)
+        # Batch cards paint two lines (ARS, then period and count).
+        self.batches.verticalHeader().setDefaultSectionSize(44 if compact else 48)
         for table in (self.batches, self.saved_batches):
-            table.verticalHeader().setDefaultSectionSize(row_height)
             table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
             table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.saved_filters_layout.setHorizontalSpacing(6 if compact else 10)
@@ -25594,9 +25926,6 @@ class MonthlyBillingListsPage(QWidget):
                 item = QTableWidgetItem(str(value))
                 item.setData(Qt.UserRole, dict(data))
                 if column == 6:
-                    sent = batch_status_label(data.get("status")) == BATCH_SENT
-                    item.setForeground(QColor("#0B6B45" if sent else "#9A5A00"))
-                    item.setBackground(QColor("#DFF4EA" if sent else "#FFF2CC"))
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
@@ -25876,6 +26205,7 @@ class MonthlyBillingListsPage(QWidget):
         save_row.addWidget(self.save_configuration_button)
         grid.addLayout(save_row, 3, 0, 1, 2)
         self.configuration_status = QLabel()
+        self.configuration_status.setObjectName("MonthlyConfigurationStatus")
         self.configuration_status.setWordWrap(True)
         grid.addWidget(self.configuration_status, 4, 0, 1, 2)
         grid.setRowStretch(5, 1)
@@ -25933,10 +26263,9 @@ class MonthlyBillingListsPage(QWidget):
         layout.addLayout(filters)
 
         self.patients_loading_label = QLabel("Cargando pacientes…")
-        self.patients_loading_label.setStyleSheet(
-            "color:#075985; font-weight:700; padding:6px;"
-        )
+        self.patients_loading_label.setObjectName("MonthlyLoadingLabel")
         self.patients_loading_label.setVisible(False)
+        self.correction_progress.connect(self.patients_loading_label.setText)
         layout.addWidget(self.patients_loading_label)
 
         self.patients = QTableWidget(0, 10)
@@ -25986,6 +26315,13 @@ class MonthlyBillingListsPage(QWidget):
         layout.addWidget(hint)
         actions = QHBoxLayout()
         self.edit_patient_button = QPushButton("Corregir identificación")
+        self.invoice_selected_button = QPushButton("Confirmar como facturado (0)")
+        set_button_role(self.invoice_selected_button, "success")
+        self.invoice_selected_button.setToolTip(
+            "Revisa y confirma como facturados los pacientes seleccionados "
+            "cuyo recibo sigue pendiente."
+        )
+        self.invoice_selected_button.clicked.connect(self.confirm_selected_as_invoiced)
         self.add_receipt_button = QPushButton("Añadir pacientes de la ARS")
         self.add_all_receipts_button = QPushButton("Agregar todo (0)")
         self.candidate_results_label = QLabel("")
@@ -26007,6 +26343,7 @@ class MonthlyBillingListsPage(QWidget):
         )
         self.candidate_date_to.dateChanged.connect(self._candidate_custom_date_changed)
         actions.addWidget(self.edit_patient_button)
+        actions.addWidget(self.invoice_selected_button)
         actions.addWidget(self.add_receipt_button)
         actions.addWidget(self.add_all_receipts_button)
         actions.addWidget(self.candidate_results_label)
@@ -26033,13 +26370,45 @@ class MonthlyBillingListsPage(QWidget):
         self.remove_receipt_button.setToolTip(
             "Retirar los seleccionados solo del listado; conservar recibos e historial."
         )
+        can_invoice = user_has_permission(
+            self.current_user, PERMISSION_VALIDATE_RECEIPT
+        )
+        to_invoice = self._invoice_pending_selection() if can_invoice else []
+        self.invoice_selected_button.setVisible(can_invoice)
+        self.invoice_selected_button.setText(
+            f"Confirmar como facturado ({len(to_invoice)})"
+        )
+        self.invoice_selected_button.setEnabled(
+            bool(to_invoice) and not self._patients_loading
+        )
         if hasattr(self, "monthly_workspace"):
             self.monthly_workspace.update_details()
+
+    def _invoice_pending_selection(self):
+        return [
+            receipt for receipt in self._selected_receipts()
+            if receipt.get("recibo_id") and invoice_pending(receipt)
+        ]
+
+    def confirm_selected_as_invoiced(self, _checked=False):
+        receipts = self._invoice_pending_selection()
+        if not receipts or self._patients_loading:
+            return
+        confirmed = confirm_receipts_as_invoiced(
+            self, [int(receipt["recibo_id"]) for receipt in receipts], self.current_user
+        )
+        if not confirmed:
+            return
+        self.load_selected_batch()
+        FloatingToast(
+            f"{len(confirmed)} recibo(s) confirmados como facturados", self
+        ).show()
 
     def _patients_context_menu(self):
         menu = QMenu(self)
         for button in (
             self.edit_patient_button,
+            self.invoice_selected_button,
             self.search_candidates_button,
             self.add_receipt_button,
             self.add_all_receipts_button,
@@ -26047,6 +26416,7 @@ class MonthlyBillingListsPage(QWidget):
             action = menu.addAction(button.text())
             action.setEnabled(button.isEnabled())
             action.triggered.connect(button.click)
+        self._add_document_type_menu(menu)
         menu.addSeparator()
         select_all = menu.addAction("Seleccionar todos los visibles")
         select_all.setEnabled(
@@ -26064,6 +26434,33 @@ class MonthlyBillingListsPage(QWidget):
         remove.triggered.connect(self.remove_receipt_button.click)
         return menu
 
+    def _add_document_type_menu(self, menu):
+        from monthly_receipt_fields import document_type_key, list_document_options
+
+        selected = self._selected_receipts()
+        submenu = menu.addMenu(f"Cambiar tipo de identificación ({len(selected)})")
+        submenu.setObjectName("MonthlyDocumentTypeMenu")
+        submenu.setToolTipsVisible(True)
+        submenu.setEnabled(
+            bool(selected)
+            and self._is_current_batch_editable()
+            and not self._patients_loading
+            and user_has_permission(self.current_user, PERMISSION_MANAGE_BILLING_LISTS)
+        )
+        kinds = {
+            document_type_key(receipt.get("document_type_snapshot") or "NSS")
+            for receipt in selected
+            if receipt.get("recibo_id")
+        }
+        for kind in list_document_options((self.current_batch or {}).get("ars")):
+            action = submenu.addAction(kind)
+            # A type every selected receipt already has is nothing to change.
+            action.setEnabled(kinds != {document_type_key(kind)})
+            action.triggered.connect(
+                lambda _checked=False, kind=kind: self.change_selected_document_type(kind)
+            )
+        return submenu
+
     def _show_patients_context_menu(self, position):
         index = self.patients.indexAt(position)
         if (
@@ -26080,7 +26477,7 @@ class MonthlyBillingListsPage(QWidget):
         page.setObjectName("MonthlyExportPage")
         layout = QVBoxLayout(page)
         heading = QLabel("Expediente listo para entregar")
-        heading.setStyleSheet("font-size:18pt; font-weight:800; color:#075985;")
+        heading.setObjectName("ModernTitle")
         layout.addWidget(heading)
         description = QLabel(
             "El archivo incluye dos hojas listas para imprimir: la relación "
@@ -26095,6 +26492,7 @@ class MonthlyBillingListsPage(QWidget):
         self.export_summary.setWordWrap(True)
         layout.addWidget(self.export_summary)
         self.export_checklist = QLabel()
+        self.export_checklist.setObjectName("MonthlyExportChecklist")
         self.export_checklist.setWordWrap(True)
         self.export_checklist.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.export_checklist)
@@ -26405,14 +26803,22 @@ class MonthlyBillingListsPage(QWidget):
                     )
                 self.patients.setItem(row, column, item)
             total += float(data.get("total_snapshot") or 0)
-        self.patient_metrics.setText(
-            f"<b>{len(receipts)}</b> pacientes · "
-            f"<span style='color:#0B6B45'>{complete} listos</span> · "
-            f"<span style='color:#A32121'>{len(receipts) - complete} por revisar</span> · "
-            f"<b>RD$ {total:,.2f}</b>"
-        )
+        self._patient_metric_values = (len(receipts), complete, total)
+        self._render_patient_metrics()
         if hasattr(self, "monthly_workspace"):
             self.monthly_workspace.filled(receipts)
+
+    def _render_patient_metrics(self):
+        count, complete, total = getattr(self, "_patient_metric_values", None) or (
+            0, 0, 0.0
+        )
+        tokens = visual_theme_tokens(bool(getattr(self, "_monthly_design_dark", False)))
+        self.patient_metrics.setText(
+            f"<b>{count}</b> pacientes · "
+            f"<span style='color:{tokens['success_text']}'>{complete} listos</span> · "
+            f"<span style='color:{tokens['danger_text']}'>{count - complete} por revisar</span> · "
+            f"<b>RD$ {total:,.2f}</b>"
+        )
 
     def _candidate_date_bounds(self):
         mode = self.candidate_date_filter.currentData()
@@ -26686,9 +27092,7 @@ class MonthlyBillingListsPage(QWidget):
             self.configuration_status.setText(
                 "✓ Datos guardados. La relación y la factura global usarán esta información."
             )
-            self.configuration_status.setStyleSheet(
-                "color:#0B6B45; font-weight:700; padding:6px;"
-            )
+            set_label_tone(self.configuration_status, "success")
             if not silent:
                 FloatingToast("Datos del envío guardados", self).show()
                 self.load_batches(self.current_batch_id)
@@ -26733,6 +27137,7 @@ class MonthlyBillingListsPage(QWidget):
         self.configuration_status.setText(
             "Editando expediente pendiente. Guarda los cambios para aplicarlos."
         )
+        set_label_tone(self.configuration_status, "info")
 
     def delete_current_batch(self):
         if not self._is_current_batch_editable():
@@ -26814,22 +27219,149 @@ class MonthlyBillingListsPage(QWidget):
         dialog = MonthlyReceiptEditorDialog(receipt, self)
         if dialog.exec() != QDialog.Accepted:
             return
+        values = dialog.values()
+        self._run_receipt_corrections(
+            [receipt],
+            lambda _receipt: values,
+            busy_text="Guardando corrección…",
+            title="Corregir datos",
+            saved_text=lambda count: "Corrección guardada en el expediente",
+        )
+
+    def change_selected_document_type(self, kind):
+        """Change only the identification type of every selected patient."""
+        from monthly_document_type_bulk import (
+            document_type_correction_values,
+            receipts_needing_document_type,
+        )
+
+        if not self._is_current_batch_editable() or self._patients_loading:
+            return
+        selected = self._selected_receipts()
+        receipts = receipts_needing_document_type(selected, kind)
+        if not receipts:
+            FloatingToast(
+                f"Los seleccionados ya usan {kind} o están POR REVISAR", self
+            ).show()
+            return
+        skipped = len(selected) - len(receipts)
+        note = (
+            f"\n\n{skipped} seleccionado(s) se omitirán: ya usan {kind} "
+            "o todavía no tienen recibo."
+            if skipped
+            else ""
+        )
+        answer = QMessageBox.question(
+            self,
+            "Cambiar tipo de identificación",
+            f"Se cambiará el tipo de identificación a {kind} en "
+            f"{len(receipts)} paciente(s).\n\nEl número no cambia; solo cambia "
+            "cómo se identifica en el listado. La corrección queda registrada "
+            f"en cada recibo.{note}\n\n¿Deseas continuar?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._run_receipt_corrections(
+            receipts,
+            lambda receipt: document_type_correction_values(receipt, kind),
+            busy_text=f"Cambiando a {kind}…",
+            title="Cambiar tipo de identificación",
+            saved_text=lambda count: f"{count} paciente(s) ahora usan {kind}",
+        )
+
+    def _run_receipt_corrections(
+        self, receipts, values_for, *, busy_text, title, saved_text
+    ):
+        """Save corrections and reload the batch without freezing the window."""
+        from monthly_document_type_bulk import failure_report, save_corrections
+
         try:
+            date_from, date_to = self._candidate_date_bounds()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Filtro de fechas", str(exc))
+            return
+        batch_id = int(self.current_batch_id)
+        user = self.current_user
+        view = self._patient_view_state()
+        self._batch_load_token += 1
+        token = self._batch_load_token
+        self._set_patients_loading(True, busy_text)
+        many = len(receipts) > 1
+
+        def update(receipt_id, **values):
             update_monthly_batch_receipt_export_data(
-                self.current_batch_id,
-                int(receipt["recibo_id"]),
-                user=self.current_user,
-                **dialog.values(),
+                batch_id, receipt_id, user=user, **values
             )
+
+        def progress(position, total):
+            if many:
+                self.correction_progress.emit(f"{busy_text} {position} de {total}")
+
+        def operation():
+            saved, failures = save_corrections(receipts, values_for, update, progress)
+            workspace = load_monthly_batch_workspace(
+                batch_id, date_from=date_from, date_to=date_to
+            )
+            return saved, failures, workspace
+
+        def completed(result):
+            saved, failures, workspace = result
+            if token == self._batch_load_token and batch_id == self.current_batch_id:
+                self._apply_batch_workspace(workspace)
+                self._restore_patient_view(view)
+            if saved:
+                refresh_admission = getattr(
+                    self.window(), "_refresh_admission_billing_views", None
+                )
+                if callable(refresh_admission):
+                    refresh_admission()
+                FloatingToast(saved_text(len(saved)), self).show()
+            if failures:
+                heading = (
+                    f"No se pudo corregir {len(failures)} de {len(receipts)} "
+                    "paciente(s):\n\n"
+                    if many
+                    else ""
+                )
+                QMessageBox.critical(
+                    self,
+                    title,
+                    heading + (failure_report(failures) if many else failures[0][1]),
+                )
+
+        def failed(message):
+            if token == self._batch_load_token:
+                self._set_patients_loading(False)
+            QMessageBox.critical(self, title, message)
+            # Receipts saved before the error are already in the database.
             self.load_selected_batch()
-            refresh_admission = getattr(
-                self.window(), "_refresh_admission_billing_views", None
-            )
-            if callable(refresh_admission):
-                refresh_admission()
-            FloatingToast("Corrección guardada en el expediente", self).show()
-        except Exception as exc:
-            QMessageBox.critical(self, "Corregir datos", str(exc))
+
+        self._start_monthly_worker(operation, completed, failed)
+
+    def _patient_view_state(self):
+        keys = {
+            self.patients.item(index.row(), 0).text()
+            for index in self.patients.selectionModel().selectedRows()
+            if self.patients.item(index.row(), 0) is not None
+        }
+        return keys, self.patients.verticalScrollBar().value()
+
+    def _restore_patient_view(self, view):
+        """Keep the user's place in a long list after a correction reloads it."""
+        keys, scroll = view
+        selection = self.patients.selectionModel()
+        flags = (
+            QItemSelectionModel.SelectionFlag.Select
+            | QItemSelectionModel.SelectionFlag.Rows
+        )
+        self.patients.clearSelection()
+        for row in range(self.patients.rowCount()):
+            item = self.patients.item(row, 0)
+            if item is not None and item.text() in keys:
+                selection.select(self.patients.model().index(row, 0), flags)
+        self.patients.verticalScrollBar().setValue(scroll)
 
     def remove_selected_receipt(self):
         receipts = self._selected_receipts()
@@ -27074,19 +27606,13 @@ class MonthlyBillingListsPage(QWidget):
             if extra > 0:
                 text += f"<br>• …y {extra} observaciones adicionales."
             self.export_checklist.setText(text)
-            self.export_checklist.setStyleSheet(
-                "background:#FDE7E7; color:#8A1C1C; border:1px solid #E5A3A3; "
-                "border-radius:7px; padding:10px;"
-            )
+            set_label_tone(self.export_checklist, "danger")
         else:
             self.export_checklist.setText(
                 "✓ Expediente completo. Todos los pacientes tienen documento, "
                 "fecha, autorización y valor; los datos fiscales están listos."
             )
-            self.export_checklist.setStyleSheet(
-                "background:#DFF4EA; color:#0B6B45; border:1px solid #9FD8BF; "
-                "border-radius:7px; padding:10px; font-weight:700;"
-            )
+            set_label_tone(self.export_checklist, "success")
         self.export_button.setEnabled(
             batch_is_editable(batch) and bool(receipts)
         )
@@ -34957,8 +35483,10 @@ class MainWindow(QMainWindow):
         self.btn_preferences.setToolTip("Preferencias")
         self.btn_preferences.clicked.connect(self.open_preferences_dialog)
         top_right_h.addWidget(self.btn_preferences)
-        self.update_control = UpdateCheckControl(self)
+        self.update_control = UpdateCheckControl(self, log=write_runtime_log)
         top_right_h.addWidget(self.update_control.button)
+        self.btn_diagnostics = create_diagnostic_button(self, app_dir=APP_DIR, version=SIGEH_VERSION)
+        top_right_h.addWidget(self.btn_diagnostics)
         self.btn_advanced = None
         if user_can_manage_sessions(self.current_user) or user_has_permission(self.current_user, PERMISSION_MANAGE_USER_PERMISSIONS):
             self.btn_advanced = QToolButton()
@@ -35258,14 +35786,19 @@ class MainWindow(QMainWindow):
         billing_lay.addRow("Autorización:", self.authorization_edit)
         billing_lay.addRow(self.payment_combo)
         billing_lay.addRow(self.exemption_reason_edit)
-        patient_group_layout.addLayout(billing_lay)
-        patient_group_layout.addWidget(self.document_flow_hint)
+        # Step 1 of the real flow comes first: verify against Admisión, then
+        # complete or correct the fields below.
         patient_group_layout.addWidget(self.btn_validate_admission)
+        patient_group_layout.addWidget(self.document_flow_hint)
+        patient_group_layout.addLayout(billing_lay)
         patient_group_layout.addStretch(1)
 
         self.patient_scroll = QScrollArea()
         self.patient_scroll.setWidgetResizable(True)
         self.patient_scroll.setFrameShape(QScrollArea.NoFrame)
+        # The viewport shows above the group box title; keep it the page colour.
+        self.patient_scroll.setStyleSheet("QScrollArea {background:transparent;}")
+        self.patient_scroll.viewport().setAutoFillBackground(False)
         self.patient_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.patient_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.patient_scroll.setWidget(billing_group)
@@ -35465,7 +35998,7 @@ class MainWindow(QMainWindow):
         bottom.setContentsMargins(20, 10, 20, 10)
         
         self.lbl_edit_mode = QLabel("")
-        self.lbl_edit_mode.setStyleSheet("color: #c62828; font-weight: bold; font-size: 12pt; border: none;")
+        self.lbl_edit_mode.setObjectName("BillingEditMode")
         
         self.lbl_total = QLabel("Total: RD$ 0.00")
         self.lbl_total.setObjectName("ReceiptTotalLabel")
@@ -35544,7 +36077,11 @@ class MainWindow(QMainWindow):
         for cat, widget in self.source_lists.items():
             widget.itemDoubleClicked.connect(lambda _item, c=cat: self.add_selected_item(category_override=c))
             
-        self.cart_table.itemDoubleClicked.connect(self.remove_current_cart_selection)
+        # Double-click edits the quantity; removing stays on the row's trash
+        # button, Del/Backspace and the context menu.
+        self.cart_table.itemDoubleClicked.connect(
+            lambda item: self.edit_cart_item_qty(item.row()) if item else None
+        )
         QTimer.singleShot(0, self._update_responsive_ui)
         from billing_workspace_design import install_billing_design
         install_billing_design(self, sys.modules[__name__])
@@ -35555,160 +36092,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "display_layout"):
             self.display_layout.schedule_refresh()
 
-    def _update_responsive_ui(self):
-        width = self.width()
-        height = self.height()
-        mode, low_height = main_window_layout_profile(
-            width,
-            height,
-            self.available_screen_height,
-        )
-        if mode == self._responsive_mode and low_height == self._low_height_mode:
-            return
-        self._responsive_mode = mode
-        self._low_height_mode = low_height
-
-        catalog_compact = width < 2300
-        for index, category in enumerate(ALL_CATEGORIES):
-            icon = CAT_EMOJIS.get(category, "")
-            if mode == "wide" and not catalog_compact:
-                label = f"{icon} {category}"
-            elif mode in ("wide", "medium"):
-                label = self.compact_tab_labels.get(category, category)
-            else:
-                label = icon or category[:3]
-            self.tabs.setTabText(index, label)
-            self.tabs.setTabToolTip(index, category)
-
-        compact = mode == "compact"
-        dense = compact or low_height
-        self.lbl_modo_visual.setVisible(not dense)
-        self.theme_control.setMaximumWidth(42 if dense else 164)
-        self.header_subtitle.setVisible(not dense)
-        self.cart_table.setColumnHidden(3, compact)
-        self.btn_import_meds.setVisible(True)
-        self.btn_ars_mgmt.setText("ARS" if dense else "Gestión ARS")
-        self.btn_add_catalog_item.setText("Nuevo ítem")
-        if self.current_admission_attention:
-            attention_id = (
-                self.current_admission_attention.get("attention_id")
-                or self.current_admission_attention.get("admission_atencion_id")
-            )
-            inherited = (
-                str(self.current_admission_attention.get("turn_scope") or "")
-                == "HEREDADA DEL TURNO ANTERIOR"
-            )
-            self.btn_validate_admission.setText(
-                (
-                    f"Atención heredada del turno anterior · #{attention_id}"
-                    if inherited
-                    else f"Paciente validado · #{attention_id}"
-                )
-            )
-        else:
-            self.btn_validate_admission.setText(VERIFY_PATIENT_LABEL)
-        self.btn_import_meds.setText("Importar" if dense else "Importar Word")
-        if self.btn_admin_catalog:
-            self.btn_admin_catalog.setText("CATÁLOGO")
-
-        self.header_layout.setContentsMargins(
-            12 if dense else 20,
-            4 if low_height else 15,
-            12 if dense else 20,
-            4 if low_height else 15,
-        )
-        self.header_widget.setMaximumHeight(72 if low_height else 16777215)
-        if not self.header_logo_pixmap.isNull():
-            logo_width, logo_height = ((84, 46) if low_height else (120, 70))
-            self.header_logo.setPixmap(
-                self.header_logo_pixmap.scaled(
-                    logo_width,
-                    logo_height,
-                    Qt.KeepAspectRatio,
-                    Qt.SmoothTransformation,
-                )
-            )
-        self.header_title.setStyleSheet(
-            f"font-size: {18 if dense else 24}pt; font-weight: 800;"
-        )
-
-        self.nav_layout.setContentsMargins(
-            12 if dense else 20,
-            2 if low_height else 5,
-            12 if dense else 20,
-            2 if low_height else 5,
-        )
-        nav_buttons = [
-            self.btn_view_history,
-            self.btn_receipts_history,
-            getattr(self, "btn_self_pay_history", None),
-            self.btn_audit_workspace,
-            self.btn_view_reports,
-            self.btn_ars_mgmt,
-            self.btn_import_meds,
-            self.btn_admin_catalog,
-            self.btn_admin_users,
-        ]
-        for button in nav_buttons:
-            if button:
-                button.setMaximumHeight(32 if low_height else 16777215)
-        if self.btn_view_history:
-            self.btn_view_history.setText("Acciones" if dense else "Historial de Acciones")
-        self.btn_receipts_history.setText("Recibos" if dense else "Recibos Guardados")
-        if self.btn_audit_workspace:
-            self.btn_audit_workspace.setText(
-                "Auditoría" if dense else "Auditoría Médica"
-            )
-        self.btn_view_reports.setText("Reportes")
-        self.nav_widget.setFixedWidth(150 if dense else 190)
-        if self.btn_admin_users:
-            self.btn_admin_users.setText("Usuarios" if dense else "Gestión de Usuarios")
-        if self.btn_advanced:
-            self.btn_advanced.setText("Opciones" if dense else "Opciones avanzadas")
-            self.btn_advanced.setMinimumWidth(108 if dense else 174)
-        self.btn_logout.setText("Salir" if dense else "Cerrar sesión")
-        self.btn_logout.setMaximumHeight(32 if low_height else 16777215)
-
-        self.content_layout.setContentsMargins(
-            12 if dense else 20,
-            6 if low_height else 15,
-            12 if dense else 20,
-            6 if low_height else 10,
-        )
-        self.billing_layout.setHorizontalSpacing(6 if dense else 8)
-        self.billing_layout.setVerticalSpacing(3 if low_height else 8)
-        patient_width = 290 if dense else 330
-        available_content = max(760, self.width() - self.nav_widget.width() - 40)
-        self.billing_content_splitter.setSizes(
-            [patient_width, max(480, available_content - patient_width)]
-        )
-        catalog_width = 350 if dense else 390
-        self.main_split.setSizes(
-            [catalog_width, max(450, available_content - patient_width - catalog_width)]
-        )
-
-        self.bottom_widget.setMinimumHeight(58 if low_height else 80)
-        self.bottom_layout.setContentsMargins(
-            12 if dense else 20,
-            5 if low_height else 10,
-            12 if dense else 20,
-            5 if low_height else 10,
-        )
-        action_height = 42 if low_height else 55
-        self.btn_generate.setMinimumHeight(action_height)
-        self.btn_reset.setMinimumHeight(action_height)
-        self.btn_cancel_edit.setMinimumHeight(action_height)
-
-        self._update_document_flow_ui()
-        self.btn_reset.setText("Limpiar" if compact else "Limpiar todo")
-        full_name = self.current_user.get("full_name", "Usuario")
-        role = self.current_user.get("role", "").capitalize()
-        short_name = full_name if len(full_name) <= 28 else f"{full_name[:27]}…"
-        self.lbl_user_top.setText(short_name if dense else f"{full_name} · {role}")
-
-    # Esta definición sustituye al ajuste heredado de tres umbrales. Se conserva
-    # el método anterior encima para facilitar compatibilidad con parches viejos,
-    # pero Python utiliza esta implementación centralizada.
+    # The display layout manager owns every responsive decision.
     def _update_responsive_ui(self):
         if hasattr(self, "display_layout"):
             self.display_layout.refresh(force=True)
@@ -35744,13 +36128,7 @@ class MainWindow(QMainWindow):
             self.tabs.setTabToolTip(index, category)
         self.tabs.setUsesScrollButtons(compact and self.width() < 1120)
         self.tabs.setElideMode(Qt.ElideRight if compact else Qt.ElideNone)
-        tab_font = 7 if very_compact else 8 if compact else 9 if profile == PROFILE_STANDARD else 10
-        tab_padding = "2px 3px" if very_compact else "3px 4px" if compact else "5px 8px"
-        self.tabs.setStyleSheet(
-            "QTabBar { margin: 0; padding: 0; } "
-            f"QTabBar::tab {{ min-width: 0; margin: 0; padding: {tab_padding}; "
-            f"font-size: {tab_font}pt; }}"
-        )
+        # Category tab style belongs to BillingItemsPresentation.fit_catalog.
 
         self.lbl_modo_visual.setVisible(not dense)
         self.theme_control.setMaximumWidth(42 if dense else 164)
@@ -35788,14 +36166,14 @@ class MainWindow(QMainWindow):
         vertical_margin = 2 if very_compact else 4 if low_height else 10
         self.header_layout.setContentsMargins(
             outer_margin,
-            4 if low_height else 12,
+            4 if low_height else 8,
             outer_margin,
-            4 if low_height else 12,
+            4 if low_height else 8,
         )
-        self.header_widget.setMaximumHeight(70 if low_height else 16777215)
+        self.header_widget.setMaximumHeight(64 if low_height else 84)
         if not self.header_logo_pixmap.isNull():
             logo_width, logo_height = (
-                (78, 42) if low_height else (104, 58) if dense else (120, 70)
+                (78, 42) if low_height else (100, 52) if dense else (110, 58)
             )
             self.header_logo.setPixmap(
                 self.header_logo_pixmap.scaled(
@@ -35806,7 +36184,7 @@ class MainWindow(QMainWindow):
                 )
             )
         title_size = (
-            15 if very_compact else 17 if dense else 21 if profile == PROFILE_STANDARD else 24
+            15 if very_compact else 17 if dense else 19 if profile == PROFILE_STANDARD else 21
         )
         self.header_title.setStyleSheet(
             f"font-size: {title_size}pt; font-weight: 800;"
@@ -36019,6 +36397,7 @@ class MainWindow(QMainWindow):
             self.is_dark_mode = not self.is_dark_mode
             store_boot_theme_preference(self.is_dark_mode)
             self.setStyleSheet(get_stylesheet(self.is_dark_mode))
+            refresh_button_roles(self, self.is_dark_mode)
             self.apply_button_colors()
             self._restore_billing_original_icons()
             if hasattr(self, "date_edit"):

@@ -10,6 +10,16 @@ def patient_autocomplete_name(name):
     return re.sub(r"\s+", " ", value).strip()
 
 
+def normalize_patient_sex(value):
+    """Return "Masculino", "Femenino" or "" (legacy rows may hold M/F)."""
+    key = str(value or "").strip().upper()
+    if key in ("M", "MASCULINO"):
+        return "Masculino"
+    if key in ("F", "FEMENINO"):
+        return "Femenino"
+    return ""
+
+
 def attention_display_name(name):
     value = str(name or "").strip()
     if re.match(r"^RN\s*[-–—:]", value, flags=re.IGNORECASE):
@@ -21,6 +31,8 @@ ATTENTION_DEMOGRAPHIC_FIELDS = {
     "sex": "sexo",
     "age": "edad_num",
     "age_unit": "unidad",
+    # Kept when an older station edits without sending it (see admission_hybrid).
+    "birth_date": "fecha_nacimiento",
     "phone": "telefono",
     "address": "direccion",
     "nationality": "nacionalidad",
@@ -56,6 +68,7 @@ def demographic_patch(patient):
         "direccion": "address",
         "nacionalidad": "nationality",
         "ars": "ars",
+        "sexo": "sex",
     }
     return {
         target: patient[source]
@@ -164,6 +177,11 @@ def _correct_snapshot(connection, row, patient, edited_at, *, attention_patch=No
             "RN- " + patient_autocomplete_name(payload["name"])
         )
     payload.update(attention_patch or {})
+    from admission_hybrid import _normalize_service_date
+
+    service_date = _normalize_service_date(payload.get("service_date"))
+    if service_date:
+        payload["service_date"] = service_date
     event["operational_session_id"] = _snapshot_session(connection, event, row)
     payload["operational_session_id"] = event["operational_session_id"]
     coverage = assess_coverage(payload["ars"], payload["nss"])

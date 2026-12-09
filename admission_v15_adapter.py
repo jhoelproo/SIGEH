@@ -7,6 +7,7 @@ las dependencias que ya pertenecen a la aplicación principal.
 
 from __future__ import annotations
 
+from admission_demographics import normalize_patient_sex
 from admission_specialty import with_resolved_specialty
 from admission_visit_dates import current_turn_mode
 from network_retry import NetworkRetryGate
@@ -2204,6 +2205,20 @@ class _HybridAdmissionRuntime:
 
 
 
+PATIENT_PURGE_UNAVAILABLE = (
+    "En SIGEH no se puede borrar un paciente por completo: el servidor "
+    "conserva sus atenciones y las demás estaciones las seguirían viendo.\n\n"
+    "Para retirar un paciente de prueba, anule cada una de sus atenciones "
+    "desde Historial (clic derecho → «Anular atención»)."
+)
+NSS_MERGE_UNAVAILABLE = (
+    "La fusión de fichas todavía no se envía al servidor, así que en SIGEH "
+    "no está disponible.\n\n"
+    "Use «Conservar ambas fichas» o «Quitar NSS de ficha nueva». Si una "
+    "atención quedó en la ficha equivocada, corrija sus datos desde Historial."
+)
+
+
 class _HybridDatabaseProxy:
     # V15 uses an integer SQLite turn identifier in its legacy dialogs. It is
     # not portable across computers, so online history resolves "Este turno"
@@ -2281,6 +2296,89 @@ class _HybridDatabaseProxy:
 
     def eliminar_ars_global(self, source):
         return self.reemplazar_ars_global(source, "SIN SEGURO")
+
+    # The V15 maintenance tools below only change this computer's database.
+    # Inside SIGEH the central server holds the shared records, so each tool
+    # either sends its change there or is refused with an explanation. The
+    # V15 dialogs read these two texts before asking for a reason or a key.
+    purga_fisica_no_disponible = PATIENT_PURGE_UNAVAILABLE
+    fusion_fichas_no_disponible = NSS_MERGE_UNAVAILABLE
+
+    def _v15_rules(self):
+        return sys.modules[type(self._database).__module__]
+
+    def _apply_central_insurer_rule(self, rule):
+        from ars_management import apply_insurer_rule
+        from CALCULOS_QT import user_is_admin
+
+        if self._runtime.offline:
+            raise RuntimeError("Conecta la estación antes de cambiar ARS compartidas.")
+        self._runtime.require_write()
+        with self._runtime.host.connection_factory() as con:
+            return apply_insurer_rule(
+                con, rule, self._runtime.current_user, allowed=user_is_admin
+            )
+
+    def normalizar_todas_ars(self):
+        return self._apply_central_insurer_rule(self._v15_rules().normalizar_seguro)
+
+    def limpiar_ars_cortas_invalidas(self):
+        is_short = self._v15_rules().ars_es_corta_invalida
+        return self._apply_central_insurer_rule(
+            lambda ars, _nss: "SIN SEGURO" if is_short(ars) else ""
+        )
+
+    def previsualizar_eliminacion_paciente(self, *_args, **_kwargs):
+        raise RuntimeError(PATIENT_PURGE_UNAVAILABLE)
+
+    def eliminar_paciente_completo(self, *_args, **_kwargs):
+        raise RuntimeError(PATIENT_PURGE_UNAVAILABLE)
+
+    def resolver_revision_nss(self, revision_id, resolucion, actor, motivo):
+        decision = str(resolucion or "").strip().upper()
+        if decision == "FUSIONAR_CON_EXISTENTE":
+            raise RuntimeError(NSS_MERGE_UNAVAILABLE)
+        self._runtime.require_write()
+        if decision == "DESVINCULAR_NSS":
+            self._unlink_central_nss(revision_id)
+        return self._database.resolver_revision_nss(revision_id, resolucion, actor, motivo)
+
+    def _unlink_central_nss(self, revision_id) -> None:
+        """Remove the disputed NSS from the shared record before the local one."""
+        import sqlite3
+        from contextlib import closing
+
+        from patient_directory import normalize_patient_document
+
+        if self._runtime.offline:
+            raise RuntimeError(
+                "Conecta la estación antes de desvincular el NSS: "
+                "el cambio debe llegar al servidor."
+            )
+        directory = self._runtime.patient_directory
+        if directory is None:
+            raise RuntimeError("El directorio de pacientes no está disponible.")
+        with closing(sqlite3.connect(self._database.db_name)) as conn:
+            row = conn.execute(
+                "SELECT c.nss_normalizado,p.global_patient_id FROM nss_conflictos c "
+                "LEFT JOIN pacientes p ON p.id=c.paciente_nuevo_id "
+                "WHERE c.id=? AND c.estado='PENDIENTE'",
+                (int(revision_id),),
+            ).fetchone()
+        if row is None or not row[1]:
+            return  # No shared record to change; V15 still checks the revision.
+        nss = normalize_patient_document(row[0])
+        shared = directory.central.snapshots_for_ids([str(row[1])])
+        if not shared or not nss or shared[0].get("nss_normalized") != nss:
+            return
+        directory.update_patient(
+            str(row[1]),
+            {"nss": ""},
+            expected_revision=int(shared[0].get("server_revision") or 0),
+            actor_user=self._runtime.username,
+            actor_role=str(self._runtime.current_user.get("role") or ""),
+            propagate_recent=False,
+        )
 
     def resumen_turno_actual(self) -> dict[str, Any]:
         """Returns the latest snapshot without blocking the Qt event loop."""
@@ -3344,8 +3442,7 @@ class _HybridDatabaseProxy:
                      FROM admission_attention_projection p
                     WHERE COALESCE(p.is_deleted,FALSE)=FALSE
                       AND UPPER(TRIM(COALESCE(p.source_status,'ACTIVA')))
-                          IN ('ACTIVA','PENDIENTE')
-                      AND p.operational_source_id::TEXT=%s"""
+                          IN ('ACTIVA','PENDIENTE')"""
         order_clause = """ ORDER BY COALESCE(p.created_at_effective_utc,
                                       NULLIF(p.synced_at,'')::TIMESTAMPTZ),
                              COALESCE(p.origin_device_id,''),
@@ -3353,16 +3450,24 @@ class _HybridDatabaseProxy:
                              COALESCE(p.global_attention_id::TEXT,p.attention_id::TEXT)"""
         if turn_id is not None:
             return (
-                select_clause + " AND p.turn_id=%s" + order_clause,
+                select_clause
+                + " AND p.operational_source_id::TEXT=%s AND p.turn_id=%s"
+                + order_clause,
                 (operational_source_id, int(turn_id)),
             )
+        # Date reports cover every operational source of this hospital: attentions
+        # recorded before Admission and Billing were combined live under earlier
+        # sources. Some service dates were stored as DD/MM/YYYY.
+        first = start_at.date() - timedelta(days=1)
+        last = end_at.date()
         return (
-            select_clause + " AND p.service_date BETWEEN %s AND %s" + order_clause,
-            (
-                operational_source_id,
-                (start_at.date() - timedelta(days=1)).isoformat(),
-                end_at.date().isoformat(),
-            ),
+            select_clause
+            + """ AND (p.service_date BETWEEN %s AND %s
+                   OR (p.service_date ~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$'
+                       AND to_date(p.service_date,'DD/MM/YYYY')
+                           BETWEEN %s::DATE AND %s::DATE))"""
+            + order_clause,
+            (first.isoformat(), last.isoformat(), first.isoformat(), last.isoformat()),
         )
 
     @classmethod
@@ -3727,8 +3832,9 @@ class _HybridDatabaseProxy:
         """Read active central attentions for reports without creating a second history.
 
         Exact-turn reports are scoped by the durable operational identity.  Date
-        reports use a deliberately broad ``service_date`` prefilter and leave the
-        authoritative half-open 08:00 window to the pure report dataset builder.
+        reports read every operational source with a deliberately broad
+        ``service_date`` prefilter and leave the authoritative half-open 08:00
+        window to the pure report dataset builder.
         """
         source_id = str(operational_source_id or "").strip()
         if not source_id:
@@ -3963,6 +4069,7 @@ class _HybridDatabaseProxy:
                 original_identity: str,
                 changes: Mapping[str, Any],
                 actualizar_ficha: bool = True,
+                revision_vista: int | None = None,
             ) -> tuple[int, int]:
                 del actualizar_ficha  # Recent demographic snapshots follow the central edit.
                 current = self._database.buscar_paciente_para_edicion(
@@ -4003,12 +4110,18 @@ class _HybridDatabaseProxy:
                     "canonical_ars": str(
                         changes.get("Aseguradora (ARS)") or ""
                     ).strip(),
+                    # "" means unknown: the central record keeps its sex.
+                    "sex": normalize_patient_sex(changes.get("Sexo")),
                 }
                 updated = self._runtime.update_patient_directory(
                     global_patient_id,
                     normalized_changes,
+                    # Prefer the version the form was opened with, so an
+                    # edit made meanwhile on another station is not overwritten.
                     expected_revision=int(
-                        (verified or current).get("server_revision") or 0
+                        revision_vista
+                        or (verified or current).get("server_revision")
+                        or 0
                     ),
                 )
                 return int(updated.get("corrected_attentions") or 0), 1
@@ -4801,44 +4914,6 @@ def load_v15_application_module(v15_root: Path = DEFAULT_V15_ROOT):
     return importlib.import_module(f"{_V15_PACKAGE}.facturacion_tabs_pyside6")
 
 
-def _load_legacy_admission_module():
-    """Carga la fuente SQLite incluida cuando la copia V15 ya no existe.
-
-    El fallback es deliberadamente interno: no depende de una ruta del equipo
-    de desarrollo ni abre un proceso Tk adicional.
-    """
-    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    candidates = (
-        bundle_root / "admission_source" / "facturacion_tabs.py",
-        Path(__file__).resolve().parent / "admission_source" / "facturacion_tabs.py",
-    )
-    source = next((item for item in candidates if item.is_file()), None)
-    if source is None:
-        raise AdmissionV15IntegrationError(
-            "No se encontr\u00f3 el motor SQLite incluido de Admisi\u00f3n."
-        )
-    root = str(source.parent)
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    module_name = "hospital_embedded_admission_legacy"
-    module = sys.modules.get(module_name)
-    if module is not None:
-        return module
-    spec = importlib.util.spec_from_file_location(module_name, source)
-    if spec is None or spec.loader is None:
-        raise AdmissionV15IntegrationError("No se pudo preparar el motor SQLite de Admisi\u00f3n.")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        sys.modules.pop(module_name, None)
-        raise AdmissionV15IntegrationError(
-            f"No se pudo iniciar el motor SQLite de Admisi\u00f3n ({type(exc).__name__})."
-        ) from exc
-    return module
-
-
 class EmbeddedMainAppGateway:
     """Implementa el contrato de V15 sin pipe, subprocess ni otra sesión."""
 
@@ -5297,127 +5372,8 @@ class AdmissionV15Factory:
         self.modules: _V15Modules | None = None
         self.context: Any = None
 
-    def _create_internal_fallback_widget(self, parent=None):
-        """Construye la UI PySide6 incluida, sin requerir una carpeta externa."""
-        from admission_hybrid import (
-            AdmissionCloudRepository,
-            AdmissionSyncService,
-            AdmissionWriteGuard,
-            DatabaseConfigurationMissing,
-            DatabaseTemporarilyOffline,
-            OfflineAdmissionStore,
-            OperationalSessionService,
-            StationRole,
-            is_temporary_connection_error,
-        )
-        from admission_pyside6 import (
-            AdmissionController,
-            AdmissionDocumentService,
-            AdmissionRepository,
-            AdmissionService,
-            AdmissionWidget,
-            AppContext,
-            LegacyAdmissionBackend,
-        )
-
-        host = self.host_context
-        legacy_module = _load_legacy_admission_module()
-        database = legacy_module.DatabaseManager()
-        store = OfflineAdmissionStore(database.db_name)
-        guard = AdmissionWriteGuard()
-        operational = None
-        role = StationRole.NONE
-        offline = False
-        lease_valid = False
-        status = "Conectado"
-        try:
-            session_service = OperationalSessionService(host.connection_factory)
-            session_service.ensure_schema()
-            attachment = session_service.attach_device(
-                login_username=str(host.user.get("username") or ""),
-                login_user_id=host.user.get("id", host.user.get("user_id")),
-                device_id=str(host.device_id),
-                login_session_id=str(host.session_id),
-                device_name=str(getattr(host, "device_name", "")),
-                turn_id=(getattr(host, "current_shift", {}) or {}).get("turn_id"),
-                login_display_name=str(host.user.get("full_name") or host.user.get("username") or ""),
-                login_role=host.user.get("role"),
-            )
-            operational, role = attachment.operational_session, attachment.role
-            store.cache_operational_session(operational, role)
-            store.configure_runtime_context(
-                operational,
-                device_id=str(host.device_id),
-                actor_user_id=host.user.get("id", host.user.get("user_id")),
-                actor_username=str(host.user.get("username") or ""),
-            )
-            status = attachment.message or "Conectado"
-        except Exception as exc:
-            # El contenedor de Admisión debe poder abrirse aunque la autoridad
-            # central no esté disponible. Solo se toleran fallos de
-            # conectividad/configuración (y el proveedor de pruebas sin
-            # conexión); cualquier defecto de la lógica sigue propagándose.
-            no_connection_provider = (
-                isinstance(exc, TypeError)
-                and "context manager" in str(exc).casefold()
-            )
-            if not (
-                is_temporary_connection_error(exc)
-                or isinstance(exc, (DatabaseTemporarilyOffline, DatabaseConfigurationMissing))
-                or no_connection_provider
-            ):
-                raise
-            cached = store.cached_attachment()
-            if cached is not None:
-                operational, role = cached.operational_session, cached.role
-                lease_valid = bool(cached.writable)
-            offline = True
-            status = "Sin conexi\u00f3n \u00b7 trabajando localmente"
-
-        context = AppContext(
-            connection_factory=host.connection_factory,
-            user=host.user,
-            session_id=host.session_id,
-            device_id=host.device_id,
-            device_name=getattr(host, "device_name", ""),
-            current_shift=getattr(host, "current_shift", {}),
-            configuration={**dict(getattr(host, "configuration", {}) or {}),
-                           "connection_status": status},
-            logger=getattr(host, "logger", logging.getLogger("hospital.admission")),
-            # El bus pertenece al shell: usar el mismo evita un segundo canal
-            # de eventos y mantiene Facturación informada también en modo
-            # offline/fallback.
-            event_bus=getattr(host, "event_bus", None) or None,
-            operational_session=operational,
-            station_role=role,
-            write_guard=guard,
-            offline=offline,
-            offline_lease_valid=lease_valid,
-            sync_store=store,
-            sync_service=AdmissionSyncService(
-                store, AdmissionCloudRepository(host.connection_factory)
-            ),
-        )
-        backend = LegacyAdmissionBackend(
-            database,
-            shift_provider=lambda: dict(context.current_shift or {}),
-            username_provider=lambda: context.username,
-            module=legacy_module,
-        )
-        repository = AdmissionRepository(backend)
-        service = AdmissionService(context, repository)
-        documents = AdmissionDocumentService(repository, context.configuration, parent)
-        controller = AdmissionController(service, parent, documents)
-        self.context = context
-        return AdmissionWidget(context, controller, parent)
-
     def create_widget(self, parent=None):
-        try:
-            modules = _load_v15_modules(self.v15_root)
-        except AdmissionV15IntegrationError:
-            if os.environ.get("HOSPITAL_ALLOW_LEGACY_ADMISSION_FALLBACK") == "1":
-                return self._create_internal_fallback_widget(parent)
-            raise
+        modules = _load_v15_modules(self.v15_root)
         self.modules = modules
         host = self.host_context
         logger = getattr(host, "logger", None) or logging.getLogger(

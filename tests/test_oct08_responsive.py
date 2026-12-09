@@ -32,7 +32,9 @@ def test_billing_panels_switch_without_recreating_controls(billing, qt, width, s
 def test_small_billing_restores_wide_sizes_and_scrolls_item_names(billing, qt):
     billing.resize(1280, 680)
     fit_billing_design(billing)
-    assert billing.nav_widget.width() == 110
+    # Dec 08 refactor: 110 px truncated "Cobros directos" and "Nuevo ítem";
+    # the rail is 124 px with narrower margins (aesthetic size only).
+    assert billing.nav_widget.width() == 124
     assert billing.patient_scroll.minimumWidth() == 240
     assert billing.catalog_panel.minimumWidth() == 360
     assert billing.bottom_widget.minimumHeight() == 48

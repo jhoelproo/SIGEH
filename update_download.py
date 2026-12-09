@@ -12,6 +12,13 @@ Progress = Callable[[int, int], None]
 CHUNK_SIZE = 256 * 1024
 
 
+def _trusted_get(url, **kwargs):
+    """requests.get trusting certifi plus the Windows store (see network_trust)."""
+    from network_trust import ca_bundle_path
+
+    return requests.get(url, verify=ca_bundle_path(), **kwargs)
+
+
 def _response_size(response, offset: int) -> tuple[int, int]:
     if response.status_code == 200:
         return 0, int(response.headers.get("Content-Length", 0))
@@ -89,12 +96,12 @@ def download_archive(
     partial = cache / f"{checksum}.part"
     # A complete but invalid local partial cannot be resumed after HTTP 416.
     try:
-        _transfer(url, partial, progress, get or requests.get)
+        _transfer(url, partial, progress, get or _trusted_get)
     except requests.HTTPError as exc:
         if exc.response is None or exc.response.status_code != 416:
             raise
         partial.unlink(missing_ok=True)
-        _transfer(url, partial, progress, get or requests.get)
+        _transfer(url, partial, progress, get or _trusted_get)
     try:
         verify_archive(partial, checksum)
     except UpdateError:
