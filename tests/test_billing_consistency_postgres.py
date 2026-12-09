@@ -62,6 +62,55 @@ CREATE TABLE ars(id INT,nombre TEXT,billing_enabled BOOLEAN);
 """
 
 
+def _grant_current_user(folder):
+    """Let initdb and postgres, which drop admin rights, use this folder.
+
+    Run elevated (GitHub's Windows runner), Python creates folders owned by
+    the Administrators group. initdb and postgres run with that group
+    disabled, cannot see the folder and fail with "could not create
+    directory ...: File exists". Granting the user itself avoids that; for a
+    normal user it changes nothing.
+    """
+    if os.name != "nt":
+        return
+    import getpass
+
+    subprocess.run(
+        ["icacls", str(folder), "/grant", f"{getpass.getuser()}:(OI)(CI)F"],
+        check=True,
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _run_logged(command, log_path, flags, *, extra_log=None):
+    """Run a PostgreSQL tool; on failure put its own output in the error.
+
+    The output goes to a file under the test's temp folder, which CI does not
+    keep, so a bare CalledProcessError hid why initdb failed on the runner.
+    """
+    with log_path.open("wb") as output:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            timeout=30,
+            creationflags=flags,
+        )
+    if result.returncode:
+        logs = [log_path] + ([extra_log] if extra_log else [])
+        text = "\n".join(
+            f"--- {path.name} ---\n"
+            + path.read_bytes().decode("utf-8", "replace")[-3000:]
+            for path in logs
+            if path.exists()
+        )
+        raise RuntimeError(
+            f"{Path(command[0]).name} exited with {result.returncode}:\n{text}"
+        )
+
+
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     binary = Path(
@@ -72,32 +121,28 @@ def server(tmp_path_factory):
             "Disposable PostgreSQL binaries unavailable; no production fallback"
         )
     root = tmp_path_factory.mktemp("billing-consistency-pg")
+    _grant_current_user(root)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    with (root / "initdb.log").open("wb") as output:
-        subprocess.run(
-            [
-                str(binary / "initdb.exe"),
-                "-D",
-                str(root / "data"),
-                "-U",
-                "tester",
-                "-A",
-                "trust",
-                "--encoding=UTF8",
-                "--no-locale",
-            ],
-            check=True,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            timeout=30,
-            creationflags=flags,
-        )
+    _run_logged(
+        [
+            str(binary / "initdb.exe"),
+            "-D",
+            str(root / "data"),
+            "-U",
+            "tester",
+            "-A",
+            "trust",
+            "--encoding=UTF8",
+            "--no-locale",
+        ],
+        root / "initdb.log",
+        flags,
+    )
     control = [str(binary / "pg_ctl.exe"), "-D", str(root / "data")]
-    subprocess.run(
+    _run_logged(
         control
         + [
             "-l",
@@ -107,11 +152,9 @@ def server(tmp_path_factory):
             "-w",
             "start",
         ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-        timeout=30,
-        creationflags=flags,
+        root / "pg_ctl.log",
+        flags,
+        extra_log=root / "server.log",
     )
     try:
         yield f"host=127.0.0.1 port={port} user=tester dbname=postgres"
