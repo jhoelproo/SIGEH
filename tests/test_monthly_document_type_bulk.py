@@ -16,11 +16,8 @@ from monthly_document_type_bulk import (
     receipts_needing_document_type,
     save_corrections,
 )
-from tests.test_monthly_ars_form_state import (
-    MonthlyArsFormStateTests,
-    _Toast,
-    run_worker_now,
-)
+from tests import test_monthly_ars_form_state as form_state
+from tests.test_monthly_ars_form_state import _Toast, run_worker_now
 
 
 def _receipt(**overrides):
@@ -105,8 +102,8 @@ def test_failure_report_is_capped():
 
 @pytest.fixture
 def page(qt):
-    MonthlyArsFormStateTests.qt_app = qt
-    fixture = MonthlyArsFormStateTests()
+    form_state.MonthlyArsFormStateTests.qt_app = qt
+    fixture = form_state.MonthlyArsFormStateTests()
     fixture.setUp()
     fixture.rows[1]["ars"] = "ARS SEMMA"
     fixture._select_id(1)

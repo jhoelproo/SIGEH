@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 import CALCULOS_QT as app
 from monthly_document_type_bulk import document_type_correction_values
-from tests.test_monthly_ars_form_state import MonthlyArsFormStateTests
+from tests import test_monthly_ars_form_state as form_state
 
 
 @pytest.fixture(scope="module")
@@ -21,8 +21,8 @@ def qt():
 
 @pytest.fixture
 def fixture(qt):
-    MonthlyArsFormStateTests.qt_app = qt
-    state = MonthlyArsFormStateTests()
+    form_state.MonthlyArsFormStateTests.qt_app = qt
+    state = form_state.MonthlyArsFormStateTests()
     state.setUp()
     try:
         yield state
