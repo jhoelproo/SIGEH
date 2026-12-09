@@ -22,6 +22,9 @@ def test_document_uses_persistent_snapshot_after_event_compaction(
         "nationality": "DOMINICANA",
         "sex": "F",
         "pregnant": True,
+        # The General sheet prints the birth date (1.3.24); with it present
+        # the snapshot is complete and no extra query is needed.
+        "birth_date": "1994-01-02",
     }
     connection = Mock()
     connection.__enter__ = Mock(return_value=connection)
@@ -52,6 +55,7 @@ def test_document_uses_persistent_snapshot_after_event_compaction(
     assert data["Nacionalidad"] == snapshot["nationality"]
     assert connection.execute.call_count == 1
     assert data["Embarazada"] is True
+    assert data["FechaNacimiento"] == "1994-01-02"
 
 
 def test_open_history_recovers_only_missing_fields_for_the_same_attention(

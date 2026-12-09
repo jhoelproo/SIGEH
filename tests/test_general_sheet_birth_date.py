@@ -126,3 +126,70 @@ def test_reprint_from_history_keeps_the_stored_birth_date():
     assert module.App._snapshot_a_datos(
         None, {"fecha": "", "hora": "", "nombre": ""}
     )["FechaNacimiento"] == ""
+
+
+def _resolver_with(sheet, payload, restored_rows):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import CALCULOS_QT as app
+
+    identity = "22222222-2222-4222-8222-222222222222"
+    connection = Mock()
+    connection.__enter__ = Mock(return_value=connection)
+    connection.__exit__ = Mock(return_value=False)
+    connection.execute.return_value.fetchone.return_value = {
+        "global_attention_id": identity,
+        "source_instance_id": "source",
+        "attention_id": 1,
+        "latest_payload_json": {"global_attention_id": identity, **payload},
+        "document_payload": None,
+        "specialty": sheet,
+    }
+    connection.execute.return_value.fetchall.return_value = restored_rows
+    render = Mock(return_value="sheet.pdf")
+    module = SimpleNamespace(
+        RUTA_HOJAS={"GENERAL": "t", "PEDIATRIA": "t", "GINECOLOGIA": "t"},
+        crear_pdf_temporal=render,
+    )
+    return app, identity, connection, render, module
+
+
+_COMPLETE_EXCEPT_BIRTH = {
+    "name": "PACIENTE",
+    "age": 30,
+    "age_unit": "Años",
+    "sex": "Femenino",
+    "phone": "",
+    "address": "",
+    "nationality": "DOMINICANA",
+    "pregnant": False,
+}
+
+
+def test_facturacion_reprint_of_general_recovers_a_missing_birth_date(monkeypatch):
+    app, identity, connection, render, module = _resolver_with(
+        "GENERAL",
+        {**_COMPLETE_EXCEPT_BIRTH, "detail_sheet": "GENERAL"},
+        [{"field": "birth_date", "value": "1990-03-05"}],
+    )
+    monkeypatch.setattr(app, "load_v15_application_module", lambda: module)
+    app.AdmissionDocumentResolver(lambda: connection).build_document(
+        global_attention_id=identity
+    )
+    sheet, data = render.call_args.args
+    assert sheet == "GENERAL"
+    assert data["FechaNacimiento"] == "1990-03-05"
+
+
+@pytest.mark.parametrize("sheet", ["PEDIATRIA", "GINECOLOGIA"])
+def test_other_sheets_do_not_query_for_the_birth_date(monkeypatch, sheet):
+    app, identity, connection, render, module = _resolver_with(
+        sheet, {**_COMPLETE_EXCEPT_BIRTH, "detail_sheet": sheet}, []
+    )
+    monkeypatch.setattr(app, "load_v15_application_module", lambda: module)
+    app.AdmissionDocumentResolver(lambda: connection).build_document(
+        global_attention_id=identity
+    )
+    assert connection.execute.call_count == 1
+    assert render.call_args.args[0] == sheet
