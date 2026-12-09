@@ -42,21 +42,12 @@ jobs:
         # Turn and report tests use local time (UTC-4, Santo Domingo).
         run: tzutil /s "SA Western Standard Time"
 
-      - name: Diagnóstico de PostgreSQL desechable
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $bin = if ($env:PGBIN) { $env:PGBIN } else { "C:\Program Files\PostgreSQL\17\bin" }
-          Write-Host "PGBIN=$env:PGBIN usando $bin"
-          Get-ChildItem "C:\Program Files\PostgreSQL" -ErrorAction SilentlyContinue | Select-Object Name
-          $data = Join-Path $env:RUNNER_TEMP "pgdiag"
-          & "$bin\initdb.exe" -D $data -U tester -A trust --encoding=UTF8 --no-locale 2>&1 | Out-Host
-          Write-Host "initdb exit=$LASTEXITCODE"
-
       - name: Pruebas (offscreen, sin servicios externos)
         shell: pwsh
         run: |
           # Tests that need PostgreSQL start a throwaway server from these
           # binaries; without them they skip. No real database is used.
           if ($env:PGBIN) { $env:SIGEH_TEST_PG_BIN = $env:PGBIN }
-          python -m pytest tests -q -p no:cacheprovider -rfEs -o faulthandler_timeout=600
+          # initdb runs without admin rights and cannot write under the profile
+          # temp folder pytest creates as admin; the runner's temp works.
+          python -m pytest tests -q -p no:cacheprovider -rfEs -o faulthandler_timeout=600 --basetemp "$env:RUNNER_TEMP\pytest"
