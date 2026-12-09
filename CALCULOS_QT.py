@@ -98,6 +98,7 @@ from update_controls import UpdateCheckControl
 from diagnostic_export import create_diagnostic_button
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
 from sigeh_visual_theme import apply_button_role, owner_is_dark
+from monthly_receipt_editor import MonthlyReceiptEditorDialog
 from self_pay_billing import (
     COVERAGE_LABELS,
     CONTRIBUTIVE_TARIFF,
@@ -642,8 +643,6 @@ BATCH_STATUSES = (
 BATCH_EDITABLE_STATUSES = {BATCH_PENDING, BATCH_DRAFT}
 BATCH_SENT_STATUSES = {BATCH_SENT, BATCH_CLOSED}
 MONTHLY_ARS_EXCLUDED_NORMALIZED = {"senasa subsidiado"}
-TRANSITIONAL_ARS_LOAD_START = "2026-07-01"
-TRANSITIONAL_ARS_LOAD_END = "2026-07-31"
 
 # Este módulo factura únicamente ARS privadas. La clave elimina espacios,
 # mayúsculas y variantes de escritura para que un valor antiguo no pueda
@@ -24778,155 +24777,6 @@ class LegacyMonthlyBillingListsPage(QWidget):
             QMessageBox.critical(self, "Comprobante / NCF", str(exc))
 
 
-class MonthlyReceiptEditorDialog(QDialog):
-    """Corrige los datos compartidos entre el recibo y el expediente pendiente."""
-
-    def __init__(self, receipt: dict, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Corregir datos para el envío")
-        self.setMinimumWidth(540)
-        root = QVBoxLayout(self)
-        self._original_patient_name = str(
-            receipt.get("patient_snapshot") or receipt.get("nombre") or ""
-        )
-        from monthly_receipt_fields import receipt_service_date_snapshot
-
-        self._original_service_date = receipt_service_date_snapshot(receipt)
-
-        patient = QLabel(
-            f"{self._original_patient_name}\nRecibo {receipt.get('numero') or ''}"
-        )
-        patient.setTextFormat(Qt.TextFormat.PlainText)
-        patient.setWordWrap(True)
-        patient.setObjectName("DesignValue")
-        root.addWidget(patient)
-
-        hint = QLabel(
-            "El nombre, la fecha, la identificación, la autorización, la especialidad "
-            "y el diagnóstico se actualizan en el recibo y sus listados pendientes. "
-            "Si está vinculado, también se corrigen en Admisión. La corrección queda "
-            "registrada."
-        )
-        hint.setWordWrap(True)
-        hint_tokens = visual_theme_tokens(widget_is_dark(parent))
-        hint.setStyleSheet(
-            f"background:{hint_tokens['info_bg']}; color:{hint_tokens['info_text']}; "
-            f"border:1px solid {hint_tokens['border_subtle']}; "
-            "border-radius:6px; padding:8px;"
-        )
-        root.addWidget(hint)
-
-        from workspace_design import workspace_styles, title
-
-        self.setStyleSheet(
-            workspace_styles(bool(getattr(parent, "_monthly_design_dark", False)))
-        )
-        root.insertWidget(0, title("Corregir datos para el envío"))
-        form = QGridLayout()
-        from monthly_receipt_fields import list_document_options, normalize_document_type
-        self.document_type = QComboBox()
-        self.document_type.addItems(list_document_options(receipt.get("ars_snapshot") or receipt.get("ars")))
-        current_type = str(receipt.get("document_type_snapshot") or "NSS").upper()
-        self.document_type.setCurrentText(normalize_document_type(current_type))
-        self.document_number = QLineEdit(
-            str(receipt.get("document_number_snapshot") or "")
-        )
-        self.document_number.setPlaceholderText("Número que aparecerá en el listado")
-        self.authorization = QLineEdit(str(receipt.get("authorization_snapshot") or ""))
-        self.authorization.setPlaceholderText("Número de autorización")
-        from billing_specialties import (
-            SpecialtyComboBox,
-            normalized_specialty,
-            specialty_values,
-        )
-
-        self._normalize_specialty = normalized_specialty
-        self.patient_name = QLineEdit(self._original_patient_name)
-        self.patient_name.setMaxLength(160)
-        form.addWidget(QLabel("Nombre del paciente"), 0, 0, 1, 2)
-        form.addWidget(self.patient_name, 1, 0, 1, 2)
-        choices = specialty_values(getattr(parent, "current_receipts", ()))
-        self.specialty = SpecialtyComboBox(
-            receipt.get("specialty_snapshot") or "EMERGENCIOLOGÍA", choices
-        )
-        self._install_service_date()
-        self._original_diagnosis = str(
-            receipt.get("receipt_diagnosis") or receipt.get("dx") or ""
-        )
-        self.diagnosis = QLineEdit(self._original_diagnosis)
-        self.diagnosis.setPlaceholderText("Diagnóstico del recibo")
-        self.diagnosis.setMaxLength(300)
-        controller = getattr(
-            parent.window() if parent is not None else None,
-            "recommendation_controller",
-            None,
-        )
-        if controller is not None:
-            from diagnosis_recommendation_ui import DiagnosisCompletion
-
-            self._diagnosis_completion = DiagnosisCompletion(
-                self.diagnosis, controller.catalog, self
-            )
-        self.document_label = QLabel(self.document_type.currentText())
-        self.document_type.currentTextChanged.connect(self.document_label.setText)
-        for row, column, caption, control in (
-            (2, 0, "Tipo de documento", self.document_type),
-            (2, 1, "Autorización", self.authorization),
-            (4, 0, self.document_label, self.document_number),
-            (4, 1, "Especialidad", self.specialty),
-            (6, 0, "Fecha de servicio", self.service_date),
-            (6, 1, "Diagnóstico", self.diagnosis),
-        ):
-            self._add_correction_control(form, row, column, caption, control)
-        self.document_number.setMaxLength(24)
-        from authorization_validation import install_authorization_validator
-
-        install_authorization_validator(self.authorization)
-        root.addLayout(form)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Save)
-        buttons.button(QDialogButtonBox.Save).setText("Guardar corrección")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
-
-    def _install_service_date(self):
-        initial_date = QDate.fromString(self._original_service_date[:10], "yyyy-MM-dd")
-        self.service_date = QDateEdit(
-            initial_date if initial_date.isValid() else QDate.currentDate()
-        )
-        self.service_date.setCalendarPopup(True)
-        self.service_date.setDisplayFormat("dd-MM-yyyy")
-
-    @staticmethod
-    def _add_correction_control(form, row, column, caption, control):
-        form.addWidget(
-            caption if isinstance(caption, QLabel) else QLabel(caption), row, column
-        )
-        form.addWidget(control, row + 1, column)
-
-    def values(self) -> dict:
-        return {
-            "document_type": self.document_type.currentText(),
-            "document_number": self.document_number.text().strip(),
-            "authorization": self.authorization.text().strip(),
-            "specialty": self._normalize_specialty(self.specialty.currentText()),
-            "patient_name": self.patient_name.text().strip(),
-            "expected_patient_name": self._original_patient_name,
-            "service_date": self.service_date.date().toString("yyyy-MM-dd"),
-            "expected_service_date": self._original_service_date or None,
-            # Unchanged text keeps the stored diagnosis exactly as it is.
-            **(
-                {
-                    "diagnosis": self.diagnosis.text().strip(),
-                    "expected_diagnosis": self._original_diagnosis,
-                }
-                if self.diagnosis.text().strip() != self._original_diagnosis.strip()
-                else {}
-            ),
-        }
-
-
 def monthly_batch_candidate_key(candidate: dict) -> str:
     """Return the stable identity used by ARS candidate selection."""
     key = str(candidate.get("candidate_key") or "").strip()
@@ -26237,8 +26087,10 @@ class MonthlyBillingListsPage(QWidget):
         self.candidate_date_filter.addItem("Últimos 90 días", 90)
         self.candidate_date_filter.addItem("Rango personalizado", "CUSTOM")
         self.candidate_date_filter.setCurrentIndex(5)
-        self.candidate_date_from = QDateEdit(QDate(2026, 7, 1))
-        self.candidate_date_to = QDateEdit(QDate(2026, 7, 31))
+        # Until a batch opens, the current month; each batch then uses its own.
+        month_start = QDate.currentDate().addDays(1 - QDate.currentDate().day())
+        self.candidate_date_from = QDateEdit(month_start)
+        self.candidate_date_to = QDateEdit(month_start.addMonths(1).addDays(-1))
         for date_edit in (self.candidate_date_from, self.candidate_date_to):
             date_edit.setCalendarPopup(True)
             date_edit.setDisplayFormat("dd-MM-yyyy")
@@ -26536,6 +26388,10 @@ class MonthlyBillingListsPage(QWidget):
         return page
 
     def _apply_batches(self, rows, select_id=None):
+        self._batch_periods = {
+            int(data["id"]): (int(data["period_year"]), int(data["period_month"]))
+            for data in rows
+        }
         self._fill_saved_batches(rows)
         self.batches.blockSignals(True)
         self.batches.setRowCount(0)
@@ -26832,13 +26688,10 @@ class MonthlyBillingListsPage(QWidget):
             if start > end:
                 raise ValueError("La fecha inicial no puede ser posterior a la final.")
             bounds = (start.toString("yyyy-MM-dd"), end.toString("yyyy-MM-dd"))
-            if bounds == (TRANSITIONAL_ARS_LOAD_START, TRANSITIONAL_ARS_LOAD_END):
-                label = "Carga transitoria julio 2026: 01-07-2026 a 31-07-2026."
-            else:
-                label = (
-                    f"Filtro activo: {start.toString('dd-MM-yyyy')} a "
-                    f"{end.toString('dd-MM-yyyy')}."
-                )
+            label = (
+                f"Filtro activo: {start.toString('dd-MM-yyyy')} a "
+                f"{end.toString('dd-MM-yyyy')}."
+            )
         else:
             days = int(mode)
             start = today.addDays(-(days - 1))
@@ -26857,6 +26710,37 @@ class MonthlyBillingListsPage(QWidget):
         except ValueError as exc:
             self.candidate_date_label.setText(str(exc))
             return
+
+    def _set_candidate_range_to_batch_month(self, batch_id):
+        """Opening a batch shows the receipts of its month; reloads keep the
+        range the user chose by hand."""
+        self._candidate_range_batch_id = batch_id
+        period = getattr(self, "_batch_periods", {}).get(int(batch_id))
+        if not period:
+            return
+        start = QDate(period[0], period[1], 1)
+        controls = (
+            self.candidate_date_filter,
+            self.candidate_date_from,
+            self.candidate_date_to,
+        )
+        for control in controls:
+            control.blockSignals(True)
+        try:
+            self.candidate_date_filter.setCurrentIndex(
+                self.candidate_date_filter.findData("CUSTOM")
+            )
+            self.candidate_date_from.setDate(start)
+            self.candidate_date_to.setDate(start.addMonths(1).addDays(-1))
+        finally:
+            for control in controls:
+                control.blockSignals(False)
+        for control in (
+            self.candidate_date_from,
+            self.candidate_date_separator,
+            self.candidate_date_to,
+        ):
+            control.setVisible(True)
 
     def _candidate_custom_date_changed(self, _date=None):
         if self.candidate_date_filter.currentData() == "CUSTOM":
@@ -27036,6 +26920,8 @@ class MonthlyBillingListsPage(QWidget):
             self._reset_configuration_form()
             return
         batch_id = int(self.batches.item(row, 0).text())
+        if batch_id != getattr(self, "_candidate_range_batch_id", None):
+            self._set_candidate_range_to_batch_month(batch_id)
         self.current_batch_id = batch_id
         self.current_batch = None
         self.current_receipts = []
@@ -27300,7 +27186,16 @@ class MonthlyBillingListsPage(QWidget):
                 self.correction_progress.emit(f"{busy_text} {position} de {total}")
 
         def operation():
+            started = perf_counter()
             saved, failures = save_corrections(receipts, values_for, update, progress)
+            # Measured so a slow bulk change in the field shows up in the log.
+            logging.getLogger("hospital.billing.monthly").info(
+                "MONTHLY_CORRECTIONS_SAVED count=%s saved=%s failed=%s elapsed_ms=%.0f",
+                len(receipts),
+                len(saved),
+                len(failures),
+                (perf_counter() - started) * 1000.0,
+            )
             workspace = load_monthly_batch_workspace(
                 batch_id, date_from=date_from, date_to=date_to
             )
