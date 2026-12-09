@@ -117,3 +117,38 @@ def test_lock_release_after_exception_allows_retry(tmp_path):
         raise RuntimeError("failure")
     write_value(target, "retry")
     assert read_value(target) == "retry"
+
+
+def test_a_brief_lock_on_replace_is_retried(tmp_path, monkeypatch):
+    import excel_artifact
+
+    real_replace = excel_artifact.os.replace
+    calls = []
+
+    def locked_twice(source, destination):
+        calls.append(destination)
+        if len(calls) <= 2:
+            raise PermissionError("locked by the indexer")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(excel_artifact.os, "replace", locked_twice)
+    monkeypatch.setattr(excel_artifact, "_REPLACE_DELAY", 0)
+    source = tmp_path / "a.tmp"
+    source.write_bytes(b"x")
+    excel_artifact._replace(source, tmp_path / "a.xlsx")
+    assert (tmp_path / "a.xlsx").read_bytes() == b"x"
+    assert len(calls) == 3
+
+
+def test_a_file_kept_open_still_raises_after_the_retries(tmp_path, monkeypatch):
+    import excel_artifact
+
+    def always_locked(source, destination):
+        raise PermissionError("Excel has it open")
+
+    monkeypatch.setattr(excel_artifact.os, "replace", always_locked)
+    monkeypatch.setattr(excel_artifact, "_REPLACE_DELAY", 0)
+    import pytest
+
+    with pytest.raises(PermissionError):
+        excel_artifact._replace(tmp_path / "a.tmp", tmp_path / "a.xlsx")

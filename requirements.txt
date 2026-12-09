@@ -1,6 +1,8 @@
 PySide6==6.10.2
 requests==2.33.1
 reportlab==4.4.10
+PyPDF2==3.0.1
+pypdf==6.21.1
 python-dotenv==1.2.2
 psycopg2-binary==2.9.11
 cryptography==51.0.1

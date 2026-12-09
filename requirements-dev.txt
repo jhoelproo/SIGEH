@@ -1,0 +1,4 @@
+# Test-only dependencies on top of the application's own.
+-r requirements.txt
+pytest==9.2.0
+pillow==13.0.0

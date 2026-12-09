@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import shiboken6
 from PySide6.QtCore import QEvent, QObject, QSettings, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
@@ -679,7 +680,13 @@ class DisplayLayoutManager(QObject):
             self.window.move(x, y)
 
     def _adapt_top_level(self, widget: QWidget) -> None:
-        if widget is None or not widget.isVisible():
+        # Deferred from Show: the dialog (or this manager) may be gone by now.
+        if (
+            widget is None
+            or not shiboken6.isValid(widget)
+            or not shiboken6.isValid(self)
+            or not widget.isVisible()
+        ):
             return
         snapshot = self.current_snapshot()
         screen = widget.screen() or QGuiApplication.primaryScreen()
