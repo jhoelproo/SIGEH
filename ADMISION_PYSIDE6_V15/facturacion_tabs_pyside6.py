@@ -1588,6 +1588,16 @@ def _output_error_assignment(columns, completed_column):
     return f"ultimo_error=CASE WHEN {other_errors} THEN ultimo_error ELSE NULL END"
 
 
+# Shown when a maintenance tool is called on a SIGEH station's database without
+# going through SIGEH's proxy (which sends the change to the server or refuses).
+HERRAMIENTA_SOLO_LOCAL_NO_DISPONIBLE = (
+    "{accion} no está disponible aquí: esta base de Admisión comparte sus "
+    "fichas con el servidor central de SIGEH y el cambio solo quedaría en "
+    "esta PC. Hágalo desde SIGEH, que lo envía al servidor o explica cómo "
+    "hacerlo."
+)
+
+
 class DatabaseManager:
     SCHEMA_VERSION = LATEST_SCHEMA_VERSION
     _BOOTSTRAP_READY_PATHS = set()
@@ -3208,7 +3218,21 @@ class DatabaseManager:
             "documentos": documentos,
         }
 
+    def _exigir_base_solo_local(self, accion: str) -> None:
+        """Refuse a tool that would change shared records only on this PC.
+
+        sync_outbox exists only once SIGEH's hybrid store has taken over the
+        database; standalone V15 never creates it.
+        """
+        with closing(self._connect()) as conn:
+            compartida = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_outbox'"
+            ).fetchone()
+        if compartida:
+            raise RuntimeError(HERRAMIENTA_SOLO_LOCAL_NO_DISPONIBLE.format(accion=accion))
+
     def previsualizar_eliminacion_paciente(self, paciente_id: int):
+        self._exigir_base_solo_local("Eliminar un paciente por completo")
         with closing(self._connect()) as conn:
             return self._resolver_paciente_para_eliminacion(conn, paciente_id)
 
@@ -3228,6 +3252,7 @@ class DatabaseManager:
             raise ValueError("Debe indicar un motivo de eliminación de al menos 8 caracteres.")
         if not actor:
             raise PermissionError("La purga requiere un actor administrativo identificado.")
+        self._exigir_base_solo_local("Eliminar un paciente por completo")
 
         preview = self.previsualizar_eliminacion_paciente(paciente_id)
         if not preview:
@@ -3582,6 +3607,7 @@ class DatabaseManager:
         nueva = normalizar_seguro(ars_nueva, "9999")
         if not actual or not nueva:
             return 0
+        self._exigir_base_solo_local("Reemplazar una ARS")
 
         total = 0
         with closing(self._connect()) as conn:
@@ -3597,6 +3623,7 @@ class DatabaseManager:
         return total
 
     def normalizar_todas_ars(self):
+        self._exigir_base_solo_local("Normalizar las ARS")
         total = 0
         with closing(self._connect()) as conn:
             conn.row_factory = sqlite3.Row
@@ -3611,6 +3638,7 @@ class DatabaseManager:
         return total
 
     def limpiar_ars_cortas_invalidas(self):
+        self._exigir_base_solo_local("Limpiar las ARS cortas")
         total = 0
         with closing(self._connect()) as conn:
             conn.row_factory = sqlite3.Row
@@ -4016,6 +4044,7 @@ class DatabaseManager:
     def eliminar_ars_global(self, ars_actual: str):
         actual = normalizar_seguro(ars_actual, "9999")
         if not actual: return 0
+        self._exigir_base_solo_local("Eliminar una ARS")
         total = 0
         with closing(self._connect()) as conn:
             conn.row_factory = sqlite3.Row

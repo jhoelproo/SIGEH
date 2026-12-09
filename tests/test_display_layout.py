@@ -122,3 +122,17 @@ class DisplayLayoutProfileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_deferred_adaptation_ignores_a_dialog_deleted_before_it_runs():
+    import shiboken6
+    from PySide6.QtCore import QObject
+    from PySide6.QtWidgets import QDialog
+
+    import display_layout
+
+    # No real manager: its QSettings would write outside a temporary INI.
+    owner = QObject()
+    dialog = QDialog()
+    shiboken6.delete(dialog)
+    display_layout.DisplayLayoutManager._adapt_top_level(owner, dialog)
