@@ -292,3 +292,20 @@ def test_worker_failure_reloads_what_was_already_saved(page):
     assert error.call_args.args[2] == "sin conexión"
     reload.assert_called_once()
     assert not page._patients_loading
+
+
+def test_saved_corrections_are_timed_in_the_log(page, caplog):
+    _select_rows(page, [0, 1])
+    caplog.set_level("INFO", logger="hospital.billing.monthly")
+    with (
+        patch.object(app.QMessageBox, "question", return_value=QMessageBox.Yes),
+        patch.object(app, "update_monthly_batch_receipt_export_data"),
+        patch.object(
+            app, "load_monthly_batch_workspace", return_value=page.workspace_for_test
+        ),
+        patch.object(page, "_start_monthly_worker", side_effect=run_worker_now),
+        patch.object(app, "FloatingToast", _Toast),
+    ):
+        page.change_selected_document_type("CÉDULA")
+    [record] = [r for r in caplog.records if "MONTHLY_CORRECTIONS_SAVED" in r.getMessage()]
+    assert "count=2 saved=2 failed=0" in record.getMessage()

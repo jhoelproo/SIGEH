@@ -27357,7 +27357,16 @@ class MonthlyBillingListsPage(QWidget):
                 self.correction_progress.emit(f"{busy_text} {position} de {total}")
 
         def operation():
+            started = perf_counter()
             saved, failures = save_corrections(receipts, values_for, update, progress)
+            # Measured so a slow bulk change in the field shows up in the log.
+            logging.getLogger("hospital.billing.monthly").info(
+                "MONTHLY_CORRECTIONS_SAVED count=%s saved=%s failed=%s elapsed_ms=%.0f",
+                len(receipts),
+                len(saved),
+                len(failures),
+                (perf_counter() - started) * 1000.0,
+            )
             workspace = load_monthly_batch_workspace(
                 batch_id, date_from=date_from, date_to=date_to
             )
