@@ -7344,24 +7344,24 @@ class AdmissionDocumentResolver:
                 "La identidad del documento no coincide con la atención seleccionada."
             )
         from admission_demographics import ATTENTION_DEMOGRAPHIC_FIELDS, restore_attention_demographics
-        # The sheet does not print the birth date: attentions saved before
-        # it existed must not cost an extra query.
-        if resolved_identity.global_attention_id and any(
-            field not in payload
-            for field in ATTENTION_DEMOGRAPHIC_FIELDS
-            if field != "birth_date"
-        ):
-            with self.connection_factory() as con:
-                payload = restore_attention_demographics(
-                    con, resolved_identity.global_attention_id, payload
-                )
-        age = payload.get("age", payload.get("edad_num"))
         sheet = str(
             payload.get("detail_sheet") or projection.get("specialty") or "GENERAL"
         ).strip().upper()
         module = load_v15_application_module()
         if sheet not in getattr(module, "RUTA_HOJAS", {}):
             sheet = "GENERAL"
+        # Only the General sheet prints the birth date; for the others an
+        # attention saved before it existed must not cost an extra query.
+        if resolved_identity.global_attention_id and any(
+            field not in payload
+            for field in ATTENTION_DEMOGRAPHIC_FIELDS
+            if field != "birth_date" or sheet == "GENERAL"
+        ):
+            with self.connection_factory() as con:
+                payload = restore_attention_demographics(
+                    con, resolved_identity.global_attention_id, payload
+                )
+        age = payload.get("age", payload.get("edad_num"))
         data = {
             "Fecha": payload.get("service_date") or projection.get("service_date") or "",
             "Hora": payload.get("service_time") or projection.get("service_time") or "",
