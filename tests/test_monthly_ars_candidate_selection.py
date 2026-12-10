@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 import CALCULOS_QT as app
+import monthly_billing_lists as lists_page
 
 
 class MonthlyArsCandidateSelectionTests(unittest.TestCase):
@@ -239,7 +240,7 @@ class MonthlyArsCandidateSelectionTests(unittest.TestCase):
             return {"added": 0, "omitted": 1}
 
         with (
-            patch.object(app, "MonthlyBatchCandidateSelectionDialog", FakeDialog),
+            patch.object(lists_page, "MonthlyBatchCandidateSelectionDialog", FakeDialog),
             patch.object(app, "add_receipts_to_monthly_batch", side_effect=add_receipts),
             patch.object(app, "add_admission_candidates_to_monthly_batch", side_effect=add_admission),
             patch.object(app, "load_monthly_batch_workspace", return_value={"batch": {}}),
