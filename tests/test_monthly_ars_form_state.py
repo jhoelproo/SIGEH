@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QAbstractItemView, QDialog
 from PySide6.QtCore import QItemSelectionModel
 
 import CALCULOS_QT as app
+import monthly_billing_lists as lists_page
 
 
 class _Toast:
@@ -217,7 +218,7 @@ class MonthlyArsFormStateTests(unittest.TestCase):
         self.page._update_patient_actions()
         with (
             patch.object(app.QInputDialog, "getText") as prompt,
-            patch.object(app, "MonthlyReceiptEditorDialog") as editor,
+            patch.object(lists_page, "MonthlyReceiptEditorDialog") as editor,
         ):
             self.page.remove_selected_receipt()
             self.page.edit_selected_patient()
@@ -236,7 +237,7 @@ class MonthlyArsFormStateTests(unittest.TestCase):
             # The save now runs in MonthlyBatchWorker and reloads the batch
             # there (it used to block the window); run that worker inline.
             with (
-                patch.object(app, "MonthlyReceiptEditorDialog") as editor,
+                patch.object(lists_page, "MonthlyReceiptEditorDialog") as editor,
                 patch.object(app, "update_monthly_batch_receipt_export_data") as update,
                 patch.object(
                     app,
