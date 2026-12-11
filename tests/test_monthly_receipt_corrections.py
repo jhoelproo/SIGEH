@@ -12,6 +12,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog
 
 import CALCULOS_QT as app
+import monthly_billing_lists as lists_page
 
 
 @pytest.fixture(scope="module")
@@ -274,7 +275,7 @@ def test_saved_list_name_refreshes_admission_consumer(qt, monkeypatch):
         editor.exec.return_value = QDialog.Accepted
         editor.values.return_value = values
         update = Mock()
-        monkeypatch.setattr(app, "MonthlyReceiptEditorDialog", lambda *_args: editor)
+        monkeypatch.setattr(lists_page, "MonthlyReceiptEditorDialog", lambda *_args: editor)
         monkeypatch.setattr(app, "update_monthly_batch_receipt_export_data", update)
         monkeypatch.setattr(
             app, "FloatingToast", lambda *_args: SimpleNamespace(show=lambda: None)

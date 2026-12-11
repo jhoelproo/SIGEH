@@ -7,6 +7,7 @@ import pytest
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 import CALCULOS_QT as app
+import monthly_billing_lists as lists_page
 from tests.test_billing_consistency_postgres import server as server
 from tests.test_receipt_optional_uuid_postgres import receipts as receipts, save
 
@@ -139,7 +140,7 @@ def test_missing_receipt_and_failed_preflight_are_reported(qt_app, monkeypatch):
 
 def test_confirmed_status_survives_closing_the_chooser_without_adding(monkeypatch):
     chooser = SimpleNamespace(exec=lambda: QDialog.Rejected, confirmed_receipt_ids={1})
-    monkeypatch.setattr(app, "MonthlyBatchCandidateSelectionDialog", lambda *_: chooser)
+    monkeypatch.setattr(lists_page, "MonthlyBatchCandidateSelectionDialog", lambda *_: chooser)
     add = Mock()
     monkeypatch.setattr(app, "add_receipts_to_monthly_batch", add)
     page = SimpleNamespace(
