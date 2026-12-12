@@ -60,6 +60,15 @@ def install_money_storage(connection):
         ("recibo_items", "total", "NUMERIC(18,2)"),
     )
     for table, column, datatype in columns:
+        # Converting again would lock and rewrite the whole table for nothing.
+        converted = connection.execute(
+            """SELECT 1 FROM pg_attribute
+                WHERE attrelid=to_regclass(%s) AND attname=%s AND NOT attisdropped
+                  AND format_type(atttypid,atttypmod)=%s""",
+            (table, column, datatype.lower()),
+        ).fetchone()
+        if converted:
+            continue
         connection.execute(
             f"ALTER TABLE {table} ALTER COLUMN {column} TYPE {datatype} "
             f"USING {column}::TEXT::{datatype}"
