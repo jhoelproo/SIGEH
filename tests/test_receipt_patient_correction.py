@@ -6,6 +6,9 @@ import pytest
 
 import receipt_patient_correction as correction
 
+# The link column is a UUID; the lookup refuses anything PostgreSQL would not print.
+ATTENTION = "5a1f0c52-7d3e-4b8a-9c41-6e2d9f0b7a13"
+
 
 def test_optional_name_and_expected_name_guards():
     assert correction.optional_patient_name(None) is None
@@ -35,7 +38,7 @@ def receipt():
         "id": 1,
         "nombre": "OLD",
         "fecha": "2026-10-05",
-        "admission_global_attention_id": "ATTENTION",
+        "admission_global_attention_id": ATTENTION,
         "admission_atencion_id": 7,
         "admission_source_instance_id": "SOURCE",
     }
@@ -44,7 +47,7 @@ def receipt():
 @pytest.fixture
 def attention():
     return {
-        "global_attention_id": "ATTENTION",
+        "global_attention_id": ATTENTION,
         "global_patient_id": "PATIENT",
         "patient_name": "OLD",
         "attention_id": 7,
@@ -113,7 +116,7 @@ def test_missing_central_identity_requires_admission_correction(receipt, project
 
 
 @pytest.mark.parametrize(
-    "global_id,source", [("ATTENTION", "SOURCE"), (None, "SOURCE"), (None, None)]
+    "global_id,source", [(ATTENTION, "SOURCE"), (None, "SOURCE"), (None, None)]
 )
 def test_attention_locks_follow_sync_then_billing_then_row_order(
     receipt, attention, global_id, source
@@ -125,13 +128,9 @@ def test_attention_locks_follow_sync_then_billing_then_row_order(
     connection = Connection(receipt, attention, attention)
     assert correction.lock_name_attention(connection, 1, "NEW") == attention
     assert connection.calls[1][1] == (
-        global_id or "",
-        global_id or "",
-        global_id or "",
-        7,
-        source or "LEGACY",
+        (global_id,) if global_id else (7, source or "LEGACY")
     )
-    assert connection.calls[2][1] == ("admission-sync:attention:ATTENTION",)
+    assert connection.calls[2][1] == (f"admission-sync:attention:{ATTENTION}",)
     assert connection.calls[3][1] == (f"admission-billing:{source or 'LEGACY'}:7",)
     assert "FOR UPDATE" in connection.calls[4][0]
 
@@ -200,7 +199,7 @@ def test_deleted_or_newer_patient_is_not_overwritten(receipt, attention, case):
     assert "FOR UPDATE" in connection.calls[0][0]
 
 
-@pytest.mark.parametrize("global_id", ["ATTENTION", None])
+@pytest.mark.parametrize("global_id", [ATTENTION, None])
 @pytest.mark.parametrize("actor", [{"username": "admin", "role": "Administrador"}, {}])
 def test_name_patch_preserves_other_demographics_and_records_actor(
     monkeypatch, receipt, attention, global_id, actor
