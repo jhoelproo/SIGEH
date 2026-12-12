@@ -1,5 +1,7 @@
 """Correct a receipt's linked patient and attention within its transaction."""
 
+from admission_projection_identity import projection_identity_filter
+
 MAX_PATIENT_NAME_LENGTH = 160
 
 
@@ -63,19 +65,18 @@ def _read_linked_receipt(connection, receipt_id):
 def _lock_central_attention(connection, receipt, *, allow_legacy=False):
     global_id = str(receipt["admission_global_attention_id"] or "")
     local_id = receipt["admission_atencion_id"]
-    row = connection.execute(
-        """SELECT global_attention_id,attention_id,source_instance_id
-           FROM admission_attention_projection
-           WHERE ((%s<>'' AND global_attention_id::TEXT=%s)
-             OR (%s='' AND attention_id=%s AND source_instance_id=%s))""",
-        (
-            global_id,
-            global_id,
-            global_id,
-            local_id,
-            receipt["admission_source_instance_id"] or "LEGACY",
-        ),
-    ).fetchone()
+    lookup = projection_identity_filter(
+        global_id, local_id, receipt["admission_source_instance_id"] or "LEGACY"
+    )
+    row = None
+    if lookup is not None:
+        identity_sql, identity_params = lookup
+        row = connection.execute(
+            f"""SELECT global_attention_id,attention_id,source_instance_id
+                FROM admission_attention_projection
+                WHERE {identity_sql}""",
+            identity_params,
+        ).fetchone()
     if not row or not row["global_attention_id"]:
         if allow_legacy:
             return None
