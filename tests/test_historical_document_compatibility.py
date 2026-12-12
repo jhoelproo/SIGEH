@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog
 
+import admission_history_dialog as admission_history
 import CALCULOS_QT as app
 from historical_documents import (
     normalize_receipt_record,
@@ -114,7 +115,7 @@ def test_history_pending_uses_server_identity_and_complete_opens_linked_receipt(
         assert dialog.open_sheet_button.isEnabled()
         assert not dialog.open_receipt_button.isEnabled()
         with patch.object(
-            app, "AdmissionHistoryEligibilityWorker", _EligibilityWorker
+            admission_history, "AdmissionHistoryEligibilityWorker", _EligibilityWorker
         ):
             dialog._use_selected_for_billing()
         selected = dialog.selected_for_billing()

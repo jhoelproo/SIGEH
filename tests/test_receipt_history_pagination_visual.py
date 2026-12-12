@@ -3,7 +3,7 @@ from pathlib import Path
 
 def test_history_pagination_buttons_have_visible_fixed_geometry_and_states():
     source = (
-        Path(__file__).resolve().parents[1] / "CALCULOS_QT.py"
+        Path(__file__).resolve().parents[1] / "receipt_history_dialog.py"
     ).read_text(encoding="utf-8")
     assert 'setObjectName("HistoryPaginationButton")' in source
     assert "setMinimumSize(104, 34)" in source

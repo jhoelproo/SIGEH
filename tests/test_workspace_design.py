@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 import CALCULOS_QT as app
+import receipt_history_dialog as history_module
 from billing_workspace_design import (
     billing_identity_nss,
     update_billing_summary,
@@ -399,7 +400,7 @@ def test_history_context_authorization_action_obeys_role_and_routes_to_dialog(
             if actions:
                 actions[0].trigger()
 
-    monkeypatch.setattr(app, "QMenu", InspectedMenu)
+    monkeypatch.setattr(history_module, "QMenu", InspectedMenu)
     point = history.table.visualRect(history.table.model().index(0, 1)).center()
     history.show_context_menu(point)
     assert len(calls) == int(available)

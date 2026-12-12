@@ -1,6 +1,7 @@
 import inspect
 
 import CALCULOS_QT as app
+import database_schema
 
 
 class _MigrationConnection:
@@ -79,7 +80,7 @@ def test_schema_initialization_installs_cancellation_trigger_after_columns():
 def test_data_lifecycle_installs_trigger_without_automatic_history_reset(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        app,
+        database_schema,
         "_apply_admission_cancellation_receipt_trash_migration",
         lambda connection: calls.append(("trigger", connection)),
     )

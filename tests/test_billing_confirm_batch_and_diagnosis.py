@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 import CALCULOS_QT as app
+import monthly_billing_lists as lists_page
 from tests.test_billing_consistency_postgres import server as server
 from tests.test_receipt_optional_uuid_postgres import receipts as receipts, save
 from tests.test_receipt_list_consistency_postgres import USER, batch
@@ -185,7 +186,7 @@ def test_ars_list_page_confirms_selected_patients_outside_the_chooser(qt_app):
             return_value={"batch": dict(batch_row), "receipts": [], "available": []},
         ),
         patch.object(app, "get_ars_billing_profile", return_value={}),
-        patch.object(app, "confirm_receipts_as_invoiced", confirm),
+        patch.object(lists_page, "confirm_receipts_as_invoiced", confirm),
         patch.object(app, "FloatingToast", _Toast),
     ]
     for patcher in patchers:

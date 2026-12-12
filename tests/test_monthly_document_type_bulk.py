@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import CALCULOS_QT as app
+import monthly_billing_lists as lists_page
 from monthly_document_type_bulk import (
     document_type_correction_values,
     failure_report,
@@ -253,7 +254,7 @@ def test_single_correction_does_not_block_the_window(page):
     editor.exec.return_value = app.QDialog.Accepted
     editor.values.return_value = {"diagnosis": "DOLOR", "expected_diagnosis": "FIEBRE"}
     with (
-        patch.object(app, "MonthlyReceiptEditorDialog", return_value=editor),
+        patch.object(lists_page, "MonthlyReceiptEditorDialog", return_value=editor),
         patch.object(app, "update_monthly_batch_receipt_export_data") as update,
         patch.object(page, "_start_monthly_worker", side_effect=lambda *a: captured.extend(a)),
     ):

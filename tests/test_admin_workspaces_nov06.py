@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QPushButton
 
+import admin_dialogs
 import CALCULOS_QT as app
 from diagnosis_recommendation_admin import RecommendationAdminDialog
 from diagnosis_recommendations import DEFAULT_SETTINGS
@@ -88,7 +89,7 @@ def test_users_filter_and_selection_stay_consistent(host, monkeypatch):
             def exec(self, _position):
                 opened([action.text() for action in self.actions()])
 
-        monkeypatch.setattr(app, "QMenu", CapturedMenu)
+        monkeypatch.setattr(admin_dialogs, "QMenu", CapturedMenu)
         dialog.btn_manage.click()
         assert "Permisos individuales" in opened.call_args.args[0]
         dialog.search_edit.setText("luis")
