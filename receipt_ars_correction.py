@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 
+from admission_projection_identity import projection_identity_filter
 from billing_money import line_total, sum_money
 
 
@@ -102,18 +103,19 @@ def correct_linked_insurer(connection, previous, attention, ars, actor):
 def _locked_linked_attention(connection, previous, attention):
     _require_matching_identity(previous, attention)
     global_id = str(previous.get("admission_global_attention_id") or "")
-    row = connection.execute(
-        """SELECT * FROM admission_attention_projection
-           WHERE ((%s<>'' AND global_attention_id::TEXT=%s)
-             OR (%s='' AND attention_id=%s AND source_instance_id=%s)) FOR UPDATE""",
-        (
-            global_id,
-            global_id,
-            global_id,
-            previous["admission_atencion_id"],
-            previous["admission_source_instance_id"] or "LEGACY",
-        ),
-    ).fetchone()
+    lookup = projection_identity_filter(
+        global_id,
+        previous["admission_atencion_id"],
+        previous["admission_source_instance_id"] or "LEGACY",
+    )
+    row = None
+    if lookup is not None:
+        identity_sql, identity_params = lookup
+        row = connection.execute(
+            f"""SELECT * FROM admission_attention_projection
+                WHERE {identity_sql} FOR UPDATE""",
+            identity_params,
+        ).fetchone()
     if not row or not row["global_patient_id"] or not row["global_attention_id"]:
         raise ValueError(
             "El vínculo carece de identidad central. Corrija primero la identidad en Admisión."

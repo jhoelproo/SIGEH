@@ -1001,8 +1001,6 @@ def _apply_receipt_deduplication_migration(con):
             END IF;
         END
         $$;
-
-        UPDATE recibos SET dedup_key = NULL WHERE dedup_key IS NULL;
         """
     )
     duplicate_groups = int(

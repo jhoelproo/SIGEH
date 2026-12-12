@@ -18157,6 +18157,10 @@ class CatalogListWidget(QListWidget):
         self.setSpacing(1)
 
     def _is_star_position(self, point) -> bool:
+        # Las filas nativas de Facturación traen su propia estrella a la
+        # izquierda; el borde derecho solo actúa con el dibujo heredado.
+        if not isinstance(self.itemDelegate(), CatalogItemDelegate):
+            return False
         return point.x() >= self.viewport().width() - CatalogItemDelegate.STAR_WIDTH
 
     def mousePressEvent(self, event):
@@ -18677,6 +18681,9 @@ class EmergencyWorkspacePage(QWidget):
                 "CONSTRUCCION_OK AdmissionWidget V15 insertado en Emergencias"
             )
         layout.addWidget(self.full_page, 1)
+        from billing_closure_recovery import ClosureRetrySchedule
+
+        self._closure_retries = ClosureRetrySchedule()
         self._closure_recovery_timer = QTimer(self)
         self._closure_recovery_timer.timeout.connect(self._recover_committed_closures)
         self._closure_recovery_timer.start(30000)
@@ -18742,10 +18749,16 @@ class EmergencyWorkspacePage(QWidget):
 
         with db_connect() as connection:
             pending = pending_central_closures(connection)
+        retries = getattr(self, "_closure_retries", None)
         results = []
         for row in pending:
+            event = None
             try:
                 event = closure_from_interval(dict(row))
+                if retries is not None and not retries.ready(
+                    event.source_instance_id, event.turn_id
+                ):
+                    continue
                 snapshot_created = False
                 if row["needs_snapshot"]:
                     with db_connect() as connection:
@@ -18753,9 +18766,14 @@ class EmergencyWorkspacePage(QWidget):
                     snapshot = capture_shift_closure_snapshot(event, attentions)
                     snapshot_created = snapshot["snapshot_created"]
                 results.append((event.source_instance_id, event.turn_id, snapshot_created))
+                if retries is not None:
+                    retries.succeeded(event.source_instance_id, event.turn_id)
             except Exception as exc:
+                if retries is not None and event is not None:
+                    retries.failed(event.source_instance_id, event.turn_id)
                 write_runtime_log(
-                    f"Recuperación de cierre individual pendiente: {type(exc).__name__}"
+                    "Recuperación de cierre individual pendiente: "
+                    f"turno={getattr(event, 'turn_id', '?')} {type(exc).__name__}"
                 )
         return results
 

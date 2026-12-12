@@ -7,6 +7,7 @@ import pytest
 import receipt_patient_correction as correction
 from admission_demographics import _snapshot_session
 from tests.test_receipt_patient_correction import (
+    ATTENTION,
     Connection,
     receipt as receipt,
     attention as attention,
@@ -66,7 +67,7 @@ def test_unlinked_receipt_does_not_lock_attention(row):
 def test_metadata_lock_has_same_order_as_name_correction(receipt, attention):
     connection = Connection(receipt, attention, attention)
     assert correction.lock_metadata_attention(connection, 1) == attention
-    assert connection.calls[2][1] == ("admission-sync:attention:ATTENTION",)
+    assert connection.calls[2][1] == (f"admission-sync:attention:{ATTENTION}",)
     assert connection.calls[3][1] == ("admission-billing:SOURCE:7",)
     assert "FOR UPDATE" in connection.calls[4][0]
 

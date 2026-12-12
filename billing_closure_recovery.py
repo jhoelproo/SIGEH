@@ -1,10 +1,44 @@
 """Recover effects of committed relays; never initiate or expire a turn."""
 
-from uuid import NAMESPACE_URL, uuid5
+from collections.abc import Callable
 from datetime import datetime
+from time import monotonic
+from uuid import NAMESPACE_URL, uuid5
 
 from admission_bridge import AdmissionShiftClosure
 from billing_inheritance_scope import HOSPITAL_TIMEZONE, PENDING_RESTART_AT
+
+
+INITIAL_CLOSURE_RETRY_SECONDS = 60.0
+MAX_CLOSURE_RETRY_SECONDS = 1800.0
+
+
+class ClosureRetrySchedule:
+    """Space out retries of each closure that keeps failing.
+
+    A turn whose central capture was never stored cannot be recovered by
+    retrying, so a fixed interval would query the database forever.
+    """
+
+    def __init__(self, clock: Callable[[], float] = monotonic):
+        self._clock = clock
+        self._waiting: dict[tuple[str, int], tuple[float, float]] = {}
+
+    def ready(self, source, turn) -> bool:
+        _delay, retry_at = self._waiting.get((str(source), int(turn)), (0.0, 0.0))
+        return self._clock() >= retry_at
+
+    def failed(self, source, turn) -> None:
+        key = (str(source), int(turn))
+        previous, _retry_at = self._waiting.get(key, (0.0, 0.0))
+        delay = min(
+            max(previous * 2, INITIAL_CLOSURE_RETRY_SECONDS),
+            MAX_CLOSURE_RETRY_SECONDS,
+        )
+        self._waiting[key] = (delay, self._clock() + delay)
+
+    def succeeded(self, source, turn) -> None:
+        self._waiting.pop((str(source), int(turn)), None)
 
 
 def install_closure_dispatch_schema(connection):
