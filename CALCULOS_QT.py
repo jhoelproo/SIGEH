@@ -18157,6 +18157,10 @@ class CatalogListWidget(QListWidget):
         self.setSpacing(1)
 
     def _is_star_position(self, point) -> bool:
+        # Las filas nativas de Facturación traen su propia estrella a la
+        # izquierda; el borde derecho solo actúa con el dibujo heredado.
+        if not isinstance(self.itemDelegate(), CatalogItemDelegate):
+            return False
         return point.x() >= self.viewport().width() - CatalogItemDelegate.STAR_WIDTH
 
     def mousePressEvent(self, event):

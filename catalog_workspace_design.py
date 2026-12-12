@@ -20,6 +20,11 @@ from PySide6.QtWidgets import (
 from sigeh_visual_theme import visual_theme_tokens
 
 RECOMMENDATION_ROLE = int(Qt.ItemDataRole.UserRole) + 1267
+# Shared by every row and by the headings so the name column stays aligned.
+STAR_COLUMN, NAME_COLUMN = 0, 1
+STAR_WIDTH = 24
+PRICE_WIDTH = 84
+ADD_WIDTH = 84
 
 
 def recommended_styles(dark):
@@ -89,10 +94,13 @@ class CatalogRow(QWidget):
         for control in self.controls:
             self.grid.removeWidget(control)
         label, price, star, add = self.controls
-        self.grid.addWidget(label, 0, 0, 1, 4 if compact else 1)
-        for column, control in enumerate((price, star, add), 1):
+        # The favorite star leads every row; in the narrow layout it stays
+        # beside the name while price and action drop to a second line.
+        self.grid.addWidget(star, 0, STAR_COLUMN, 2 if compact else 1, 1)
+        self.grid.addWidget(label, 0, NAME_COLUMN, 1, 3 if compact else 1)
+        for column, control in enumerate((price, add), NAME_COLUMN + 1):
             self.grid.addWidget(control, 1 if compact else 0, column)
-        self.grid.setColumnStretch(0, 1)
+        self.grid.setColumnStretch(NAME_COLUMN, 1)
         height = (
             (80 if compact else 64) if self.recommended else (64 if compact else 44)
         )
@@ -150,14 +158,18 @@ class CatalogWorkspace:
         name = QLabel("Nombre del ítem")
         name.setObjectName("CatalogNameHeading")
         price = QLabel("Precio (RD$)")
-        price.setFixedWidth(84)
+        price.setFixedWidth(PRICE_WIDTH)
         price.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        favorite = QWidget()
+        favorite.setObjectName("CatalogFavoriteHeading")
+        favorite.setFixedWidth(STAR_WIDTH)
         actions = QWidget()
-        actions.setFixedWidth(112)
-        grid.addWidget(name, 0, 0)
-        grid.addWidget(price, 0, 1)
-        grid.addWidget(actions, 0, 2)
-        grid.setColumnStretch(0, 1)
+        actions.setFixedWidth(ADD_WIDTH)
+        grid.addWidget(favorite, 0, STAR_COLUMN)
+        grid.addWidget(name, 0, NAME_COLUMN)
+        grid.addWidget(price, 0, NAME_COLUMN + 1)
+        grid.addWidget(actions, 0, NAME_COLUMN + 2)
+        grid.setColumnStretch(NAME_COLUMN, 1)
         return header
 
     def current_list(self):
@@ -271,11 +283,11 @@ class CatalogWorkspace:
         price_label.setObjectName("CatalogPrice")
         price_label.setToolTip(price_label.text())
         price_label.setAttribute(Qt.WA_TransparentForMouseEvents)
-        price_label.setFixedWidth(84)
+        price_label.setFixedWidth(PRICE_WIDTH)
         price_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         star = QToolButton()
         star.setObjectName("DesignStar")
-        star.setFixedWidth(24)
+        star.setFixedWidth(STAR_WIDTH)
         favorite = bool(item.data(self.backend.CATALOG_FAVORITE_ROLE))
         star.setText("★" if favorite else "☆")
         star.setToolTip("Quitar de favoritos" if favorite else "Agregar a favoritos")
@@ -283,7 +295,7 @@ class CatalogWorkspace:
             lambda: widget.favoriteToggled.emit(str(name), float(price), not favorite)
         )
         add = QPushButton("+  Añadir")
-        add.setFixedWidth(84)
+        add.setFixedWidth(ADD_WIDTH)
         add.setToolTip(f"Añadir {name} al recibo")
         add.setObjectName("DesignAdd")
         add.setProperty("preserveOriginalIcons", True)
