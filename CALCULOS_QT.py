@@ -23046,8 +23046,11 @@ class MainWindow(QMainWindow):
             )
             if not getattr(self, "_pending_ars_correction", None):
                 self.sala_spin.setValue(float(cached.get(price_key) or 0.0))
+            # The window is the timer's context: Qt drops the call if the
+            # window is destroyed first, instead of running it on dead widgets.
             QTimer.singleShot(
                 0,
+                self,
                 lambda name=self.current_ars, value=cached:
                     self._apply_ars_runtime_data(name, value),
             )

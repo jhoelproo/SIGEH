@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -439,6 +440,9 @@ def _supersede_pending_events(
     counts["superseded_events"] = max(0, int(cursor.rowcount or 0))
 
 
+_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.2)
+
+
 def _write_json(path: Path, value: Any) -> None:
     temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
@@ -446,6 +450,23 @@ def _write_json(path: Path, value: Any) -> None:
             json.dumps(value, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        temporary.replace(path)
+        _replace_file(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _replace_file(temporary: Path, path: Path) -> None:
+    """Put the finished file in place, waiting out a simultaneous writer.
+
+    On Windows a replace is refused with "access denied" while another start
+    of SIGEH is replacing the same file at that instant. The other writer
+    finishes in milliseconds, so a few short retries are enough; any other
+    refusal still surfaces after the last attempt.
+    """
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    temporary.replace(path)
