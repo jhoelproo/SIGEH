@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
+import admin_dialogs
 import CALCULOS_QT as app
 import user_permissions_dialog as permissions_ui
 
@@ -53,7 +54,7 @@ def capture_context_menu(monkeypatch, invoke=None):
                     action for action in self.actions() if action.text() == invoke
                 ).trigger()
 
-    monkeypatch.setattr(app, "QMenu", CapturedMenu)
+    monkeypatch.setattr(admin_dialogs, "QMenu", CapturedMenu)
     return captured
 
 
