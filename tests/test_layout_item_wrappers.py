@@ -1,0 +1,89 @@
+"""A widget moved between layouts must not leave PySide a freed layout item.
+
+The leftover wrapper crashed ``MainWindow._fill_list`` at ``widget.clear()``
+(shiboken6 ``BindingManager::releaseWrapper``) whenever a new list row was
+allocated at the address of the freed item and ``clear()`` skipped that row.
+"""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Runs apart because the failure ends the process. The debug allocator fills
+# freed memory, so the stale wrapper fails every time instead of now and then.
+CATALOG_REFILL = """
+import sys
+from types import SimpleNamespace
+from PySide6.QtWidgets import (
+    QApplication, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSpinBox,
+    QTabBar, QVBoxLayout, QWidget,
+)
+from shiboken6 import Shiboken
+from catalog_workspace_design import CatalogWorkspace
+
+application = QApplication([])
+surface = QWidget()
+catalog_layout = QVBoxLayout(surface)
+search = QHBoxLayout()
+search.addWidget(QLabel("Buscar"))
+catalog_layout.addLayout(search)
+catalog = QListWidget()
+catalog_layout.addWidget(catalog)
+# Same construction as MainWindow: the quantity sits in a nested row.
+quantity = QSpinBox()
+controls = QWidget()
+QHBoxLayout(controls).addWidget(quantity)
+row = QHBoxLayout()
+row.addWidget(controls)
+catalog_layout.addLayout(row)
+wrapped = {
+    Shiboken.getCppPointer(wrapper)[0]
+    for wrapper in Shiboken.getAllValidWrappers()
+    if type(wrapper).__name__ == "QWidgetItem"
+}
+tabs = QTabBar()
+tabs.addTab("Medicamentos")
+workspace = CatalogWorkspace(
+    SimpleNamespace(
+        catalog_layout=catalog_layout, qty=quantity, tabs=tabs,
+        source_lists={"Medicamentos": catalog},
+        get_current_category=lambda: "Medicamentos",
+    ),
+    None,
+)
+assert row.count() == 0 and search.count() == 2
+reused = 0
+for _ in range(20):
+    items = [QListWidgetItem(str(index)) for index in range(2000)]
+    # clear() deletes the first row while it walks the list, so it skips the
+    # second one and leaves it to the C++ destructor: the path that crashed.
+    items.sort(key=lambda item: Shiboken.getCppPointer(item)[0] not in wrapped)
+    reused += Shiboken.getCppPointer(items[0])[0] in wrapped
+    items.insert(0, items.pop())
+    while items:
+        catalog.addItem(items.pop(0))
+    catalog.clear()
+print("reused", reused)
+"""
+
+
+def test_catalog_refill_survives_after_the_quantity_changes_layout():
+    result = subprocess.run(
+        [sys.executable, "-c", CATALOG_REFILL],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "QT_QPA_PLATFORM": "offscreen",
+            "PYTHONMALLOC": "debug",
+            "PYTHONPATH": str(ROOT),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    reused = int(result.stdout.split()[-1])
+    assert reused, "no row took the freed address: the test proves nothing"

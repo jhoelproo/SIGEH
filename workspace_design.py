@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -14,6 +15,21 @@ from PySide6.QtWidgets import (
 
 from sigeh_visual_theme import visual_theme_tokens
 from workspace_accents import MetricCard
+
+
+def release_from_layout(widget):
+    """Take ``widget`` out of its layout before another layout adopts it.
+
+    PySide wraps every item of a layout passed to ``addLayout`` and drops that
+    wrapper only in ``removeWidget``. If Qt moves the widget by itself, the
+    wrapper keeps the address of the freed item; a list row created at that
+    address then crashes the process in ``QListWidget.clear()``.
+    """
+    parent = widget.parentWidget()
+    for layout in parent.findChildren(QLayout) if parent is not None else ():
+        if layout.indexOf(widget) >= 0:
+            layout.removeWidget(widget)
+            return
 
 
 def workspace_styles(dark):
