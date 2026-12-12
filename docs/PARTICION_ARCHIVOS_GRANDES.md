@@ -13,6 +13,7 @@
 ## Hecho
 
 - `admission_identity.py`: reglas de cédula, NSS y claves de paciente, sacadas del módulo de Admisión V15.
+- `database_schema.py`: el esquema base (`SCHEMA`), los índices posteriores, las migraciones `_apply_*` y `db_init`, sacados de `CALCULOS_QT.py`. Lo que sigue en `CALCULOS_QT` se llama como `app.<nombre>`.
 
 ## Próximos candidatos (de menor a mayor riesgo)
 
