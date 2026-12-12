@@ -21374,6 +21374,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._update_responsive_ui)
         from billing_workspace_design import install_billing_design
         install_billing_design(self, sys.modules[__name__])
+        self.btn_plan_amounts.clicked.connect(self.edit_plan_amounts)
         self._update_document_flow_ui()
 
     def resizeEvent(self, event):
@@ -22372,6 +22373,11 @@ class MainWindow(QMainWindow):
             "Materiales"
         )
         maximum = MAX_MATERIAL_QUANTITY if material else MAX_MEDICATION_QUANTITY
+        from senasa_plan import is_plan_line
+
+        name_item = self.cart_table.item(row, 1)
+        if name_item is not None and is_plan_line(name_item.text()):
+            maximum = 1
         item = self.cart_table.item(row, 2)
         if item is None:
             item = QTableWidgetItem()
@@ -22423,6 +22429,7 @@ class MainWindow(QMainWindow):
         btn_up.setAccessibleName("Aumentar cantidad")
         btn_up.setCursor(Qt.PointingHandCursor)
         btn_up.clicked.connect(editor.stepUp)
+        btn_up.setHidden(maximum == 1)
         btn_down = CartQuantityArrowButton(
             arrow_column, False, self._cart_quantity_arrow_icon
         )
@@ -22434,6 +22441,7 @@ class MainWindow(QMainWindow):
         btn_down.setAccessibleName("Disminuir cantidad")
         btn_down.setCursor(Qt.PointingHandCursor)
         btn_down.clicked.connect(editor.stepDown)
+        btn_down.setHidden(maximum == 1)
         arrow_layout.addWidget(btn_up)
         arrow_layout.addWidget(btn_down)
         holder_layout.addWidget(arrow_column)
@@ -22579,7 +22587,7 @@ class MainWindow(QMainWindow):
         if row >= 0:
             self._remove_cart_row(row)
 
-    def insert_or_increment_cart_item(self, category: str, name: str, price: float, qty: int = 1) -> str:
+    def insert_or_increment_cart_item(self, category: str, name: str, price: float, qty: int = 1, *, at_row=None) -> str:
         if category == "Honorarios" and not receipt_honorarium_allowed(self):
             FloatingToast(
                 "Esta ARS no cobra honorarios para esta especialidad.",
@@ -22613,12 +22621,14 @@ class MainWindow(QMainWindow):
                 return "incremented"
         
         # Agregar como nuevo item
-        r = self.cart_table.rowCount()
+        r = self.cart_table.rowCount() if at_row is None else int(at_row)
         self.cart_table.insertRow(r)
 
         cat_item = QTableWidgetItem(f"{CAT_EMOJIS.get(category, '')} {category}")
         cat_item.setForeground(QColor(CAT_COLORS.get(category, "#333")))
-        if category == "Medicamentos":
+        from senasa_plan import is_plan_line
+
+        if category == "Medicamentos" and not is_plan_line(name):
             # The markup this price was computed with; the server rejects a stale one.
             cat_item.setData(CART_MARKUP_VERSION_ROLE, current_medication_markup_version())
 
@@ -23040,6 +23050,8 @@ class MainWindow(QMainWindow):
         if proposed_ars != previous_ars:
             if admin_correction:
                 self._pending_ars_correction = {"previous": previous_ars, "target": proposed_ars}
+            else:
+                MainWindow._discard_plan_amounts(self)
 
         self.set_current_ars_from_cache(proposed_ars)
 
@@ -23433,6 +23445,7 @@ class MainWindow(QMainWindow):
         self.btn_ars_mgmt.setEnabled(not self_pay)
         self.authorization_edit.setEnabled(not self_pay)
         if self_pay:
+            MainWindow._discard_plan_amounts(self)
             self.authorization_edit.clear()
             self.ars_combo.blockSignals(True)
             self.ars_combo.setCurrentText(CONTRIBUTIVE_TARIFF)
@@ -23514,9 +23527,38 @@ class MainWindow(QMainWindow):
         menu.addAction(a_del)
         menu.exec(self.cart_table.viewport().mapToGlobal(pos))
 
+    def edit_plan_amounts(self):
+        """Add what the SENASA plan pays on top of the PDSS tariff."""
+        from senasa_plan_dialog import open_plan_dialog
+
+        self.mark_activity()
+        if open_plan_dialog(self):
+            self._sync_ars_lock_with_cart()
+            self.update_totals()
+
+    def _discard_plan_amounts(self):
+        """The amounts belong to one insurer: changing it starts over."""
+        from senasa_plan_dialog import clear_plan_lines
+
+        if not hasattr(self, "cart_table") or not clear_plan_lines(self):
+            return
+        MainWindow._sync_ars_lock_with_cart(self)
+        FloatingToast("Se quitaron los montos del plan porque cambió la ARS.", self).show()
+
+    def _sync_ars_lock_with_cart(self):
+        if not self.cart_has_ars_items():
+            self.locked_ars = None
+        elif self.locked_ars is None:
+            self.locked_ars = self.current_ars
+
     def edit_cart_item_qty(self, row):
         self.mark_activity()
         if row < 0 or row >= self.cart_table.rowCount():
+            return
+        from senasa_plan import is_plan_line
+
+        if is_plan_line(self.cart_table.item(row, 1).text()):
+            self.edit_plan_amounts()
             return
         current_qty = self._cart_quantity_value(row)
         dlg = QtyDialog(current_qty, self)
@@ -23545,6 +23587,9 @@ class MainWindow(QMainWindow):
             _material_cart_action(self, "removing", row)
             row = self.cart_table.row(name_item)
             self.cart_table.removeRow(row)
+            from senasa_plan_dialog import prune_plan_lines
+
+            prune_plan_lines(self)
             self.update_totals()
             if self.cart_table.rowCount() > 0:
                 self.cart_table.selectRow(
@@ -23663,6 +23708,9 @@ class MainWindow(QMainWindow):
                 editor = self.cart_table.cellWidget(row, column)
                 if editor is not None:
                     editor.setEnabled(editable)
+        from senasa_plan_dialog import refresh_plan_button
+
+        refresh_plan_button(self)
         MainWindow._apply_billing_field_policy(self)
 
     def open_receipt_in_billing(self, recibo_id: int):

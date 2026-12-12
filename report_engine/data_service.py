@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from senasa_plan import PLAN_PREFIX
+
 from .query import (
     ANALYSIS_CONFIRMED,
     DATE_BASIS_LABELS,
@@ -231,7 +233,7 @@ class PanelDataService:
                 rows = con.execute(
                     f"""SELECT ri.categoria AS label,
                                COUNT(DISTINCT r.id) AS receipt_count,
-                               COALESCE(SUM(ri.cantidad), 0) AS item_quantity,
+                               COALESCE(SUM(ri.cantidad) FILTER (WHERE SUBSTR(ri.nombre,1,{len(PLAN_PREFIX)})<>'{PLAN_PREFIX}'), 0) AS item_quantity,
                                COALESCE(SUM(ri.total), 0) AS total_amount
                         FROM recibo_items ri JOIN recibos r ON r.id=ri.recibo_id
                         WHERE {where} GROUP BY ri.categoria ORDER BY SUM(ri.total) DESC""",

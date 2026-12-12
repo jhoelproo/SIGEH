@@ -1,6 +1,11 @@
 # SIGEH 1.3.26
 
 ## Facturación
+- **Montos del plan SENASA.** En SENASA Pensionados y SENASA Contributivo se puede añadir lo que el plan paga por encima del PDSS, para que el total del recibo coincida con el autorizado.
+  - El botón «Montos del plan» abre una ventana con las columnas PDSS, Plan y Total; se copia la columna Plan de la autorización.
+  - Cada monto queda como una línea «Plan SENASA: …» debajo de su cargo y llega al total, al PDF, a los reportes y al listado mensual.
+  - Los precios del catálogo no cambian, y el copago no se suma.
+  - Cambiar la ARS o la cobertura quita los montos del plan. El historial de acciones guarda quién los cambió.
 - **La estrella de favorito está a la izquierda de cada ítem del catálogo.**
   - Se marca y se quita igual que antes; los favoritos siguen saliendo primero.
 - **Los medicamentos muestran el nombre arriba y la presentación debajo**, en letra más pequeña.

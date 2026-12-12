@@ -367,6 +367,9 @@ def update_billing_summary(window):
         window.patient_summary_labels[key].setText(value)
     window.cart_count.setText(f"{window.cart_table.rowCount()} ítems en el recibo")
     window.items_presentation.refresh_rows()
+    from senasa_plan_dialog import refresh_plan_button
+
+    refresh_plan_button(window)
     for row in range(window.cart_table.rowCount()):
         for column in (0, 1):
             item = window.cart_table.item(row, column)

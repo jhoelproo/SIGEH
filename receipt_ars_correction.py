@@ -191,13 +191,18 @@ def _correct_patient(connection, attention, ars, actor):
 def reprice_cart(form, runtime, effective_price):
     from PySide6.QtCore import Qt
 
+    from senasa_plan import without_plan
+    from senasa_plan_dialog import clear_plan_lines
+
     items = []
     for index in range(form.cart_table.rowCount()):
         category = form.cart_table.item(index, 0).text().split(" ")[-1]
         name = form.cart_table.item(index, 1).text()
         items.append((category, name, 0, form._cart_quantity_value(index), 0, ""))
     catalogs = {**form.universal, **runtime["catalogs"]}
-    plan = reprice_items(items, catalogs, effective_price)
+    plan = reprice_items(without_plan(items), catalogs, effective_price)
+    # The amounts belonged to the previous insurer's plan.
+    clear_plan_lines(form)
     for index, item in enumerate(plan):
         for column, value in ((3, item[2]), (4, item[4])):
             cell = form.cart_table.item(index, column)
