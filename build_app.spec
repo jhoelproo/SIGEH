@@ -344,6 +344,8 @@ main_hidden_imports = sorted(
             "diagnostic_export",
             "database_schema",
             "receipt_saving",
+            "senasa_plan",
+            "senasa_plan_dialog",
             "admission_refresh_coordinator",
             "recommendation_config_events",
             "patient_directory",

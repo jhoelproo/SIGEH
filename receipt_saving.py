@@ -145,6 +145,12 @@ def save_receipt_with_items(
                 )
             )
 
+    from senasa_plan import (
+        plan_change_details, plan_total, stored_plan_amounts, validate_plan_lines, without_plan,
+    )
+    validate_plan_lines(ars, coverage, sala, item_rows)
+    previous_plan = {}
+
     editing = recibo_id is not None
     authorization_number = str(authorization_number or "").strip()
     if self_pay:
@@ -180,7 +186,7 @@ def save_receipt_with_items(
                 return confirmed[0]
         from billing_item_rule_store import validate_honorarium_charge
 
-        validate_honorarium_charge(con, ars, admission_values[13], item_rows, recibo_id)
+        validate_honorarium_charge(con, ars, admission_values[13], without_plan(item_rows), recibo_id)
         from receipt_patient_correction import (
             correct_linked_name,
             correct_edited_receipt_metadata,
@@ -277,9 +283,13 @@ def save_receipt_with_items(
             )
             app._apply_corrected_admission_metadata(admission_values, corrected_name)
             if str(current["ars"] or "").strip().casefold() != str(ars or "").strip().casefold():
+                from billing_money import money
                 from receipt_ars_correction import require_current_tariff, correct_linked_insurer
                 service_type = str(current["service_type"] or service_type)
-                require_current_tariff(con, ars, sala, item_rows, total, service_type, app.get_effective_price)
+                require_current_tariff(
+                    con, ars, sala, without_plan(item_rows), money(total) - plan_total(item_rows),
+                    service_type, app.get_effective_price,
+                )
                 if current["admission_atencion_id"] or current["admission_global_attention_id"]:
                     corrected = correct_linked_insurer(con, dict(current), attention_data if admission_attention else None, ars, actor_user)
                     admission_values[4] = corrected["canonical_ars"]
@@ -409,6 +419,7 @@ def save_receipt_with_items(
             )
             if updated.rowcount != 1:
                 raise ValueError("El estado del recibo cambió mientras se editaba. Actualiza el historial.")
+            previous_plan = stored_plan_amounts(con, recibo_id)
             con.execute("DELETE FROM recibo_items WHERE recibo_id=%s", (int(recibo_id),))
             saved_id = int(recibo_id)
             action = "Editar recibo pendiente"
@@ -658,6 +669,15 @@ def save_receipt_with_items(
                    ) VALUES %s""",
                 [(saved_id, *row) for row in item_rows],
                 page_size=500,
+            )
+
+        plan_details = plan_change_details(previous_plan, item_rows)
+        if plan_details:
+            app._insert_action_history(
+                con, str(username or "Sistema"), "Montos del plan SENASA",
+                f"Recibo {numero}: {plan_details}",
+                module="Facturación", entity_type="recibo", entity_id=str(saved_id),
+                role=app.normalize_role(actor_user.get("role")), ars_name=str(ars or ""),
             )
 
         if editing:

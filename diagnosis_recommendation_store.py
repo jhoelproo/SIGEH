@@ -17,6 +17,7 @@ from diagnosis_recommendations import (
     specialty_key,
     text_key,
 )
+from senasa_plan import PLAN_PREFIX
 
 LOCK_KEY = "sigeh-diagnosis-recommendations-v1"
 BATCH_SIZE = 20
@@ -200,9 +201,10 @@ def _receipt_rows(con, identities):
     return con.execute(
         """SELECT r.id,r.dx,r.specialty_snapshot,r.estado_facturacion,r.is_deleted,COALESCE(a.id,0) AS ars_id,
                   COALESCE((SELECT jsonb_agg(jsonb_build_object('category',i.categoria,'item',i.nombre))
-                    FROM recibo_items i WHERE i.recibo_id=r.id AND i.categoria IN ('Medicamentos','Laboratorios','Imágenes')),'[]'::jsonb) AS items
+                    FROM recibo_items i WHERE i.recibo_id=r.id AND i.categoria IN ('Medicamentos','Laboratorios','Imágenes')
+                      AND NOT starts_with(i.nombre,%s)),'[]'::jsonb) AS items
            FROM recibos r LEFT JOIN ars a ON a.nombre=r.ars WHERE r.id=ANY(%s)""",
-        (identities,),
+        (PLAN_PREFIX, identities),
     ).fetchall()
 
 

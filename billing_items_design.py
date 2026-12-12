@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QPushButton,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -109,6 +110,14 @@ def items_styles(dark):
     QWidget#DesignCatalogRow[selected="true"] QLabel#CatalogPrice {{
         color: {t["selection_text"]};
     }}
+    QPushButton#BillingPlanAmounts {{ background: {t["accent_soft_bg"]};
+        color: {t["accent_soft_text"]}; min-height: 25px; padding: 0 9px;
+        border: 1px solid {t["accent_soft_border"]}; border-radius: 6px; font-weight: 700;
+    }}
+    QPushButton#BillingPlanAmounts:hover, QPushButton#BillingPlanAmounts:focus {{
+        border-color: {t["border_focus"]};
+    }}
+    QPushButton#BillingPlanAmounts:disabled {{ color: {muted}; }}
     QPushButton#DesignAdd {{ background: {t["accent_soft_bg"]}; color: {t["accent_soft_text"]};
         min-height: 25px; padding: 0; border: 1px solid {t["accent_soft_border"]};
         border-radius: 5px; font-weight: 700;
@@ -329,6 +338,14 @@ class BillingItemsPresentation(QObject):
         self.receipt_heading = self.heading(
             "Recibo de facturación", window.receipt_panel
         )
+        window.btn_plan_amounts = QPushButton("Montos del plan", window.receipt_panel)
+        window.btn_plan_amounts.setObjectName("BillingPlanAmounts")
+        window.btn_plan_amounts.setToolTip(
+            "Añadir lo que el plan de SENASA paga además del PDSS"
+        )
+        window.btn_plan_amounts.setAutoDefault(False)
+        window.btn_plan_amounts.hide()
+        self.receipt_heading.layout().addWidget(window.btn_plan_amounts)
         window.receipt_layout.removeWidget(window.cart_count)
         window.cart_count.setObjectName("BillingItemCount")
         self.receipt_heading.layout().addWidget(window.cart_count)
