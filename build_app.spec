@@ -341,6 +341,7 @@ main_hidden_imports = sorted(
             "admission_identity",
             "diagnostic_export",
             "database_schema",
+            "receipt_saving",
             "admission_refresh_coordinator",
             "recommendation_config_events",
             "patient_directory",
