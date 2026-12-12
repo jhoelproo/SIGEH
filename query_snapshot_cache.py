@@ -8,9 +8,32 @@ from psycopg2.sql import SQL
 
 QueryResult = tuple[list[Any], dict[str, float]]
 
+FINGERPRINT = "snapshot_fingerprint"
+POSITION = "snapshot_position"
+
+# One statement runs the query once, fingerprints what it produced and sends the
+# rows back only when the caller's fingerprint is out of date. The rows are
+# numbered as the query hands them over, before anything else touches them, so
+# the query's own ORDER BY decides the numbers and the numbers decide the order
+# of the answer. An unchanged or empty result is a single row without a position.
+_SNAPSHOT_SQL = SQL(
+    "WITH sigeh_queue AS MATERIALIZED ("
+    "SELECT sigeh_rows.*, ROW_NUMBER() OVER () AS snapshot_position "
+    "FROM ({query}) AS sigeh_rows"
+    "), sigeh_print AS ("
+    "SELECT md5(COALESCE(jsonb_agg(sigeh_queue ORDER BY snapshot_position),"
+    "'[]'::jsonb)::text) AS snapshot_fingerprint FROM sigeh_queue"
+    ") SELECT sigeh_queue.*, "
+    "CASE WHEN COALESCE(sigeh_queue.snapshot_position,1)=1 "
+    "THEN sigeh_print.snapshot_fingerprint END AS snapshot_fingerprint "
+    "FROM sigeh_print LEFT JOIN sigeh_queue "
+    "ON sigeh_print.snapshot_fingerprint IS DISTINCT FROM %s "
+    "ORDER BY sigeh_queue.snapshot_position"
+)
+
 
 class QuerySnapshotCache:
-    """Keep one result in RAM; every refresh still checks the authoritative query."""
+    """Keep one result in RAM; every refresh still runs the authoritative query."""
 
     def __init__(self):
         self._lock = RLock()
@@ -32,31 +55,46 @@ class QuerySnapshotCache:
 
     def _fetch(self, fetch_all, sql, params, options) -> QueryResult:
         identity = (sql, params)
-        probe = (
-            SQL(
-                "SELECT md5(COALESCE(jsonb_agg(sigeh_queue),'[]'::jsonb)::text) "
-                "AS snapshot_fingerprint FROM ({query}) AS sigeh_queue"
-            )
-            .format(query=SQL(sql))
-            .as_string(None)
-        )
-        headers, timings = fetch_all(probe, params, **options)
-        fingerprint = self._read_fingerprint(headers)
-        if identity != self._identity or fingerprint != self._fingerprint:
-            rows, detail_timings = fetch_all(sql, params, **options)
-            timings = {
-                key: value + detail_timings[key] for key, value in timings.items()
-            }
-            self._rows = deepcopy(rows)
+        known = self._fingerprint if identity == self._identity else None
+        statement = _SNAPSHOT_SQL.format(query=SQL(sql)).as_string(None)
+        answer, timings = fetch_all(statement, params + (known or "",), **options)
+        fingerprint = self._read_fingerprint(answer)
+        if fingerprint == known:
+            self._require_no_rows(answer)
+        else:
+            self._rows = self._read_rows(answer)
             self._identity = identity
             self._fingerprint = fingerprint
         return deepcopy(self._rows), timings
 
     @staticmethod
-    def _read_fingerprint(headers) -> str:
-        if len(headers) != 1:
+    def _read_fingerprint(answer) -> str:
+        if not answer:
             raise ValueError("La comprobación central no devolvió una huella única.")
-        fingerprint = headers[0].get("snapshot_fingerprint")
+        fingerprint = answer[0].get(FINGERPRINT)
         if not isinstance(fingerprint, str) or not fingerprint:
             raise ValueError("La comprobación central devolvió una huella inválida.")
         return fingerprint
+
+    @staticmethod
+    def _require_no_rows(answer) -> None:
+        if len(answer) != 1 or answer[0].get(POSITION) is not None:
+            raise ValueError("La comprobación central devolvió filas sin cambio de huella.")
+
+    @staticmethod
+    def _read_rows(answer) -> list[dict]:
+        """The query's own columns, in the query's own order."""
+        if len(answer) == 1 and answer[0].get(POSITION) is None:
+            return []
+        rows = []
+        for expected, row in enumerate(answer, start=1):
+            if row.get(POSITION) != expected:
+                raise ValueError("La comprobación central devolvió filas incompletas.")
+            rows.append(
+                {
+                    column: row[column]
+                    for column in row.keys()
+                    if column not in (FINGERPRINT, POSITION)
+                }
+            )
+        return rows

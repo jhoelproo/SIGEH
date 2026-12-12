@@ -37,8 +37,22 @@ class _Connection:
             )
         self.calls.append((compact, params))
         if "AS snapshot_fingerprint" in compact:
-            return _Cursor([{"snapshot_fingerprint": str(self.rows)}])
+            return _Cursor(self._snapshot_answer(params[-1]))
         return _Cursor(self.rows)
+
+    def _snapshot_answer(self, known):
+        """Rows travel only when the caller's fingerprint is out of date."""
+        fingerprint = str(self.rows)
+        if not self.rows or fingerprint == known:
+            return [{"snapshot_position": None, "snapshot_fingerprint": fingerprint}]
+        return [
+            {
+                **row,
+                "snapshot_position": position,
+                "snapshot_fingerprint": fingerprint if position == 1 else None,
+            }
+            for position, row in enumerate(self.rows, start=1)
+        ]
 
 
 class _Repository:
@@ -231,7 +245,8 @@ class BillingAdmissionTurnHistoryTests(unittest.TestCase):
             )
         self.assertEqual(len(first), 1)
         self.assertEqual(len(typed), 1)
-        self.assertEqual(len(connection.calls), 2)
+        # One statement loads the queue; typing then filters it without a query.
+        self.assertEqual(len(connection.calls), 1)
         self.assertIn("AS snapshot_fingerprint", connection.calls[0][0])
 
     def test_empty_validation_queue_is_reused_until_invalidated(self):

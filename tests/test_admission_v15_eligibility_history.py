@@ -35,8 +35,22 @@ class _Connection:
             )
         self.calls.append((compact, params))
         if "AS snapshot_fingerprint" in compact:
-            return _Cursor([{"snapshot_fingerprint": str(self.rows)}])
+            return _Cursor(self._snapshot_answer(params[-1]))
         return _Cursor(self.rows)
+
+    def _snapshot_answer(self, known):
+        """Rows travel only when the caller's fingerprint is out of date."""
+        fingerprint = str(self.rows)
+        if not self.rows or fingerprint == known:
+            return [{"snapshot_position": None, "snapshot_fingerprint": fingerprint}]
+        return [
+            {
+                **row,
+                "snapshot_position": position,
+                "snapshot_fingerprint": fingerprint if position == 1 else None,
+            }
+            for position, row in enumerate(self.rows, start=1)
+        ]
 
 
 def _projection_row(attention_id, *, has_sheet=False):
