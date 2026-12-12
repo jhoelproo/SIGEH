@@ -12,7 +12,7 @@ from tests.test_billing_consistency_postgres import server as server
 
 MIGRATION = (
     Path(__file__).resolve().parents[1]
-    / "supabase/migrations/20261212162000_index_sync_events_turn.sql"
+    / "supabase/migrations/20261212170010_index_sync_events_turn.sql"
 )
 INDEX = "idx_admission_sync_events_turn"
 EVENTS = 6000
