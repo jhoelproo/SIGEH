@@ -1,6 +1,49 @@
+import os
+
+import psycopg2
+from psycopg2.extensions import parse_dsn
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 import pytest
+
+# On a development PC resolve_database_url() finds the real hospital database,
+# so a test that forgets to replace a query would reach production. This runs
+# before any test module imports CALCULOS_QT.
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+blocked_connections = []
+
+# libpq sends every connection to this address whatever host it names, so child
+# processes, which do not load this file, cannot leave the computer either.
+os.environ["PGHOSTADDR"] = "127.0.0.1"
+
+_open_connection = psycopg2._connect
+
+
+def _open_local_connection(dsn, *args, **kwargs):
+    """Stand below psycopg2.connect, which the pools and every caller go through."""
+    target = parse_dsn(dsn)
+    hosts = target.get("host", "").split(",")
+    hosts += target.get("hostaddr", "127.0.0.1").split(",")
+    if "service" in target or not LOCAL_HOSTS.issuperset(hosts):
+        blocked_connections.append(
+            os.environ.get("PYTEST_CURRENT_TEST", "fuera de una prueba")
+        )
+        raise RuntimeError(
+            "Conexión PostgreSQL bloqueada: el servidor no es local. "
+            "Las pruebas nunca deben usar la base real."
+        )
+    return _open_connection(dsn, *args, **kwargs)
+
+
+psycopg2._connect = _open_local_connection
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Name the blocked attempts: the application often swallows the error."""
+    if blocked_connections:
+        terminalreporter.section("conexiones PostgreSQL externas bloqueadas")
+        for test in sorted(set(blocked_connections)):
+            terminalreporter.line(test)
 
 
 @pytest.fixture(scope="session", autouse=True)
