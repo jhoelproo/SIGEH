@@ -98,6 +98,13 @@ def items_styles(dark):
     }}
     QWidget#DesignCatalogRow[selected="true"] QLabel {{ color: {t["selection_text"]}; }}
     QLabel#CatalogItemName {{ font-weight: 600; }}
+    QWidget#CatalogNameColumn {{ background: transparent; border: none; }}
+    QWidget#DesignCatalogRow QLabel#CatalogItemDetail {{
+        color: {t["text_secondary"]}; font-size: 8pt; font-weight: 400;
+    }}
+    QWidget#DesignCatalogRow[selected="true"] QLabel#CatalogItemDetail {{
+        color: {t["selection_text"]};
+    }}
     QWidget#DesignCatalogRow QLabel#CatalogPrice {{ color: {t["accent"]}; font-weight: 700; }}
     QWidget#DesignCatalogRow[selected="true"] QLabel#CatalogPrice {{
         color: {t["selection_text"]};

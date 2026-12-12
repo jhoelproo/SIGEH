@@ -340,6 +340,7 @@ main_hidden_imports = sorted(
             "patient_birth_date",
             "admission_identity",
             "admission_projection_identity",
+            "catalog_item_presentation",
             "diagnostic_export",
             "database_schema",
             "receipt_saving",

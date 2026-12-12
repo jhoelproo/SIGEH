@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from catalog_item_presentation import item_presentation
 from sigeh_visual_theme import visual_theme_tokens
 
 RECOMMENDATION_ROLE = int(Qt.ItemDataRole.UserRole) + 1267
@@ -25,6 +26,8 @@ STAR_COLUMN, NAME_COLUMN = 0, 1
 STAR_WIDTH = 24
 PRICE_WIDTH = 84
 ADD_WIDTH = 84
+# Extra row height when the presentation takes a second line under the name.
+DETAIL_HEIGHT = 10
 
 
 def recommended_styles(dark):
@@ -49,11 +52,11 @@ class IntegratedCatalogDelegate(QStyledItemDelegate):
 class CatalogNameLabel(QLabel):
     """Keep long item names inside their column, with the full name on hover."""
 
-    def __init__(self, name):
+    def __init__(self, name, tooltip=None):
         super().__init__()
         self.full_name = str(name)
         self.setTextFormat(Qt.PlainText)
-        self.setToolTip(self.full_name)
+        self.setToolTip(self.full_name if tooltip is None else str(tooltip))
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setText(self.full_name)
@@ -72,6 +75,7 @@ class CatalogRow(QWidget):
         self.compact = None
         self.controls = ()
         self.recommended = False
+        self.detailed = False
         self.setObjectName("DesignCatalogRow")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.grid = QGridLayout(self)
@@ -103,7 +107,7 @@ class CatalogRow(QWidget):
         self.grid.setColumnStretch(NAME_COLUMN, 1)
         height = (
             (80 if compact else 64) if self.recommended else (64 if compact else 44)
-        )
+        ) + (DETAIL_HEIGHT if self.detailed else 0)
         self.setMinimumHeight(height)
         self.item.setSizeHint(QSize(0, height))
 
@@ -268,9 +272,20 @@ class CatalogWorkspace:
             return message
         row = CatalogRow(item)
         name, price = payload
-        label = CatalogNameLabel(name)
+        # Display only: the stored name, the search and the receipt keep the
+        # full text; the list shows dose and dosage form on a second line.
+        title, presentation = item_presentation(
+            item.data(self.backend.CATALOG_CATEGORY_ROLE), name
+        )
+        label = CatalogNameLabel(title, tooltip=name)
         label.setObjectName("CatalogItemName")
         label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        detail = None
+        if presentation:
+            row.detailed = True
+            detail = CatalogNameLabel(presentation, tooltip=name)
+            detail.setObjectName("CatalogItemDetail")
+            detail.setAttribute(Qt.WA_TransparentForMouseEvents)
         suggestion = item.data(RECOMMENDATION_ROLE)
         if suggestion:
             label = self.recommended_label(
@@ -278,7 +293,10 @@ class CatalogWorkspace:
                 label,
                 suggestion,
                 dark=bool(getattr(self.window, "is_dark_mode", True)),
+                detail=detail,
             )
+        elif detail is not None:
+            label = self.name_column(label, detail)
         price_label = QLabel(f"RD$ {float(price):,.2f}")
         price_label.setObjectName("CatalogPrice")
         price_label.setToolTip(price_label.text())
@@ -305,7 +323,23 @@ class CatalogWorkspace:
         return row
 
     @staticmethod
-    def recommended_label(row, name_label, suggestion, dark=True):
+    def name_column(*labels):
+        """Stack the name with its quieter lines; clicks fall through to the row."""
+        column = QWidget()
+        column.setObjectName("CatalogNameColumn")
+        column.setMinimumWidth(0)
+        column.setAttribute(Qt.WA_TransparentForMouseEvents)
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(1)
+        layout.addStretch(1)
+        for label in labels:
+            layout.addWidget(label)
+        layout.addStretch(1)
+        return column
+
+    @staticmethod
+    def recommended_label(row, name_label, suggestion, dark=True, detail=None):
         row.recommended = True
         row.setProperty("recommendation", True)
         column = QWidget()
@@ -319,6 +353,8 @@ class CatalogWorkspace:
         CatalogWorkspace.paint_recommended(row, dark)
         layout.addWidget(badge)
         layout.addWidget(name_label)
+        if detail is not None:
+            layout.addWidget(detail)
         layout.addWidget(diagnosis)
         return column
 
