@@ -119,6 +119,7 @@ def items_styles(dark):
     QToolButton#DesignStar {{ color: {t["warning"]}; border: none;
         background: transparent; padding: 0; font-size: 17pt;
     }}
+    QWidget#DesignCatalogRow[selected="true"] QToolButton#DesignStar {{ color: #FFD54A; }}
     QWidget#BillingSummaryCard {{ background: {panel}; border: 1px solid {border};
         border-radius: 8px;
     }}
@@ -169,6 +170,7 @@ def receipt_table_styles(dark):
         border-bottom: 1px solid {border}; padding: 9px 3px;
         font-size: 8pt; font-weight: 700;
     }}
+    QHeaderView {{ background: {panel}; border: none; }}
     QTableCornerButton::section {{ background: {heading}; border: none; }}
     QWidget#CartQuantityHolder, QWidget#CartDeleteHolder {{ background: transparent; }}
     QSpinBox#CartQuantitySpin {{ background: {t["input_bg"]}; color: {text};
