@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_icons import APP_ICONS
+from catalog_item_presentation import display_case
 from sigeh_visual_theme import visual_theme_tokens
 
 
@@ -220,6 +221,10 @@ class ReceiptPresentationDelegate(QStyledItemDelegate):
         self.initStyleOption(clean, index)
         if index.column() == 2:
             clean.text = ""
+        elif index.column() == 1:
+            # Same reading as the catalog; the stored name (and the PDF) keep
+            # the original text.
+            clean.text = display_case(clean.text)
         elif index.column() in (3, 4):
             clean.text = receipt_money_text(clean.text)
             clean.font.setBold(index.column() == 4)
