@@ -124,7 +124,14 @@ class ReceiptHistoryWorkspace:
             grid.setColumnStretch(column, 0)
         grid.setVerticalSpacing(4)
         grid.setContentsMargins(12, 14, 12, 6)
-        grid.addWidget(h.period_filter, 2, 0, 1, 2)
+        period = QWidget()
+        self.period_filter_block = period
+        period_layout = QVBoxLayout(period)
+        period_layout.setContentsMargins(0, 0, 0, 0)
+        period_layout.setSpacing(4)
+        period_layout.addWidget(QLabel("Período"))
+        period_layout.addWidget(h.period_filter)
+        grid.addWidget(period, 2, 0, 1, 2)
         assignment = QWidget()
         self.assignment_filter = assignment
         assignment_layout = QVBoxLayout(assignment)
@@ -144,7 +151,8 @@ class ReceiptHistoryWorkspace:
         actions.addWidget(h.btn_clear_filters)
         h.btn_search.show()
         h.btn_clear_filters.show()
-        grid.addLayout(actions, 2, 3)
+        actions.setSpacing(6)
+        grid.addLayout(actions, 2, 3, Qt.AlignRight | Qt.AlignBottom)
         self.advanced = QWidget()
         advanced_layout = QVBoxLayout(self.advanced)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
@@ -342,6 +350,8 @@ def apply_history_design_theme(history, dark):
         (history.btn_search, "blue", True),
         (history.btn_clear_filters, "neutral", False),
         (history.btn_trash, "amber", False),
+        (history.btn_more_actions, "blue", False),
+        (history.btn_close, "neutral", False),
     ):
         style_action(button, tone, dark, filled=filled, compact=True)
     for key, button in controller.details.buttons.items():

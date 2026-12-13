@@ -2,7 +2,11 @@
 
 import pytest
 
-from catalog_item_presentation import item_presentation, split_item_presentation
+from catalog_item_presentation import (
+    display_case,
+    item_presentation,
+    split_item_presentation,
+)
 
 SPLIT = [
     ("DICLOFENAC 75 MG", "DICLOFENAC", "75 MG"),
@@ -125,11 +129,28 @@ def test_the_two_lines_keep_every_word_of_the_stored_name_in_order(name):
 
 
 def test_only_medications_are_split():
-    assert item_presentation("Medicamentos", "JERINGA 5 ML") == ("JERINGA", "5 ML")
+    assert item_presentation("Medicamentos", "JERINGA 5 ML") == ("Jeringa", "5 ML")
     for category in ("Materiales", "Laboratorios", "Imágenes", "Procedimientos",
                      "Honorarios", None):
-        assert item_presentation(category, "JERINGA 5 ML") == ("JERINGA 5 ML", "")
-        assert item_presentation(category, "SUTURA 3CM") == ("SUTURA 3CM", "")
+        assert item_presentation(category, "JERINGA 5 ML") == ("Jeringa 5 ML", "")
+        assert item_presentation(category, "SUTURA 3CM") == ("Sutura 3CM", "")
+
+
+@pytest.mark.parametrize(
+    "stored, shown",
+    [
+        ("DICLOFENAC", "Diclofenac"),
+        ("HIDROCORTISONA INYECTABLE IV/IM 100 MG", "Hidrocortisona inyectable IV/IM 100 MG"),
+        ("50 MG/ML AMPOLLA 1 ML (DRAMIDON)", "50 MG/ML ampolla 1 ML (Dramidon)"),
+        ("TAC DE CRANEO SIMPLE", "TAC de craneo simple"),
+        ("RX DE TORAX PA", "RX de torax PA"),
+        ("GLUCOSA/UREA", "Glucosa/urea"),
+        ("Sonda Foley", "Sonda Foley"),
+        ("", ""),
+    ],
+)
+def test_display_case_keeps_units_and_abbreviations(stored, shown):
+    assert display_case(stored) == shown
 
 
 def test_irregular_input_is_returned_without_failing():
