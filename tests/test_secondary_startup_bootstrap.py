@@ -302,8 +302,19 @@ def test_login_and_local_v15_prepare_do_not_run_on_gui_thread(monkeypatch, tmp_p
     monkeypatch.setattr(
         app, "list_user_catalog_favorites", lambda *_: record("favorites", set())
     )
+    monkeypatch.setattr(
+        app, "load_billing_material_rules", lambda: record("material_rules", {})
+    )
+    monkeypatch.setattr(
+        app,
+        "load_ars_honorarium_prompt_settings",
+        lambda: record("honorarium_settings", []),
+    )
 
     worker = app.LoginAuthenticationWorker("fernando", "secret")
+    results = []
+    worker.completed.connect(results.append, app.Qt.DirectConnection)
+    worker.failed.connect(results.append, app.Qt.DirectConnection)
     thread = threading.Thread(target=worker.run, name="login-test")
     thread.start()
     thread.join(timeout=5)
@@ -316,5 +327,8 @@ def test_login_and_local_v15_prepare_do_not_run_on_gui_thread(monkeypatch, tmp_p
         "Materiales",
         "prefs",
         "favorites",
+        "material_rules",
+        "honorarium_settings",
     }
+    assert [result.get("status") for result in results] == ["OK"]
     assert all(ident != threading.main_thread().ident for _name, ident in calls)
