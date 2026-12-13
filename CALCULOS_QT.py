@@ -23585,6 +23585,9 @@ class MainWindow(QMainWindow):
         from billing_workspace_design import update_billing_summary
 
         update_billing_summary(self)
+        workspace = getattr(self, "catalog_workspace", None)
+        if workspace is not None:
+            workspace.refresh_cart_badges()
 
     def reset_all(self, *, preserve_claim=None):
         self.receipt_identity_nss = ""

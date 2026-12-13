@@ -88,10 +88,15 @@ def items_styles(dark):
         background: transparent; border: none; font-size: 8pt; font-weight: 700;
     }}
     QWidget#DesignCatalogRow {{ background: {panel};
-        border-bottom: 1px solid {border}; border-radius: 0;
+        border: 1px solid {border}; border-radius: 7px; margin: 2px 1px;
     }}
+    QWidget#DesignCatalogRow:hover {{ border-color: {t["border_focus"]}; }}
     QWidget#DesignCatalogRow[selected="true"] {{ background: {t["selection_bg"]};
-        border: 1px solid {t["border_focus"]}; border-radius: 5px;
+        border: 1px solid {t["border_focus"]}; border-radius: 7px;
+    }}
+    QWidget#DesignCatalogRow QLabel#CatalogCartBadge {{ background: {t["button_success_bg"]};
+        color: {t["text_on_accent"]}; border: none; border-radius: 8px;
+        padding: 0 5px; font-size: 8pt; font-weight: 800;
     }}
     QWidget#DesignCatalogRow QLabel {{ background: transparent; border: none;
         color: {text}; padding: 0; font-size: 9pt;
