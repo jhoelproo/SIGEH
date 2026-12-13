@@ -504,9 +504,14 @@ class ReceiptHistoryDialog(QDialog):
         self.lbl_query_error = QLabel("")
         self.lbl_query_error.setWordWrap(True)
         self.lbl_query_error.setStyleSheet("color: #A32121;")
-        # No native arrow icons: they were black and vanished on the dark theme.
         self.btn_previous_page = QPushButton("Anterior")
+        self.btn_previous_page.setIcon(
+            self.style().standardIcon(QStyle.SP_ArrowLeft)
+        )
         self.btn_next_page = QPushButton("Siguiente")
+        self.btn_next_page.setIcon(
+            self.style().standardIcon(QStyle.SP_ArrowRight)
+        )
         for pagination_button in (
             self.btn_previous_page, self.btn_next_page
         ):
