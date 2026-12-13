@@ -98,6 +98,7 @@ from update_controls import UpdateCheckControl
 from diagnostic_export import create_diagnostic_button
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
 from sigeh_visual_theme import apply_button_role, owner_is_dark
+from control_arrows import control_arrow_styles
 from monthly_receipt_editor import MonthlyReceiptEditorDialog
 from self_pay_billing import (
     COVERAGE_LABELS,
@@ -875,6 +876,7 @@ def get_stylesheet(is_dark=False):
         border: 1px solid {border}; outline: 0; padding: 2px;
         selection-background-color: {sel_bg}; selection-color: {sel_text};
     }}
+    {control_arrow_styles(tokens['text_secondary'], disabled)}
     QWidget#MonthlyConfigurationContent,
     QWidget#MonthlyPatientsPage,
     QWidget#MonthlyExportPage {{
@@ -20886,7 +20888,7 @@ class MainWindow(QMainWindow):
         self.btn_ars_mgmt = QPushButton("Gestión ARS")
         self.btn_import_meds = QPushButton("Importar Word")
         self.btn_admin_catalog = (
-            QPushButton("CATÁLOGO") if user_is_admin(self.current_user) else None
+            QPushButton("Catálogo") if user_is_admin(self.current_user) else None
         )
         self.btn_view_reports.setProperty("semanticIcon", "billing_reports")
         self.btn_view_reports.setProperty("semanticIconColor", "#174C90")

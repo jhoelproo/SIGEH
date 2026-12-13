@@ -1062,6 +1062,14 @@ class _WidgetMixin:
         transparent_bg = bool(values.get("_qt_transparent", False))
         bg = None if transparent_bg else values.get("background", values.get("bg", values.get("fieldbackground")))
         fg = values.get("foreground", values.get("fg"))
+        # Un color pedido en el propio control ("fg"/"bg" al estilo Tk) manda
+        # sobre el del estilo con nombre; si no, el texto podía quedar blanco
+        # sobre un fondo blanco.
+        own = self._compat_options
+        if own.get("fg") and "foreground" not in own:
+            fg = own["fg"]
+        if own.get("bg") and "background" not in own and not transparent_bg:
+            bg = own["bg"]
         border = None if transparent_bg else (values.get("bordercolor") or values.get("highlightbackground"))
         font = _font_from(values.get("font"))
         if font is not None:
@@ -1123,8 +1131,30 @@ class _WidgetMixin:
                 f"QCheckBox::indicator:checked{{background:{_BOOT_COLORS[self._bootstyle]};border:1px solid {_BOOT_COLORS[self._bootstyle]};}}"
             )
         if qss:
-            try: self.setStyleSheet(" ".join(qss))
+            try: self.setStyleSheet(_compat_stylesheet(self, qss))
             except Exception: pass
+
+
+def _compat_stylesheet(widget, parts):
+    """Une declaraciones y reglas en una hoja que Qt sí pueda interpretar.
+
+    Qt descarta la hoja completa cuando se mezclan declaraciones sueltas
+    ("color: X;") con reglas ("QPushButton:hover{...}"): el control quedaba
+    sin color, sin relleno y sin estados.  Las declaraciones sueltas pasan a
+    una regla propia del control.
+    """
+    rules = [part for part in parts if "{" in part]
+    declarations = [part for part in parts if "{" not in part]
+    if not rules:
+        return " ".join(declarations)
+    for qt_class in (QPushButton, QComboBox, QLineEdit, QCheckBox):
+        if isinstance(widget, qt_class):
+            selector = qt_class.__name__
+            break
+    else:
+        selector = "QWidget"
+    base = f"{selector}{{{' '.join(declarations)}}}" if declarations else ""
+    return " ".join(filter(None, [base, *rules]))
 
 
 class Style:
