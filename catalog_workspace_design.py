@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from catalog_item_presentation import item_presentation
 from sigeh_visual_theme import visual_theme_tokens
+from workspace_design import release_from_layout
 
 RECOMMENDATION_ROLE = int(Qt.ItemDataRole.UserRole) + 1267
 # Shared by every row and by the headings so the name column stays aligned.
@@ -131,6 +132,7 @@ class CatalogWorkspace:
         self.quantity = window.qty.parentWidget()
         self.quantity.setObjectName("CatalogQuantityControls")
         self.quantity.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        release_from_layout(self.quantity)
         window.catalog_layout.itemAt(0).layout().addWidget(self.quantity)
         self.header = self.column_headings()
         window.catalog_layout.insertWidget(1, self.header)
