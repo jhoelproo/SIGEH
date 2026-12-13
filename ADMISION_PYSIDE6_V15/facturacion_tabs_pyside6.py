@@ -150,7 +150,7 @@ except ImportError:  # Ejecución directa del entrypoint standalone.
     )
 from PySide6.QtCore import Qt, QSize, QSignalBlocker, QTimer  # type: ignore
 from PySide6.QtWidgets import QSizePolicy  # type: ignore
-from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap  # type: ignore
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPixmap  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -6936,7 +6936,7 @@ class App:
 
         title_lbl = tb.Label(
             header,
-            text="GENERADOR DE FORMULARIOS DE\nEMERGENCIA",
+            text="GENERADOR DE FORMULARIOS DE EMERGENCIA",
             style="Title.TLabel",
             background="#07111f",
             wraplength=560,
@@ -8551,22 +8551,32 @@ class App:
                         pass
 
             # Encabezado estético y compacto.
-            self.title_lbl.setText("GENERADOR DE FORMULARIOS DE\nEMERGENCIA")
-            self.title_lbl.configure(_qt_transparent=True, font=("Segoe UI", title_size, "bold"), foreground=text_fg)
+            # Título en una sola línea: se reduce la letra hasta que quepa en
+            # la parte del encabezado que le corresponde, sin recortarse.
+            title_text = "GENERADOR DE FORMULARIOS DE EMERGENCIA"
+            title_room = max(280, int(profile.available_width * 0.48))
+            title_font_size = int(title_size)
+            title_width = title_room
             try:
-                # El salto de línea es deliberado. Se desactiva wordWrap para
-                # impedir que Qt cree una tercera línea y recorte EMERGENCIA.
+                while title_font_size > 11:
+                    probe = QFont("Segoe UI", title_font_size)
+                    probe.setBold(True)
+                    title_width = QFontMetrics(probe).horizontalAdvance(title_text) + 8
+                    if title_width <= title_room:
+                        break
+                    title_font_size -= 1
+            except Exception:
+                title_font_size = min(int(title_size), 14)
+            self.title_lbl.setText(title_text)
+            self.title_lbl.configure(_qt_transparent=True, font=("Segoe UI", title_font_size, "bold"), foreground=text_fg)
+            try:
                 self.title_lbl.setWordWrap(False)
                 self.title_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             except Exception:
                 pass
-            title_min_width = max(
-                280,
-                min(460, int(profile.available_width * 0.34)),
-            )
-            self.title_lbl.setMinimumWidth(title_min_width)
-            self.title_lbl.setMaximumWidth(max(title_min_width, 560))
-            self.title_lbl.setMinimumHeight(58 if vista_grande else 52)
+            self.title_lbl.setMinimumWidth(min(title_width, title_room))
+            self.title_lbl.setMaximumWidth(max(title_width, title_room))
+            self.title_lbl.setMinimumHeight(34 if vista_grande else 30)
             self.subtitle_lbl.configure(
                 _qt_transparent=True,
                 font=("Segoe UI", max(9, value_size), "normal"),
@@ -14209,6 +14219,14 @@ class App:
         if self._puede(CAP_VOID_RECORDS):
             tb.Button(frm_btn, text="Anular seleccionado", bootstyle=DANGER, command=lambda: self.eliminar_atencion_seleccionada(tree, reordenar_ids=True, refrescar_callback=buscar)).pack(side="left", padx=4, ipady=4)
         tb.Button(frm_btn, text="🛡  Historial sin seguros", bootstyle=WARNING, command=self.abrir_historial_sin_seguros).pack(side="left", padx=4, ipady=4)
+        # Sin este relleno Qt reparte el espacio sobrante entre los controles:
+        # los botones quedaban separados a lo ancho y cada fecha lejos de su
+        # etiqueta.  Con él se agrupan a la izquierda, como pide side="left".
+        for fila in (frm_btn, fecha_frame):
+            try:
+                fila.layout().addStretch(1)
+            except Exception:
+                pass
 
         def _cache_loaded(**_result):
             return None
