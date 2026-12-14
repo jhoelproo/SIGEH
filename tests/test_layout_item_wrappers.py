@@ -39,11 +39,7 @@ QHBoxLayout(controls).addWidget(quantity)
 row = QHBoxLayout()
 row.addWidget(controls)
 catalog_layout.addLayout(row)
-wrapped = {
-    Shiboken.getCppPointer(wrapper)[0]
-    for wrapper in Shiboken.getAllValidWrappers()
-    if type(wrapper).__name__ == "QWidgetItem"
-}
+freed = Shiboken.getCppPointer(row.itemAt(0))[0]
 tabs = QTabBar()
 tabs.addTab("Medicamentos")
 workspace = CatalogWorkspace(
@@ -55,18 +51,22 @@ workspace = CatalogWorkspace(
     None,
 )
 assert row.count() == 0 and search.count() == 2
-reused = 0
+# Checked on the wrapper itself: whether a row lands on the freed address is up
+# to the allocator, so the refill below cannot prove the fix on its own.
+assert not [
+    wrapper for wrapper in Shiboken.getAllValidWrappers()
+    if type(wrapper).__name__ == "QWidgetItem"
+    and Shiboken.getCppPointer(wrapper)[0] == freed
+], "stale wrapper of the freed layout item"
 for _ in range(20):
     items = [QListWidgetItem(str(index)) for index in range(2000)]
     # clear() deletes the first row while it walks the list, so it skips the
     # second one and leaves it to the C++ destructor: the path that crashed.
-    items.sort(key=lambda item: Shiboken.getCppPointer(item)[0] not in wrapped)
-    reused += Shiboken.getCppPointer(items[0])[0] in wrapped
+    items.sort(key=lambda item: Shiboken.getCppPointer(item)[0] != freed)
     items.insert(0, items.pop())
     while items:
         catalog.addItem(items.pop(0))
     catalog.clear()
-print("reused", reused)
 """
 
 
@@ -85,5 +85,3 @@ def test_catalog_refill_survives_after_the_quantity_changes_layout():
         timeout=120,
     )
     assert result.returncode == 0, result.stderr[-2000:]
-    reused = int(result.stdout.split()[-1])
-    assert reused, "no row took the freed address: the test proves nothing"
