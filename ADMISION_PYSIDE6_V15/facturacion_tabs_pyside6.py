@@ -17971,6 +17971,14 @@ class App:
         if button is not None:
             button.configure(state="normal" if allowed else "disabled")
 
+    def explain_turn_button(self, allowed):
+        """A disabled «Cambiar Turno» says why when the pointer rests on it."""
+        button = getattr(self, "boton_cambiar_turno", None)
+        if button is not None and hasattr(button, "setToolTip"):
+            button.setToolTip(
+                "" if allowed else str(self.can_change_admission_turn()[2])
+            )
+
     def can_change_admission_turn(self, *, allow_open_dialog=False):
         if (
             (self._turn_change_in_progress and not allow_open_dialog)
@@ -17991,6 +17999,9 @@ class App:
                 "Se requiere conexión central para cambiar el turno.",
             )
         snapshot = dict(runtime.state() or {})
+        can_claim = getattr(runtime, "can_claim_primary", None)
+        if callable(can_claim) and can_claim() is True:
+            return True, "PRIMARY_AVAILABLE", ""
         policy_allowed = bool(runtime.can_change_admission_turn())
         if not policy_allowed:
             is_primary = str(snapshot.get("role") or "").upper() == "PRIMARY"
@@ -18000,7 +18011,9 @@ class App:
                 "Solo un usuario operativo autorizado en la estación PRIMARY "
                 "puede cambiar el turno de Admisión."
                 if is_primary
-                else "Solo la estación PRIMARY activa puede cambiar el turno.",
+                else "El turno se cambia desde la estación principal, que sigue "
+                "abierta en otra computadora. Cuando cierre sesión allí, el "
+                "botón se activará aquí en unos segundos.",
             )
         if str(snapshot.get("role") or "").upper() != "PRIMARY":
             same_device = str(snapshot.get("primary_device_id") or "") == str(
@@ -18031,18 +18044,38 @@ class App:
             # every later click returned here silently ("no permite").
             APP_LOG.warning("TURN_CHANGE_STALE_FLAG_RELEASED")
             self._turn_change_in_progress = False
-        allowed, _reason_code, reason = self.can_change_admission_turn()
+        allowed, reason_code, reason = self.can_change_admission_turn()
         if not allowed:
             messagebox.showwarning("Cambiar turno", reason, parent=self.root)
             return "break"
-        if not messagebox.askyesno(
-            "Confirmación",
-            "¿Está seguro de que desea cambiar de turno y reiniciar los datos del Excel?",
-            parent=self.root,
-        ):
+        claims_primary = reason_code == "PRIMARY_AVAILABLE"
+        question = (
+            "¿Está seguro de que desea cambiar de turno y reiniciar los datos del Excel?"
+        )
+        if claims_primary:
+            question = (
+                "La estación principal está cerrada. Esta computadora pasará a "
+                "ser la principal de Admisión.\n\n" + question
+            )
+        if not messagebox.askyesno("Confirmación", question, parent=self.root):
             return "break"
         self._turn_change_in_progress = True
         self._set_turn_change_controls_enabled(False)
+        if claims_primary:
+            try:
+                self.apply_operational_snapshot(
+                    run_without_freezing(
+                        self.root,
+                        "Preparando esta estación como principal…",
+                        self.db._runtime.claim_primary,
+                    )
+                )
+            except Exception as exc:
+                self._turn_change_in_progress = False
+                self._set_turn_change_controls_enabled(True)
+                APP_LOG.exception("No se pudo tomar la estación principal")
+                messagebox.showwarning("Cambiar turno", str(exc), parent=self.root)
+                return "break"
         try:
             self._dialogo_turno()
         except Exception as exc:

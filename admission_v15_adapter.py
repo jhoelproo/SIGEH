@@ -1219,6 +1219,27 @@ class _HybridAdmissionRuntime:
             )
         return allowed
 
+    def can_claim_primary(self) -> bool:
+        """Whether this station may take over a PRIMARY role left vacant."""
+        return bool(
+            not self.offline
+            and self.app_user_can_operate_admission
+            and getattr(self._operational_state, "primary_available", False)
+        )
+
+    def claim_primary(self) -> dict[str, Any]:
+        """Take the vacant PRIMARY role; runs off the GUI thread."""
+        with self._lock:
+            self.session_service.claim_available_primary(
+                current_user=self.current_user,
+                device_id=self.device_id,
+                login_session_id=self.login_session_id,
+            )
+            self._refresh_authoritative_state(
+                reason="primary_claimed", enforce_generation=False
+            )
+            return self.state()
+
     def is_primary_shift_handover(self) -> bool:
         """Whether the next normal turn change is an explicit operator handover."""
         from admission_hybrid import is_primary_shift_handover
@@ -5681,13 +5702,16 @@ class AdmissionV15Factory:
                         )
                     turn_button = getattr(admission, "boton_cambiar_turno", None)
                     if turn_button is not None and hasattr(turn_button, "configure"):
-                        turn_button.configure(
-                            state=(
-                                "normal"
-                                if bool(state.get("can_change_turn")) and not offline
-                                else "disabled"
-                            )
+                        turn_allowed = not offline and bool(
+                            state.get("can_change_turn")
+                            or state.get("primary_available")
                         )
+                        turn_button.configure(
+                            state="normal" if turn_allowed else "disabled"
+                        )
+                        explain = getattr(admission, "explain_turn_button", None)
+                        if callable(explain):
+                            explain(turn_allowed)
                     pdf_button = getattr(admission, "boton_generar_pdf", None)
                     if pdf_button is not None and hasattr(pdf_button, "configure"):
                         pdf_button.configure(

@@ -1,5 +1,7 @@
 """Name and presentation of a medication are split for display only."""
 
+import itertools
+
 import pytest
 
 from catalog_item_presentation import (
@@ -145,6 +147,12 @@ def test_only_medications_are_split():
         ("TAC DE CRANEO SIMPLE", "TAC de craneo simple"),
         ("RX DE TORAX PA", "RX de torax PA"),
         ("GLUCOSA/UREA", "Glucosa/urea"),
+        ("AMOXICILINA+CLAVULANICO 1 G", "Amoxicilina+clavulanico 1 G"),
+        ("SULFATO + GENTAMICINA", "Sulfato + gentamicina"),
+        ("SANGRE O+", "Sangre O+"),
+        ("(HIERRO+ACIDO/FOLICO)", "(Hierro+acido/folico)"),
+        ("+", "+"),
+        ("/", "/"),
         ("Sonda Foley", "Sonda Foley"),
         ("", ""),
     ],
@@ -157,3 +165,11 @@ def test_irregular_input_is_returned_without_failing():
     assert split_item_presentation(None) == ("", "")
     assert split_item_presentation("  DICLOFENAC   75   MG  ") == ("DICLOFENAC", "75 MG")
     assert split_item_presentation("((( 5 MG") == ("((( 5 MG", "")
+
+
+def test_any_stored_text_can_be_displayed():
+    """1.3.27 did not start when a catalog item contained a plus sign."""
+    pieces = ("", "A", "ACIDO", "5", "+", "/", "(", ")", "%", "-", ",", ".", " ")
+    for parts in itertools.product(pieces, repeat=4):
+        text = "".join(parts)
+        assert display_case(text).upper() == text
