@@ -84,7 +84,13 @@ def _display_word(word):
     core = word.strip("()[],;.:")
     if not core or any(char.isdigit() for char in core):
         return word
-    if "/" in core or "+" in core:
+    if "+" in core:
+        # "AMOXICILINA+CLAVULANICO"; short parts are codes ("O+", "A+D").
+        return "".join(
+            part if len(part) <= 3 else _display_word(part)
+            for part in re.split(r"([+/])", word)
+        )
+    if "/" in core:
         return "/".join(_display_word(part) for part in word.split("/"))
     if len(core) <= 3 and core.upper() not in _SMALL_WORDS:
         return word

@@ -48,6 +48,8 @@ DEFAULT_OFFLINE_LEASE_SECONDS = 15 * 60
 # cross-station propagation prompt without issuing heavy reads while idle.
 SYNC_TICK_SECONDS = 10
 HEARTBEAT_INTERVAL_SECONDS = 30
+# Silence after which another operator may claim the PRIMARY role.
+PRIMARY_CLAIM_IDLE_SECONDS = 30 * 60
 PATIENT_DIRECTORY_POLL_SECONDS = 30
 OFFLINE_LOGIN_VALID_DAYS = 30
 LOCAL_SYNC_APPLY_BATCH_SIZE = 20
@@ -768,6 +770,9 @@ class OperationalState:
     can_manage_primary: bool = False
     can_change_turn: bool = False
     can_generate_attention: bool = False
+    # The PRIMARY station logged out or went silent: an operator on this
+    # station may claim the role by explicitly asking to change the turn.
+    primary_available: bool = False
 
     @property
     def representative_user_id(self) -> str:
@@ -5299,10 +5304,13 @@ class OperationalSessionService:
         login_session_id = str(current_session_id or "").strip()
         with self.connection_factory() as con:
             row = con.execute(
-                """SELECT s.*,
+                f"""SELECT s.*,
                           d.station_role,d.login_session_id AS device_login_session_id,
                           d.detached_at,d.invalidated_at,d.invalidated_reason,
-                          d.invalidated_generation,d.new_active_username
+                          d.invalidated_generation,d.new_active_username,
+                          s.primary_last_seen < NOW()
+                            - INTERVAL '{PRIMARY_CLAIM_IDLE_SECONDS} seconds'
+                            AS primary_idle
                    FROM admission_operational_sessions s
                    LEFT JOIN admission_operational_devices d
                      ON d.operational_session_id=s.operational_session_id
@@ -5438,7 +5446,96 @@ class OperationalSessionService:
             can_manage_primary=access.can_manage_primary,
             can_change_turn=access.can_change_turn,
             can_generate_attention=access.can_generate_attention,
+            primary_available=bool(
+                role == StationRole.SECONDARY
+                and login_matches
+                and session.turn_id is not None
+                and user_can_operate_admission(current_user)
+                and (not session.primary_device_id or data.get("primary_idle"))
+            ),
         )
+
+    def claim_available_primary(
+        self,
+        *,
+        current_user: Mapping[str, Any] | Any,
+        device_id: str,
+        login_session_id: str,
+    ) -> OperationalSession:
+        """Give this attached station the PRIMARY role its owner left behind.
+
+        Logging in never does this for a different operator; it is the first
+        step of an explicit turn change.  Representative, turn and generation
+        stay as they are until that change is confirmed.
+        """
+        device = str(device_id or "").strip()
+        login_session = str(login_session_id or "").strip()
+        if not user_can_operate_admission(current_user):
+            raise AdmissionWriteBlocked(
+                "El rol de este usuario no puede cambiar el turno de Admisión."
+            )
+        with self.connection_factory() as con:
+            con.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                ("admission-operational-session",),
+            )
+            current = self._row_to_session(
+                con.execute(
+                    "SELECT * FROM admission_operational_sessions WHERE status='ACTIVE' "
+                    "ORDER BY updated_at DESC LIMIT 1 FOR UPDATE"
+                ).fetchone()
+            )
+            if current is None or current.turn_id is None:
+                raise AdmissionWriteBlocked(
+                    "No hay un turno operativo configurado en Admisión."
+                )
+            station = _mapping(
+                con.execute(
+                    """SELECT login_session_id,station_role,device_name,detached_at
+                         FROM admission_operational_devices
+                        WHERE operational_session_id=%s AND device_id=%s
+                        FOR UPDATE""",
+                    (current.operational_session_id, device),
+                ).fetchone()
+            )
+            if (
+                not station
+                or station.get("detached_at")
+                or str(station.get("login_session_id") or "") != login_session
+            ):
+                raise AdmissionWriteBlocked(
+                    "Esta estación ya no está conectada a Admisión. "
+                    "Cierre sesión y vuelva a entrar."
+                )
+            if current.primary_device_id == device:
+                return current
+            if self._primary_attachment_is_active(
+                con, current, stale_after_seconds=PRIMARY_CLAIM_IDLE_SECONDS
+            ):
+                raise AdmissionWriteBlocked(
+                    "Otra estación ya es la principal. Cambie el turno desde ella."
+                )
+            claimed = self._take_released_primary_role(
+                con,
+                session=current,
+                device_id=device,
+                login_session_id=login_session,
+                username=canonical_username(current_user),
+            )
+            con.execute(
+                """INSERT INTO admission_operational_devices(
+                       operational_session_id,device_id,login_session_id,device_name,
+                       station_role,attached_at,last_seen
+                   ) VALUES(%s,%s,%s,%s,%s,NOW(),NOW())
+                   ON CONFLICT(operational_session_id,device_id) DO UPDATE SET
+                       station_role=EXCLUDED.station_role,last_seen=NOW()""",
+                (
+                    current.operational_session_id, device, login_session,
+                    str(station.get("device_name") or ""),
+                    StationRole.PRIMARY.value,
+                ),
+            )
+        return claimed
 
     def get_central_admission_operational_state(
         self,
