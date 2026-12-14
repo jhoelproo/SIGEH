@@ -11,12 +11,13 @@ from PySide6.QtWidgets import QLabel, QListWidgetItem, QPushButton, QToolButton
 
 import CALCULOS_QT as app
 from billing_items_design import items_styles
+from catalog_item_presentation import display_case
 from catalog_workspace_design import RECOMMENDATION_ROLE, CatalogNameLabel
 from tests.test_workspace_design import catalog, qt  # noqa: F401
 
 FULL = "DICLOFENACO SÓDICO INYECTABLE IM 25 MG/ML, AMPOLLA 3 ML"
-TITLE = "DICLOFENACO SÓDICO"
-DETAIL = "INYECTABLE IM 25 MG/ML · AMPOLLA 3 ML"
+TITLE = "Diclofenaco sódico"
+DETAIL = "Inyectable IM 25 MG/ML · ampolla 3 ML"
 
 
 def new_row(catalog, qt, name=FULL, category="Medicamentos", width=620, suggestion=None):
@@ -97,7 +98,7 @@ def test_order_of_the_list_still_follows_the_full_name(catalog, qt):
     assert names[0] == "Medicamento 29"
     assert names[1] == "ACETAMINOFÉN 500 MG" and names[-1] == "ZINC 500 MG"
     shown = lines(widget.itemWidget(widget.item(1)))
-    assert (shown[0].text(), shown[1].text()) == ("ACETAMINOFÉN", "500 MG")
+    assert (shown[0].text(), shown[1].text()) == ("Acetaminofén", "500 MG")
 
 
 @pytest.mark.parametrize(
@@ -115,7 +116,8 @@ def test_rows_without_presentation_keep_one_line_and_their_height(
     _widget, item, row = new_row(catalog, qt, name=name, category=category)
     label, detail = lines(row)
     assert detail is None
-    assert label.text() == label.toolTip() == name
+    assert label.toolTip() == name
+    assert label.text() == display_case(name)
     assert row.height() == item.sizeHint().height() == 44
     row.close()
 
@@ -131,9 +133,9 @@ def test_narrow_row_keeps_both_lines_above_price_and_action(catalog, qt):
     assert box(row, detail)[3] <= min(box(row, price)[1], box(row, add)[1])
     assert box(row, add)[3] <= row.height()
     assert detail.fontMetrics().horizontalAdvance(detail.text()) <= detail.width()
-    assert detail.full_name == "POLVO PARA SUSPENSIÓN ORAL 250 MG/5 ML · FRASCO 60 ML"
+    assert detail.full_name == "Polvo para suspensión oral 250 MG/5 ML · frasco 60 ML"
     assert detail.text() != detail.full_name and detail.text().endswith("…")
-    assert name.text() == "CLARITROMICINA"
+    assert name.text() == "Claritromicina"
     assert name.toolTip() == detail.toolTip() == long_name
     row.close()
 

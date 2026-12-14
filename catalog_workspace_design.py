@@ -82,6 +82,36 @@ class CatalogRow(QWidget):
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(8, 2, 6, 2)
         self.grid.setSpacing(4)
+        # "×2": how many of this item the receipt already holds.  Created on
+        # first use so a row outside the receipt carries no extra label.
+        self.badge = None
+
+    def set_cart_quantity(self, quantity):
+        quantity = int(quantity or 0)
+        if self.badge is None:
+            if quantity <= 0:
+                return
+            self.badge = QLabel(self)
+            self.badge.setObjectName("CatalogCartBadge")
+            self.badge.setAlignment(Qt.AlignCenter)
+            self.badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.badge.setVisible(quantity > 0)
+        if quantity > 0:
+            self.badge.setText(f"×{quantity}")
+            self.badge.setToolTip(f"{quantity} en el recibo")
+            self.place_badge()
+
+    def place_badge(self):
+        if len(self.controls) != 4 or self.badge is None or self.badge.isHidden():
+            return
+        add = self.controls[3]
+        self.badge.adjustSize()
+        self.badge.resize(max(self.badge.width(), 22), 16)
+        corner = add.geometry().topRight()
+        self.badge.move(
+            corner.x() - self.badge.width() + 4, max(0, corner.y() - 7)
+        )
+        self.badge.raise_()
 
     def set_controls(self, *controls):
         self.controls = controls
@@ -90,6 +120,8 @@ class CatalogRow(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.fit(event.size().width())
+        self.grid.activate()
+        self.place_badge()
 
     def fit(self, width):
         compact = width < 340
@@ -150,6 +182,11 @@ class CatalogWorkspace:
         self.next.clicked.connect(lambda: self.move(1))
         self.size.currentTextChanged.connect(self.size_changed)
         self.footer.addWidget(self.counter, 1)
+        # The keyboard "Añadir" shares the pager line: one more item row fits.
+        keyboard_add = getattr(window, "btn_add", None)
+        if keyboard_add is not None:
+            release_from_layout(keyboard_add)
+            self.footer.addWidget(keyboard_add)
         for control in (self.previous, self.next, self.size):
             self.footer.addWidget(control)
         window.catalog_layout.addLayout(self.footer)
@@ -322,7 +359,37 @@ class CatalogWorkspace:
         add.setAutoDefault(False)
         add.clicked.connect(lambda: self.add(widget, item))
         row.set_controls(label, price_label, star, add)
+        row.set_cart_quantity(
+            self.cart_quantities().get((item.data(self.backend.CATALOG_CATEGORY_ROLE), name), 0)
+        )
         return row
+
+    def cart_quantities(self):
+        """``{(category, name): quantity}`` for the items now in the receipt."""
+        window = self.window
+        table = getattr(window, "cart_table", None)
+        if table is None:
+            return {}
+        quantities = {}
+        for index in range(table.rowCount()):
+            category, name = table.item(index, 0), table.item(index, 1)
+            if category is None or name is None:
+                continue
+            # The category cell reads "<emoji> Medicamentos".
+            key = (category.text().split(" ", 1)[-1].strip(), name.text())
+            quantities[key] = quantities.get(key, 0) + window._cart_quantity_value(index)
+        return quantities
+
+    def refresh_cart_badges(self):
+        quantities = self.cart_quantities()
+        for widget in self.window.source_lists.values():
+            for index in range(widget.count()):
+                item = widget.item(index)
+                row = widget.itemWidget(item)
+                payload = item.data(Qt.UserRole)
+                if isinstance(row, CatalogRow) and isinstance(payload, (tuple, list)):
+                    category = item.data(self.backend.CATALOG_CATEGORY_ROLE)
+                    row.set_cart_quantity(quantities.get((category, payload[0]), 0))
 
     @staticmethod
     def name_column(*labels):
