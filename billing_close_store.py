@@ -1,9 +1,12 @@
 """Capture the canonical closure dataset in the handoff transaction."""
 
 from uuid import UUID
+
+from pediatric_schema import RECEIPT_AREA_SQL
 from self_pay_billing import SCHEMA as SELF_PAY_SCHEMA
 
-SCHEMA = SELF_PAY_SCHEMA + r"""
+# The capture reads the area of each receipt: no closure may run without it.
+SCHEMA = SELF_PAY_SCHEMA + RECEIPT_AREA_SQL + r"""
 CREATE TABLE IF NOT EXISTS billing_reporting_policy(
  singleton SMALLINT PRIMARY KEY CHECK(singleton=1),
  baseline_at TIMESTAMPTZ NOT NULL DEFAULT '2026-09-23T00:00:00-04:00',
@@ -115,6 +118,7 @@ BEGIN
                         jsonb_build_object('id',r.id)))) AS carried_over
    ) carry
    WHERE r.is_deleted=0
+     AND r.area<>'PEDIATRIA' -- pediatric_schema replaces this line in its copy.
      AND UPPER(COALESCE(r.estado_documento,'')) NOT IN ('ANULADO','CANCELADO','INVALIDO','CANCELLED')
      AND UPPER(COALESCE(r.estado_facturacion,'')) NOT IN ('ANULADO','CANCELADO','INVALIDO','CANCELLED')
      AND stamp.at<end_at

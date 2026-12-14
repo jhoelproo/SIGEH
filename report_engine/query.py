@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from service_area import receipt_area_sql
+
 
 BILLING_PENDING = "PENDIENTE"
 BILLING_INVOICED = "FACTURADO"
@@ -105,6 +107,7 @@ def receipt_scope(
         f"COALESCE({alias}.service_type, 'EMERGENCIA')=%s",
         medication_ars_sql_exclusion(alias),
         f"COALESCE({alias}.receipt_origin,'')<>'SELF_PAY'",
+        receipt_area_sql(alias),
     ]
     params: list = [start_date, end_date, service_type]
     statuses = list(definition["statuses"])

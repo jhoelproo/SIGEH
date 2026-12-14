@@ -65,6 +65,14 @@ from private_insurance_exporter import (
 app: ModuleType | None = None
 
 
+def _specialty_with_area(data: dict) -> str:
+    """Specialty as shown, saying which receipts come from the Pediatrics area."""
+    specialty = str(data.get("specialty_snapshot") or "")
+    if data.get("receipt_area") != "PEDIATRIA":
+        return specialty
+    return f"{specialty} · Área Pediatría" if specialty else "Área Pediatría"
+
+
 def bind_application(module: ModuleType) -> None:
     """Give this module the CALCULOS_QT module whose helpers it calls."""
     global app
@@ -745,7 +753,7 @@ class MonthlyBatchCandidateSelectionDialog(QDialog):
                     data.get("nss_snapshot", ""),
                     data.get("cedula_snapshot", ""),
                     data.get("authorization_snapshot", ""),
-                    data.get("specialty_snapshot", ""),
+                    _specialty_with_area(data),
                     f"RD$ {float(data.get('total_snapshot') or data.get('total') or 0):,.2f}",
                     app.billing_status_label(data.get("estado_facturacion"))
                     if candidate_key.startswith("R:")
@@ -2230,7 +2238,7 @@ class MonthlyBillingListsPage(QWidget):
                 data.get("patient_snapshot") or data.get("nombre") or "",
                 data.get("service_date_snapshot") or "",
                 data.get("authorization_snapshot") or "PENDIENTE",
-                data.get("specialty_snapshot") or "PENDIENTE",
+                _specialty_with_area(data) or "PENDIENTE",
                 f"RD$ {float(data.get('total_snapshot') or 0):,.2f}",
             ]
             for column, value in enumerate(values):

@@ -1,14 +1,16 @@
 """Administrative receipt snapshots follow their explicit admission identities."""
 
 from receipt_list_consistency import sync_pending_lists
+from service_area import billable_attention_sql
 
 
 def linked_patient_receipts(connection, patient_id):
     rows = connection.execute(
-        """SELECT r.* FROM recibos r
+        f"""SELECT r.* FROM recibos r
            WHERE COALESCE(r.is_deleted,0)=0 AND EXISTS(
                SELECT 1 FROM admission_attention_projection p
-               WHERE p.global_patient_id=%s::uuid AND (
+               WHERE p.global_patient_id=%s::uuid
+                 AND {billable_attention_sql('p')} AND (
                    r.admission_global_attention_id=p.global_attention_id OR (
                        r.admission_global_attention_id IS NULL
                        AND r.admission_atencion_id=p.attention_id

@@ -37,6 +37,7 @@ from patient_directory import (
     repair_patient_directory_sex,
     upsert_patient_from_attention_connection,
 )
+from service_area import BELONGS_TO_GENERAL, ROLE_PEDIATRICS, is_pediatric
 from sqlite_write_coordinator import (
     connect_local_sqlite,
     prepare_sqlite_database,
@@ -247,7 +248,23 @@ def canonical_role(user: Any) -> str:
         "facturador auditoria": ADMISSION_ROLE_AUDIT,
         "auditoria": ADMISSION_ROLE_AUDIT,
     }
+    if normalized == ROLE_PEDIATRICS and is_pediatric():
+        # Inside its own area this biller is the operator of the day. In the
+        # general system the role is unknown and therefore has no access.
+        return ADMISSION_ROLE_AUXILIARY
     return aliases.get(normalized, normalized)
+
+
+def attention_comes_from_general(con: sqlite3.Connection, local_id: int) -> bool:
+    """Whether this paediatric attention was admitted by the general system."""
+    return bool(
+        con.execute(
+            """SELECT 1 FROM sync_general_attentions g JOIN atenciones a
+                 ON REPLACE(LOWER(a.global_attention_id),'-','')=g.global_attention_id
+                WHERE a.id=?""",
+            (int(local_id),),
+        ).fetchone()
+    )
 
 
 def user_can_operate_admission(user: Any) -> bool:
@@ -666,6 +683,8 @@ def is_primary_shift_handover(
     )
     if isinstance(resolved_station_role, StationRole):
         resolved_station_role = resolved_station_role.value
+    if is_pediatric():  # Its turn is cut by the clock, at 8:00.
+        return False
     if str(resolved_station_role or "").upper() != StationRole.PRIMARY.value:
         return False
     if bool(state.get("offline")) or str(
@@ -718,6 +737,8 @@ def can_change_admission_turn(
     )
     if isinstance(resolved_station_role, StationRole):
         resolved_station_role = resolved_station_role.value
+    if is_pediatric():  # Its turn is cut by the clock, at 8:00.
+        return False
     if str(resolved_station_role or "").upper() != StationRole.PRIMARY.value:
         return False
     if bool(state.get("offline")) or str(
@@ -1561,6 +1582,9 @@ CREATE TABLE IF NOT EXISTS sync_attention_aliases(
   local_attention_id INTEGER NOT NULL,
   reason TEXT NOT NULL,
   mapped_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_general_attentions(
+  global_attention_id TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS sync_conflicts(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3774,6 +3798,23 @@ class OfflineAdmissionStore:
         with self.connection() as con:
             con.execute("DELETE FROM sync_applied_events WHERE event_uuid=?", (event_uuid,))
 
+    @staticmethod
+    def _remember_general_attention(
+        con: sqlite3.Connection, event: Mapping[str, Any]
+    ) -> None:
+        payload = event.get("payload_json") or event.get("payload") or {}
+        if isinstance(payload, str):
+            payload = json.loads(payload or "{}")
+        if payload.get("registered_area") != "GENERAL":
+            return
+        identity = str(
+            event.get("entity_uuid") or payload.get("global_attention_id") or ""
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO sync_general_attentions VALUES(?)",
+            (identity.replace("-", "").lower(),),
+        )
+
     def _apply_remote_events_batch(
         self,
         events: Iterable[Mapping[str, Any]],
@@ -3857,6 +3898,7 @@ class OfflineAdmissionStore:
                             type(exc).__name__,
                         )
                         break
+                    batch_store._remember_general_attention(con, event)
                     if not batch_store._remote_event_is_materialized(con, event):
                         OPERATIONAL_LOG.warning(
                             "ADMISSION_SYNC_EVENT_APPLY_FAILED event_uuid=%s sequence=%s reason=NOT_MATERIALIZED",
@@ -4021,6 +4063,8 @@ class OfflineAdmissionStore:
             ).fetchone()
             if not row:
                 return None
+            if attention_comes_from_general(con, row[0]):
+                raise PermissionError(BELONGS_TO_GENERAL)
             if bool(row[1]):
                 current = con.execute(
                     "SELECT * FROM atenciones WHERE id=?", (int(row[0]),)
@@ -5448,12 +5492,36 @@ class OperationalSessionService:
             can_generate_attention=access.can_generate_attention,
             primary_available=bool(
                 role == StationRole.SECONDARY
+                and not is_pediatric()
                 and login_matches
                 and session.turn_id is not None
                 and user_can_operate_admission(current_user)
                 and (not session.primary_device_id or data.get("primary_idle"))
             ),
         )
+
+    def open_pediatric_turn(
+        self,
+        *,
+        user_id: Any,
+        username: str,
+        display_name: str = "",
+        take_over: bool = True,
+    ) -> int:
+        """Open today's Pediatrics turn, closing at 8:00 the ones left behind."""
+        if not is_pediatric():
+            raise AdmissionWriteBlocked("Este turno solo existe en Pediatría.")
+        with self.connection_factory() as con:
+            row = con.execute(
+                "SELECT open_turn(%s,%s,%s,NOW(),%s)",
+                (
+                    str(user_id or ""),
+                    username,
+                    display_name or username,
+                    bool(take_over),
+                ),
+            ).fetchone()
+        return int(row[0])
 
     def claim_available_primary(
         self,
@@ -7927,6 +7995,8 @@ class AdmissionCloudRepository:
             return current
         event_data = dict(current.get("event") or {})
         payload = dict(event_data.get("payload_json") or {})
+        if is_pediatric() and payload.get("registered_area") == "GENERAL":
+            raise PermissionError(BELONGS_TO_GENERAL)
         event_uuid = str(uuid.uuid4())
         now = _timestamp()
         actor_username = (
@@ -8634,6 +8704,16 @@ class AdmissionCloudRepository:
             )
             latest_operation = str(newest[1] or "").upper() if newest else ""
             operation = event_to_store.operation.upper()
+            if is_pediatric() and con.execute(
+                "SELECT 1 FROM admission_attention_projection "
+                "WHERE global_attention_id=%s AND mirrored",
+                (event_to_store.entity_uuid,),
+            ).fetchone():
+                raise SyncConflict(
+                    json.dumps(
+                        {"reason_code": "GENERAL_ATTENTION"}, ensure_ascii=False
+                    )
+                )
             if latest_operation in {"DELETE", "CANCEL", "ATTENTION_DELETED"} and operation not in {
                 "DELETE", "RESTORE_ATTENTION"
             }:

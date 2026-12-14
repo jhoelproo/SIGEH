@@ -37,6 +37,7 @@ from admission_bridge import (
     ShiftEventRef,
 )
 from app_resources import get_app_logo_path
+import service_area
 
 _V15_PACKAGE = "ADMISION_PYSIDE6_V15"
 _EXPECTED_V15_SOURCE_BUILD_ID = "20260903_V112_TURN_CLOSURE_REPORTS_V1"
@@ -308,6 +309,7 @@ class _HybridAdmissionRuntime:
         self._last_heartbeat_at = 0.0
         self._last_patient_pull_at = 0.0
         self._network_retry_gate = NetworkRetryGate()
+        self._pediatric_turn_opened = False
         self._backup_schedule = None
         self.connection_supervisor = ConnectionSupervisor(
             self._probe_operational_snapshot,
@@ -421,6 +423,31 @@ class _HybridAdmissionRuntime:
         self._pending_mirror_state = state
         self.offline = False
         self.status_message = state.message
+
+    def _open_pediatric_turn_if_due(self) -> None:
+        """Pediatrics has no relief: the first cycle after 8:00 opens the day."""
+        if (
+            not service_area.is_pediatric()
+            or not self.app_user_can_operate_admission
+        ):
+            return
+        ends_at = getattr(self._operational_state, "turn_ends_at", None)
+        if isinstance(ends_at, str):
+            ends_at = datetime.fromisoformat(ends_at.replace("Z", "+00:00"))
+        if (
+            self._pediatric_turn_opened
+            and ends_at is not None
+            and datetime.now(timezone.utc) < ends_at.astimezone(timezone.utc)
+        ):
+            return
+        self.session_service.open_pediatric_turn(
+            user_id=self.user_id,
+            username=self.username,
+            display_name=self.display_name,
+            # An administrator looking in does not become the biller of the day.
+            take_over=service_area.is_pediatric_role(self.current_user),
+        )
+        self._pediatric_turn_opened = True
 
     def _attach_remote_if_needed(self) -> None:
         """Initial central attachment is performed only from a pool worker."""
@@ -1908,6 +1935,7 @@ class _HybridAdmissionRuntime:
                 previous_generation, previous_turn, previous_operational_revision = (
                     self._attachment_revision()
                 )
+                self._open_pediatric_turn_if_due()
                 self._attach_remote_if_needed()
                 if self.app_user_can_operate_admission:
                     latest_state = self._refresh_authoritative_state(
@@ -5503,6 +5531,11 @@ class AdmissionV15Factory:
                     if not attention:
                         v15_module.messagebox.showwarning(
                             "Aviso", "No se encontro el registro."
+                        )
+                        return
+                    if admission_self.db.atencion_es_de_general(attention_id):
+                        v15_module.messagebox.showinfo(
+                            "Solo consulta", service_area.BELONGS_TO_GENERAL
                         )
                         return
                     affects_excel = admission_self._registro_esta_en_turno_actual(

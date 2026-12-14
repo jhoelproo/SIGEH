@@ -53,6 +53,7 @@ from database_capacity import (
     DatabaseCapacityAnalyzer,
     format_bytes,
 )
+import service_area
 from display_layout import (
     DENSITY_AUTO,
     DENSITY_COMFORTABLE,
@@ -502,9 +503,11 @@ ROLE_AUX = "auxiliar"
 ROLE_ADMIN = "administrador"
 ROLE_AUDIT = "facturador de auditoria"
 ROLE_MEDICAL_AUDIT = "auditoria medica y cuentas"
-BILLING_HISTORY_ROLES = frozenset(
-    {ROLE_AUX, ROLE_ADMIN, ROLE_AUDIT, ROLE_MEDICAL_AUDIT}
-)
+ROLE_PEDIATRICS = service_area.ROLE_PEDIATRICS
+ALL_ROLES = [ROLE_AUX, ROLE_ADMIN, ROLE_AUDIT, ROLE_MEDICAL_AUDIT, ROLE_PEDIATRICS]
+# The Pediatrics biller bills like an auxiliary, with the patients of its area.
+AUXILIARY_BILLING_ROLES = frozenset({ROLE_AUX, ROLE_PEDIATRICS})
+BILLING_HISTORY_ROLES = frozenset(ALL_ROLES)
 UNLIMITED_HISTORY_BILLING_ROLES = frozenset({ROLE_ADMIN, ROLE_AUDIT})
 
 BILLING_PENDING = "PENDIENTE"
@@ -1447,6 +1450,21 @@ def _run_with_fresh_pool_after_read_only(operation, *, stage: str):
     return operation()
 
 
+def _area_sql(con, query):
+    if not service_area.is_pediatric():
+        return query
+    return service_area.scoped_sql(
+        query,
+        transaction_open=con.info.transaction_status
+        != psycopg2.extensions.TRANSACTION_STATUS_IDLE,
+    )
+
+
+class _PediatricCursor(psycopg2.extensions.cursor if psycopg2 else object):
+    def execute(self, query, vars=None):
+        return super().execute(_area_sql(self.connection, query), vars)
+
+
 class PostgresWrapper:
     def __init__(self, url=None):
         if db_pool is None:
@@ -1458,6 +1476,10 @@ class PostgresWrapper:
             self._pool = selected_pool
             self.con = selected_pool.getconn()
         self.con.autocommit = False
+        # Writers that open their own cursor must also stay inside the area.
+        self.con.cursor_factory = (
+            _PediatricCursor if service_area.is_pediatric() else None
+        )
 
     def __enter__(self):
         return self
@@ -1485,7 +1507,7 @@ class PostgresWrapper:
         stream = query_stream(query)
         cur = self.con.cursor(cursor_factory=psycopg2.extras.DictCursor)
         meter.record(stream, requests=1)
-        cur.execute(query, params)
+        cur.execute(_area_sql(self.con, query), params)
         meter.record(stream, responses=1, request_bytes=len(cur.query or b""))
         return MeasuredCursor(cur, meter, stream)
 
@@ -1715,6 +1737,7 @@ _BOOTSTRAP_REQUIRED_SCHEMA = {
         "admission_atencion_id",
         "admission_source_instance_id",
         "admission_global_attention_id",
+        "area",
     },
     "ars": {
         "id",
@@ -1910,10 +1933,42 @@ def _complete_database_schema_preparation(status):
     with db_connect() as con:
         ensure_client_security_schema(con)
     _repair_patient_directory_sex_once()
+    _prepare_pediatric_area()
     return status
 
 
+def _prepare_pediatric_area():
+    """Install the Pediatrics tables; a failure must not stop the general system."""
+    import pediatric_schema
+
+    try:
+        with db_connect() as con:
+            if pediatric_schema.is_current(con):
+                return
+            con.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                ("sigeh-pediatric-schema",),
+            )
+            pediatric_schema.install(con)
+        write_main_app_log(
+            "PEDIATRIC_AREA_READY", stage="DB_MIGRATION_CHECK", success=True
+        )
+    except Exception as exc:
+        write_main_app_log(
+            "PEDIATRIC_AREA_NOT_READY",
+            stage="DB_MIGRATION_CHECK",
+            success=False,
+            exception=exc,
+        )
+
+
 def prepare_database_schema() -> str:
+    """Prepare the shared tables whatever the area of the signed-in user."""
+    with service_area.area_scope(service_area.GENERAL):
+        return _prepare_shared_database_schema()
+
+
+def _prepare_shared_database_schema() -> str:
     """Skip historical DDL on compatible clients; migrate once under a global lock."""
     with db_connect() as con:
         ensure_sigeh_production_schema(con)
@@ -1992,6 +2047,11 @@ def prepare_database_schema() -> str:
             with db_connect() as con:
                 install_self_pay_schema(con)
                 install_close_snapshot_schema(con)
+        elif missing == ["column:recibos.area"]:
+            from pediatric_schema import RECEIPT_AREA_SQL
+
+            with db_connect() as con:
+                con.execute(RECEIPT_AREA_SQL)
         elif missing and set(missing).issubset(quantitative_closure_tables):
             from billing_close_store import install_close_snapshot_schema
 
@@ -3780,6 +3840,10 @@ def evaluate_attention_billing_eligibility(
     if row.get("is_deleted"):
         result.update(eligible=False, reason_code="TOMBSTONED",
                       reason="La atención fue anulada centralmente.")
+    elif service_area.is_pediatric() and row.get("mirrored"):
+        result.update(eligible=False, can_use_for_billing=False,
+                      reason_code="GENERAL_ATTENTION",
+                      reason="La atención se registró en el sistema general: se factura allí.")
     write_runtime_log(
         "BILLING_CANDIDATE_EVALUATED BILLING_FINAL_ELIGIBILITY "
         f"editing_receipt_id={receipt_id} own_receipt={row.get('editing_own_receipt', False)} "
@@ -4456,6 +4520,7 @@ class BillingAdmissionQueryService:
                         OR (%s IN ('HEREDADO','TODOS') AND {inherited_scope})
                      )
                      AND p.readiness=%s
+                     AND {service_area.billable_attention_sql('p')}
                      AND {ars_exclusion}
                      AND {ars_enabled_sql()}
                      AND (%s OR p.coverage_status<>%s)
@@ -6406,6 +6471,7 @@ def claim_projected_billable_attention(
                     AND inheritance.estado='PENDIENTE'
                    WHERE {identity_sql}
                       AND p.readiness=%s
+                      AND {service_area.billable_attention_sql('p')}
                       AND {ars_exclusion}
                       AND {ars_enabled_sql()}
                       AND (%s OR p.coverage_status<>%s)
@@ -6730,6 +6796,7 @@ def _receipt_candidates_for_shift(
              OR (r.admission_atencion_id IS NULL
                  AND r.fecha IN (SELECT service_date FROM targets WHERE service_date<>''))
            )
+             AND """ + service_area.receipt_area_sql("r") + """
            ORDER BY r.id DESC""",
         (json.dumps(targets, ensure_ascii=False), str(closed_at), str(closed_at)),
     ).fetchall()
@@ -7426,7 +7493,7 @@ def shift_closure_report_type(closure: dict) -> str:
             or "Usuario no identificado"
         ).strip(),
     )[:160]
-    return f"Cierre automático del turno de {representative}"
+    return service_area.area_title(f"Cierre automático del turno de {representative}")
 
 
 def create_uninsured_admission_receipt(
@@ -7883,8 +7950,11 @@ def _query_monthly_batch_receipts(con, batch_id: int, included: bool = True):
                    r.insurance_document_number AS receipt_document_number,
                    r.specialty_snapshot AS receipt_specialty,
                    r.dx AS receipt_diagnosis,
-                   CASE WHEN NULLIF(TRIM(COALESCE(r.specialty_snapshot,'')),'') IS NULL
-                   THEN (SELECT jsonb_build_object('specialty',p.specialty,
+                   r.area AS receipt_area,
+                   CASE WHEN NULLIF(TRIM(COALESCE(r.specialty_snapshot,'')),'') IS NOT NULL
+                   THEN NULL WHEN r.area='PEDIATRIA'
+                   THEN jsonb_build_object('specialty','PEDIATRIA')
+                   ELSE (SELECT jsonb_build_object('specialty',p.specialty,
                          'latest_payload_json',jsonb_build_object(
                              'specialty',p.latest_payload_json->>'specialty',
                              'detail_sheet',p.latest_payload_json->>'detail_sheet',
@@ -8002,6 +8072,7 @@ def _query_available_receipts_for_batch(
     from admission_contract import equivalent_ars_values
     rows = con.execute(
         f"""SELECT r.id AS recibo_id, r.numero, r.nombre, r.estado_facturacion,
+                       r.area AS receipt_area,
                        r.admission_nss_snapshot AS nss_snapshot,
                        r.admission_cedula_snapshot AS cedula_snapshot,
                        CASE
@@ -9388,6 +9459,13 @@ def _require_receipt_editor(actor, receipt_id):
         actor, PERMISSION_EDIT_PENDING
     ):
         raise PermissionError("No tienes permiso para editar recibos pendientes.")
+    if receipt_id is not None and service_area.is_pediatric():
+        with db_connect() as con:
+            row = con.execute(
+                "SELECT area FROM recibos WHERE id=%s", (int(receipt_id),)
+            ).fetchone()
+        if row is None or row["area"] != service_area.PEDIATRICS:
+            raise PermissionError(service_area.RECEIPT_BELONGS_TO_GENERAL)
 
 
 def _receipt_service_type(admission_attention):
@@ -9846,7 +9924,8 @@ def list_deleted_receipts(limit: int = 50, offset: int = 0):
                                     pdf_filename, estado_facturacion, deleted_by, deleted_reason,
                                     document_storage_mode,
                                     EXISTS(SELECT 1 FROM recibo_facturacion_history h WHERE h.recibo_id=recibos.id AND h.estado_nuevo='FACTURADO') AS was_invoiced
-                             FROM recibos WHERE is_deleted=1 ORDER BY deleted_at DESC LIMIT %s OFFSET %s""", (int(limit), int(offset)))
+                             FROM recibos WHERE is_deleted=1 AND """ + service_area.receipt_area_sql() + """
+                             ORDER BY deleted_at DESC LIMIT %s OFFSET %s""", (int(limit), int(offset)))
         return [dict(r) for r in cur.fetchall()]
 
 ACTION_HISTORY_MODULE_SQL = """COALESCE(NULLIF(ah.module,''), CASE
@@ -9946,7 +10025,11 @@ def _receipt_history_filter_sql(
     include_excluded_ars=False,
     sort_order="recent",
 ):
-    clauses = ["r.is_deleted=0", "COALESCE(r.receipt_origin,'')<>'SELF_PAY'"]
+    clauses = [
+        "r.is_deleted=0",
+        "COALESCE(r.receipt_origin,'')<>'SELF_PAY'",
+        service_area.receipt_area_sql("r"),
+    ]
     if not include_excluded_ars:
         clauses.append(medication_ars_sql_exclusion("r.ars"))
     params = []
@@ -10069,6 +10152,7 @@ def get_receipt_history_metrics(*, _connection=None):
             SELECT estado_facturacion,total,created_at,auditoria_asignada_a,
                    estado_documento,tipo_cobertura,ars
             FROM recibos WHERE is_deleted=0 AND COALESCE(receipt_origin,'')<>'SELF_PAY'
+              AND """ + service_area.receipt_area_sql() + """
               AND """ + medication_ars_sql_exclusion("ars") + """
         ), status_summary AS (
             SELECT COALESCE(estado_facturacion,%s) AS status,
@@ -10134,6 +10218,7 @@ def get_receipt_history_filter_options(*, _connection=None):
             AS active_users,
         ARRAY(SELECT DISTINCT ars FROM recibos
               WHERE is_deleted=0 AND NULLIF(BTRIM(COALESCE(ars,'')),'') IS NOT NULL
+                AND """ + service_area.receipt_area_sql() + """
                 AND """ + medication_ars_sql_exclusion("ars") + """
               ORDER BY ars) AS active_ars"""
     if _connection is not None:
@@ -11427,8 +11512,9 @@ def get_billing_status_summary():
     summary = {status: {"receipts": 0, "total": 0.0} for status in BILLING_STATUSES}
     with db_connect() as con:
         rows = con.execute(
-            """SELECT estado_facturacion, COUNT(*), COALESCE(SUM(total), 0)
-               FROM recibos WHERE is_deleted=0 AND COALESCE(receipt_origin,'')<>'SELF_PAY' GROUP BY estado_facturacion"""
+            f"""SELECT estado_facturacion, COUNT(*), COALESCE(SUM(total), 0)
+               FROM recibos WHERE is_deleted=0
+                 AND {service_area.receipt_area_sql()} AND COALESCE(receipt_origin,'')<>'SELF_PAY' GROUP BY estado_facturacion"""
         ).fetchall()
     for row in rows:
         status = str(row[0] or BILLING_UNCLASSIFIED)
@@ -12486,7 +12572,9 @@ def _looks_like_month_or_month_year(txt: str) -> bool:
     return bool(txt and _MONTH_LINE_RE.match(txt.strip()))
 
 def user_can_manage_catalog(user: dict) -> bool:
-    return bool(user) and user.get("role") in (ROLE_AUX, ROLE_ADMIN, ROLE_AUDIT)
+    return bool(user) and user.get("role") in (
+        ROLE_AUX, ROLE_ADMIN, ROLE_AUDIT, ROLE_PEDIATRICS
+    )
 
 def normalize_role(role) -> str:
     normalized = remove_accents(str(role or "")).strip().lower()
@@ -12694,6 +12782,10 @@ ROLE_PERMISSIONS = {
         PERMISSION_EDIT_PENDING,
         PERMISSION_VIEW_ADMISSION_QUEUE,
     },
+    ROLE_PEDIATRICS: {
+        PERMISSION_EDIT_PENDING,
+        PERMISSION_VIEW_ADMISSION_QUEUE,
+    },
     ROLE_AUDIT: {
         PERMISSION_EDIT_PENDING,
         PERMISSION_DELETE_PENDING,
@@ -12805,7 +12897,11 @@ def main_module_labels_for_user(user: dict) -> tuple[str, ...]:
     if user_has_permission(user, PERMISSION_VIEW_ADMISSION_QUEUE):
         labels.append("Emergencias")
     labels.append("Facturación")
-    if user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS):
+    # The monthly lists join both areas, so they are worked in the general system.
+    if (
+        user_has_permission(user, PERMISSION_MANAGE_BILLING_LISTS)
+        and not service_area.is_pediatric()
+    ):
         labels.append("Listados de ARS")
     return tuple(labels)
 
@@ -15288,7 +15384,7 @@ def _build_standard_report_context(
 
     return {
         "mode": "standard",
-        "title": title,
+        "title": service_area.area_title(title),
         "subtitle": date_subtitle,
         "generated_by": generated_by,
         "generated_at": generated_at or datetime.now().strftime("%d-%m-%Y %H:%M"),
@@ -15363,6 +15459,8 @@ def generate_daily_report_pdf(
     analysis = analysis_definition(analysis_type)
     tipo = "PRINCIPAL + ALTERNO" if include_all_histories else ("ALTERNO" if int(is_backdated) == 1 else "PRINCIPAL")
     tipo_file = "ambos_historiales" if include_all_histories else tipo.lower()
+    if service_area.is_pediatric():  # Both areas keep one report per day.
+        tipo_file = f"pediatria_{tipo_file}"
 
     _filter_title, ars_selection, user_selection = _report_filters_title(ars_filter, user_filter)
     title_extra = ""
@@ -15435,6 +15533,8 @@ def generate_period_report_pdf(
     analysis = analysis_definition(analysis_type)
     tipo = "PRINCIPAL + ALTERNO" if include_all_histories else ("ALTERNO" if int(is_backdated) == 1 else "PRINCIPAL")
     tipo_file = "ambos_historiales" if include_all_histories else tipo.lower()
+    if service_area.is_pediatric():  # Both areas keep one report per day.
+        tipo_file = f"pediatria_{tipo_file}"
 
     _filter_title, _ars_selection, _user_selection = _report_filters_title(
         ars_filter, user_filter
@@ -15871,7 +15971,7 @@ class RegisterUserDialog(QDialog):
         
         self.role = QComboBox()
         if allow_role_choice:
-            self.role.addItems([ROLE_AUX, ROLE_ADMIN, ROLE_AUDIT, ROLE_MEDICAL_AUDIT])
+            self.role.addItems(ALL_ROLES)
         else:
             self.role.addItems([ROLE_AUX])
         
@@ -16222,14 +16322,41 @@ class RecoverPasswordDialog(QDialog):
 VERIFY_PATIENT_LABEL = "Verificar paciente"
 
 
+def prepare_session_area(user, requested=service_area.GENERAL) -> str:
+    """Put this process in the user's area; return why it cannot, if so."""
+    global BOOTSTRAP_OPERATIONAL_SNAPSHOT
+    try:
+        area = service_area.area_for_user(user, requested)
+    except PermissionError as exc:
+        return str(exc)
+    if area == service_area.PEDIATRICS and not bool(user.get("_offline_login")):
+        import pediatric_schema
+
+        with service_area.area_scope(service_area.GENERAL), db_connect() as con:
+            ready = pediatric_schema.installed_version(con)
+        # Without its tables PostgreSQL would silently use the general ones.
+        if not ready:
+            return "El área de Pediatría aún no está instalada. Avise al administrador."
+    if not service_area.claim_process_area(
+        area, application_base_dir() / "_internal" / "data"
+    ):
+        return "Cierre SIGEH y vuelva a abrirlo para entrar a la otra área."
+    if area == service_area.PEDIATRICS:
+        BOOTSTRAP_OPERATIONAL_SNAPSHOT = {}  # It is the turn of the general system.
+    return ""
+
+
 class LoginAuthenticationWorker(QThread):
     completed = Signal(object)
     failed = Signal(object)
 
-    def __init__(self, username: str, password: str, parent=None):
+    def __init__(
+        self, username: str, password: str, parent=None, *, area=service_area.GENERAL
+    ):
         super().__init__(parent)
         self.username = str(username or "").strip()
         self.password = str(password or "")
+        self.area = area
 
     def run(self):
         candidate_session_id = ""
@@ -16237,6 +16364,10 @@ class LoginAuthenticationWorker(QThread):
             user = authenticate_user_for_login(self.username, self.password)
             if not user:
                 self.completed.emit({"status": "INVALID"})
+                return
+            area_problem = prepare_session_area(user, self.area)
+            if area_problem:
+                self.completed.emit({"status": "AREA", "message": area_problem})
                 return
             candidate_session_id = make_session_id()
             device_id, device_name = _local_device_identity()
@@ -16438,6 +16569,20 @@ class LoginDialog(QDialog):
         self.password.setPlaceholderText("Ingresa tu contraseña")
         main_lay.addWidget(self.password)
 
+        self.lbl_area = QLabel("Área")
+        self.area = QComboBox()
+        self.area.addItem("Sistema general", service_area.GENERAL)
+        self.area.addItem("Pediatría", service_area.PEDIATRICS)
+        self.area.setToolTip(
+            "Administración y auditoría pueden entrar a las dos áreas. "
+            "El usuario de Pediatría entra siempre a la suya."
+        )
+        self.lbl_area.setBuddy(self.area)
+        area_row = QHBoxLayout()
+        area_row.addWidget(self.lbl_area)
+        area_row.addWidget(self.area, 1)
+        main_lay.addLayout(area_row)
+
         main_lay.addSpacing(10)
 
         self.btn_login = QPushButton("Entrar al Sistema")
@@ -16490,6 +16635,9 @@ class LoginDialog(QDialog):
             f"QLabel {{ color: {tokens['text_primary']}; background: transparent; }}"
             f"QLineEdit {{ min-height:42px;padding:5px 12px;border:1px solid {tokens['border']};border-radius:9px;background:{tokens['input_bg']};color:{tokens['text_primary']};font-size:11pt; }}"
             f"QLineEdit:focus {{ border:2px solid {tokens['border_focus']}; }}"
+            f"QComboBox {{ min-height:30px;padding:2px 12px;border:1px solid {tokens['border']};border-radius:9px;background:{tokens['input_bg']};color:{tokens['text_primary']};font-size:11pt; }}"
+            f"QComboBox:focus {{ border:2px solid {tokens['border_focus']}; }}"
+            f"QComboBox QAbstractItemView {{ background:{tokens['input_bg']};color:{tokens['text_primary']};selection-background-color:{tokens['accent']};selection-color:{tokens['text_on_accent']}; }}"
             f"QToolButton#PasswordRevealButton {{ background:{tokens['panel_elevated_bg']};border:1px solid {tokens['border']};border-radius:8px; }}"
             f"QToolButton#PasswordRevealButton:hover {{ background:{tokens['input_hover_bg']}; }}"
             f"QPushButton#LinkBtn {{ color:{tokens['accent']};background:transparent;border:none;font-weight:700;font-size:10.5pt;padding:6px; }}"
@@ -16497,6 +16645,7 @@ class LoginDialog(QDialog):
             f"QPushButton#LinkBtn:pressed {{ color:{tokens['text_primary']}; }}"
             f"QPushButton#LinkBtn:focus {{ border:1px solid {tokens['border_focus']};border-radius:6px; }}"
             f"QPushButton#LinkBtn:disabled {{ color:{tokens['text_disabled']}; }}"
+            + control_arrow_styles(tokens['text_secondary'], tokens['text_disabled'])
         )
         self.title_label.setStyleSheet(
             f"font-size:24pt;font-weight:900;color:{tokens['accent']};margin-top:4px;border:none;"
@@ -16504,7 +16653,7 @@ class LoginDialog(QDialog):
         self.subtitle_label.setStyleSheet(
             f"color:{tokens['text_secondary']};font-size:10.5pt;margin-bottom:7px;"
         )
-        for label in (self.lbl_user, self.lbl_pass):
+        for label in (self.lbl_user, self.lbl_pass, self.lbl_area):
             label.setStyleSheet(
                 f"color:{tokens['text_primary']};font-size:11pt;font-weight:700;"
             )
@@ -16527,7 +16676,10 @@ class LoginDialog(QDialog):
         self._style_status_message(is_error=False)
         self.lbl_error.show()
         worker = LoginAuthenticationWorker(
-            self.username.text().strip(), self.password.text(), self
+            self.username.text().strip(),
+            self.password.text(),
+            self,
+            area=self.area.currentData(),
         )
         self._login_worker = worker
         worker.completed.connect(self._login_completed)
@@ -16551,6 +16703,10 @@ class LoginDialog(QDialog):
             )
             self.password.clear()
             self.password.setFocus()
+            return
+        if status == "AREA":
+            self._show_login_error(str(data.get("message") or ""))
+            self.password.clear()
             return
         if status != "OK":
             self._show_login_error("No fue posible iniciar la sesión.")
@@ -20730,7 +20886,11 @@ class MainWindow(QMainWindow):
             header.addWidget(self.header_logo)
             
         title_wrap = QVBoxLayout()
-        title = QLabel(APP_HEADER_TITLE)
+        title = QLabel(
+            f"{APP_HEADER_TITLE} · PEDIATRÍA"
+            if service_area.is_pediatric()
+            else APP_HEADER_TITLE
+        )
         title.setToolTip(APP_TITLE)
         title.setStyleSheet("font-size: 24pt; font-weight: 800;")
         subtitle = QLabel("Hospital Provincial Dr. Ángel Contreras Mejía · Facturación de medicamentos y servicios médicos")
@@ -22160,6 +22320,9 @@ class MainWindow(QMainWindow):
         self._shift_report_worker.start()
 
     def _is_primary_admission_station(self) -> bool:
+        if service_area.is_pediatric():
+            # Its biller prints the closure, not an administrator looking in.
+            return service_area.is_pediatric_role(self.current_user)
         context = getattr(self.emergency_workspace, "admission_context", None)
         configuration = getattr(context, "configuration", {}) or {}
         page = getattr(self.emergency_workspace, "full_page", None)
@@ -22220,6 +22383,11 @@ class MainWindow(QMainWindow):
         """Abre siempre el cierre y solicita una sola impresión por SumatraPDF."""
         if not os.path.isfile(pdf_path):
             raise OSError("El archivo del reporte no está disponible.")
+        if closure.get("representative") == service_area.NO_BILLER:
+            # Saved for consultation; a weekend must not print itself on Monday.
+            if claim_shift_print_once(closure):
+                finish_shift_print(closure)
+            return
         opening_error = None
         try:
             if not open_file_path(pdf_path):
@@ -23310,7 +23478,7 @@ class MainWindow(QMainWindow):
         from billing_field_policy import editable_billing_fields
         policy = editable_billing_fields(
             admin=is_administrator(self.current_user),
-            auxiliary=normalize_role(self.current_user.get("role")) == ROLE_AUX,
+            auxiliary=normalize_role(self.current_user.get("role")) in AUXILIARY_BILLING_ROLES,
             validated=bool(self.current_admission_attention),
             read_only=bool(getattr(self, "receipt_read_only", False)),
             editing=getattr(self, "editing_recibo_id", None) is not None,

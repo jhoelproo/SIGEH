@@ -4,6 +4,8 @@ import json
 import re
 from uuid import NAMESPACE_URL, uuid5
 
+from service_area import billable_attention_sql
+
 
 def patient_autocomplete_name(name):
     value = re.sub(r"^\s*RN\s*[-–—:]\s*", "", str(name or ""), flags=re.IGNORECASE)
@@ -80,8 +82,9 @@ def demographic_patch(patient):
 def lock_recent_attentions(connection, patient_id):
     """Match synchronization's attention-before-patient lock order."""
     rows = connection.execute(
-        """SELECT global_attention_id FROM admission_attention_projection
+        f"""SELECT global_attention_id FROM admission_attention_projection
            WHERE global_patient_id=%s::UUID AND global_attention_id IS NOT NULL
+             AND {billable_attention_sql('admission_attention_projection')}
              AND ((created_at_effective_utc BETWEEN NOW()-INTERVAL '7 days' AND NOW()) OR EXISTS (SELECT 1 FROM recibos r WHERE COALESCE(r.is_deleted,0)=0 AND (r.admission_global_attention_id=admission_attention_projection.global_attention_id OR (r.admission_global_attention_id IS NULL AND r.admission_atencion_id=admission_attention_projection.attention_id AND COALESCE(r.admission_source_instance_id,'LEGACY')=admission_attention_projection.source_instance_id))))
            ORDER BY global_attention_id""",
         (patient_id,),
@@ -97,9 +100,10 @@ def correct_recent_attentions(connection, patient, *, edited_at):
     """Correct recent or explicitly linked attention snapshots in the patient transaction."""
     patient_id = patient["global_patient_id"]
     candidates = connection.execute(
-        """SELECT global_attention_id FROM admission_attention_projection
+        f"""SELECT global_attention_id FROM admission_attention_projection
            WHERE global_patient_id=%s::UUID
              AND global_attention_id IS NOT NULL
+             AND {billable_attention_sql('admission_attention_projection')}
              AND ((created_at_effective_utc BETWEEN %s::timestamptz-INTERVAL '7 days'
                                              AND %s::timestamptz) OR EXISTS (SELECT 1 FROM recibos r WHERE COALESCE(r.is_deleted,0)=0 AND (r.admission_global_attention_id=admission_attention_projection.global_attention_id OR (r.admission_global_attention_id IS NULL AND r.admission_atencion_id=admission_attention_projection.attention_id AND COALESCE(r.admission_source_instance_id,'LEGACY')=admission_attention_projection.source_instance_id))))
            ORDER BY global_attention_id""",

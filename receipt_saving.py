@@ -258,7 +258,7 @@ def save_receipt_with_items(
             require_same_insurance(ars, coverage, dict(current), admin=app.user_has_permission(actor_user, app.PERMISSION_CHANGE_RECEIPT_ARS))
             from billing_field_policy import require_validated_header_edit
             require_validated_header_edit(
-                auxiliary=app.normalize_role(actor_user.get("role")) == app.ROLE_AUX and not self_pay,
+                auxiliary=app.normalize_role(actor_user.get("role")) in app.AUXILIARY_BILLING_ROLES and not self_pay,
                 validated=bool(admission_attention),
                 supplied={"nombre": nombre, "dx": dx, "fecha": fecha, "ars": ars, "sala": sala},
                 previous=dict(current),
