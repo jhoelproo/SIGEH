@@ -18,8 +18,8 @@ CATALOG_REFILL = """
 import sys
 from types import SimpleNamespace
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSpinBox,
-    QTabBar, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
+    QSpinBox, QTabBar, QVBoxLayout, QWidget,
 )
 from shiboken6 import Shiboken
 from catalog_workspace_design import CatalogWorkspace
@@ -32,19 +32,24 @@ search.addWidget(QLabel("Buscar"))
 catalog_layout.addLayout(search)
 catalog = QListWidget()
 catalog_layout.addWidget(catalog)
-# Same construction as MainWindow: the quantity sits in a nested row.
+# Same construction as MainWindow: the quantity and the keyboard button sit in
+# a nested row, and CatalogWorkspace moves both elsewhere.
 quantity = QSpinBox()
 controls = QWidget()
 QHBoxLayout(controls).addWidget(quantity)
 row = QHBoxLayout()
 row.addWidget(controls)
+keyboard_add = QPushButton("Añadir")
+row.addWidget(keyboard_add)
 catalog_layout.addLayout(row)
-freed = Shiboken.getCppPointer(row.itemAt(0))[0]
+moved = [row.itemAt(index) for index in range(2)]
+freed = {Shiboken.getCppPointer(wrapper)[0] for wrapper in moved}
 tabs = QTabBar()
 tabs.addTab("Medicamentos")
 workspace = CatalogWorkspace(
     SimpleNamespace(
         catalog_layout=catalog_layout, qty=quantity, tabs=tabs,
+        btn_add=keyboard_add,
         source_lists={"Medicamentos": catalog},
         get_current_category=lambda: "Medicamentos",
     ),
@@ -53,16 +58,12 @@ workspace = CatalogWorkspace(
 assert row.count() == 0 and search.count() == 2
 # Checked on the wrapper itself: whether a row lands on the freed address is up
 # to the allocator, so the refill below cannot prove the fix on its own.
-assert not [
-    wrapper for wrapper in Shiboken.getAllValidWrappers()
-    if type(wrapper).__name__ == "QWidgetItem"
-    and Shiboken.getCppPointer(wrapper)[0] == freed
-], "stale wrapper of the freed layout item"
+assert not any(map(Shiboken.isValid, moved)), "stale wrapper of the freed layout item"
 for _ in range(20):
     items = [QListWidgetItem(str(index)) for index in range(2000)]
     # clear() deletes the first row while it walks the list, so it skips the
     # second one and leaves it to the C++ destructor: the path that crashed.
-    items.sort(key=lambda item: Shiboken.getCppPointer(item)[0] != freed)
+    items.sort(key=lambda item: Shiboken.getCppPointer(item)[0] not in freed)
     items.insert(0, items.pop())
     while items:
         catalog.addItem(items.pop(0))

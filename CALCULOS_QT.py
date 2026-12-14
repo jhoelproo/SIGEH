@@ -98,6 +98,7 @@ from update_controls import UpdateCheckControl
 from diagnostic_export import create_diagnostic_button
 from sigeh_visual_theme import visual_theme_tokens as shared_visual_theme_tokens
 from sigeh_visual_theme import apply_button_role, owner_is_dark
+from control_arrows import control_arrow_styles
 from monthly_receipt_editor import MonthlyReceiptEditorDialog
 from self_pay_billing import (
     COVERAGE_LABELS,
@@ -267,6 +268,8 @@ from sigeh_product import (
 
 
 APP_TITLE = "Sistema de Facturación Médica"
+# Lo que se lee en la cabecera; el título de la ventana no cambia.
+APP_HEADER_TITLE = "SIGEH · Facturación Médica"
 VERSION = SIGEH_VERSION
 
 # En modo ejecutable PyInstaller, los recursos viven temporalmente en _MEI,
@@ -875,6 +878,7 @@ def get_stylesheet(is_dark=False):
         border: 1px solid {border}; outline: 0; padding: 2px;
         selection-background-color: {sel_bg}; selection-color: {sel_text};
     }}
+    {control_arrow_styles(tokens['text_secondary'], disabled)}
     QWidget#MonthlyConfigurationContent,
     QWidget#MonthlyPatientsPage,
     QWidget#MonthlyExportPage {{
@@ -20726,7 +20730,8 @@ class MainWindow(QMainWindow):
             header.addWidget(self.header_logo)
             
         title_wrap = QVBoxLayout()
-        title = QLabel(APP_TITLE)
+        title = QLabel(APP_HEADER_TITLE)
+        title.setToolTip(APP_TITLE)
         title.setStyleSheet("font-size: 24pt; font-weight: 800;")
         subtitle = QLabel("Hospital Provincial Dr. Ángel Contreras Mejía · Facturación de medicamentos y servicios médicos")
         subtitle.setStyleSheet("font-size: 11pt; font-weight: normal;")
@@ -20759,7 +20764,14 @@ class MainWindow(QMainWindow):
         self.btn_theme_toggle.clicked.connect(self.toggle_theme)
         
         self.lbl_user_top = QLabel(f"👤 {self.current_user.get('full_name')} | 🏷️ {self.current_user.get('role').capitalize()}")
-        self.lbl_user_top.setStyleSheet("font-size: 11pt; font-weight: bold;")
+        # La cabecera es oscura en ambos temas: pastilla clara translúcida.
+        self.lbl_user_top.setObjectName("HeaderUserPill")
+        self.lbl_user_top.setStyleSheet(
+            "QLabel#HeaderUserPill { font-size: 10pt; font-weight: 700;"
+            " color: #FFFFFF; background: rgba(255, 255, 255, 0.14);"
+            " border: 1px solid rgba(255, 255, 255, 0.28);"
+            " border-radius: 12px; padding: 3px 12px; }"
+        )
         
         theme_control_layout.addWidget(self.lbl_modo_visual)
         theme_control_layout.addWidget(self.btn_theme_toggle)
@@ -20886,7 +20898,7 @@ class MainWindow(QMainWindow):
         self.btn_ars_mgmt = QPushButton("Gestión ARS")
         self.btn_import_meds = QPushButton("Importar Word")
         self.btn_admin_catalog = (
-            QPushButton("CATÁLOGO") if user_is_admin(self.current_user) else None
+            QPushButton("Catálogo") if user_is_admin(self.current_user) else None
         )
         self.btn_view_reports.setProperty("semanticIcon", "billing_reports")
         self.btn_view_reports.setProperty("semanticIconColor", "#174C90")
@@ -21667,6 +21679,7 @@ class MainWindow(QMainWindow):
         self.lbl_user_top.setText(
             short_name if dense else f"{full_name} · {role}"
         )
+        self.lbl_user_top.setToolTip(f"{full_name} · {role}" if role else full_name)
 
     def _setup_hotkeys(self):
         QShortcut(QKeySequence("F3"), self).activated.connect(self.focus_search)
@@ -23628,6 +23641,9 @@ class MainWindow(QMainWindow):
         from billing_workspace_design import update_billing_summary
 
         update_billing_summary(self)
+        workspace = getattr(self, "catalog_workspace", None)
+        if workspace is not None:
+            workspace.refresh_cart_badges()
 
     def reset_all(self, *, preserve_claim=None):
         self.receipt_identity_nss = ""

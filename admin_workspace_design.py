@@ -1,6 +1,9 @@
 """Qt presentation shared by the SIGEH administrative workspaces."""
 
+from html import escape
+
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QHeaderView,
     QHBoxLayout,
@@ -41,7 +44,9 @@ def admin_styles(dark):
         gridline-color: {t["border"]}; selection-color: {t["selection_text"]};
         selection-background-color: {t["selection_bg"]}; }}
     QTableWidget#AdminTable QHeaderView::section {{ background: {t["table_header_bg"]};
-        color: {t["text_primary"]}; padding: 6px 8px; font-weight: 700; }}
+        color: {t["text_primary"]}; padding: 6px 8px; font-weight: 700;
+        border: none; border-bottom: 1px solid {t["border"]}; }}
+    QTableWidget#AdminTable::item {{ padding: 2px 8px; }}
     QSplitter::handle {{ background: {t["border"]}; }}
     """
 
@@ -80,6 +85,9 @@ def fit_admin_dialog(dialog, preferred=(1240, 760)):
 def admin_table(table, widths, *, stretch=None, hidden=()):
     table.setObjectName("AdminTable")
     table.setAlternatingRowColors(True)
+    # Rows are told apart by the alternate shade; cell borders only add noise.
+    table.setShowGrid(False)
+    table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
     table.verticalHeader().hide()
     table.verticalHeader().setDefaultSectionSize(34)
     header = table.horizontalHeader()
@@ -151,5 +159,10 @@ class RecordInspector(QWidget):
             heading = self.table.horizontalHeaderItem(column)
             item = self.table.item(row, column)
             if heading and item and item.text():
-                entries.append(f"{heading.text()} · {item.text()}")
-        self.record.setPlainText("\n".join(entries))
+                entries.append((heading.text(), item.text()))
+        # Field names in bold so the values are easy to find; the plain text
+        # still reads "Campo · valor" line by line.
+        self.record.clear()
+        for name, value in entries:
+            self.record.appendHtml(f"<b>{escape(name)}</b> · {escape(value)}")
+        self.record.moveCursor(QTextCursor.Start)

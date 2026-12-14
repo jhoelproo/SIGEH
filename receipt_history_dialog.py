@@ -847,7 +847,10 @@ class ReceiptHistoryDialog(QDialog):
             self.btn_delete_receipt.setVisible(can_delete)
             self.btn_delete_selected.setVisible(False)
             self.btn_bulk_invoice.setVisible(app.is_administrator(user))
-            self.btn_select_visible.setVisible(app.is_administrator(user))
+            # With the workspace design this action lives in "Más acciones".
+            self.btn_select_visible.setVisible(
+                app.is_administrator(user) and not hasattr(self, "history_workspace")
+            )
             self.btn_trash.setVisible(app.user_has_permission(user, app.PERMISSION_MANAGE_TRASH))
             self.btn_more_actions.setVisible(high_role)
             self.lbl_status_filter.setVisible(high_role)

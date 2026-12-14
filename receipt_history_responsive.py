@@ -71,15 +71,18 @@ def _fit_history_filters(workspace, compact):
     h = workspace.history
     grid = h.search_edit.parentWidget().layout()
     options = workspace.compact_filter_options.layout()
-    for control in (h.period_filter, workspace.assignment_filter):
+    # The period travels with its "Período" caption.
+    period = workspace.period_filter_block
+    for control in (period, workspace.assignment_filter):
         grid.removeWidget(control)
         options.removeWidget(control)
     if compact:
-        options.addWidget(h.period_filter, 2)
+        options.addWidget(period, 2)
         options.addWidget(workspace.assignment_filter, 1)
     else:
-        grid.addWidget(h.period_filter, 2, 0, 1, 2)
+        grid.addWidget(period, 2, 0, 1, 2)
         grid.addWidget(workspace.assignment_filter, 2, 2)
+    period.show()
     h.period_filter.show()
     workspace.assignment_filter.show()
     workspace.compact_filter_options.setVisible(compact)

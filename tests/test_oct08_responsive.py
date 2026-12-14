@@ -84,7 +84,7 @@ def test_history_rows_filters_typing_and_summary_remain_accessible(
     workspace.small_screen.fit()
     qt.processEvents()
     assert not history.metrics_widget.isHidden()
-    assert history.period_filter.parentWidget() is history.search_edit.parentWidget()
+    assert history.search_edit.parentWidget().isAncestorOf(history.period_filter)
     assert workspace.details.isVisible()
     assert history.search_edit.text() == "990430"
     history.clear_filters(reload=False)

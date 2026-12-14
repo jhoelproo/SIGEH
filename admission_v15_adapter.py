@@ -5652,6 +5652,10 @@ class AdmissionV15Factory:
                 connection_var = getattr(admission, "connection_var", None)
                 if connection_var is not None and hasattr(connection_var, "set"):
                     connection_var.set(text)
+                # La franja superior ya muestra este estado; el pie lo repetía.
+                connection_label = getattr(admission, "connection_label", None)
+                if connection_label is not None and hasattr(connection_label, "hide"):
+                    connection_label.hide()
                 if admission is not None:
                     apply_snapshot = getattr(
                         admission, "apply_operational_snapshot", None

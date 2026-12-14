@@ -1,13 +1,14 @@
 """Receipt history layout and actions over its existing paginated backend."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSplitter,
+    QStyle,
     QTableWidgetItem,
     QToolButton,
     QVBoxLayout,
@@ -22,6 +23,7 @@ from workspace_design import (
     title,
     replace_workspace_styles,
 )
+from sigeh_visual_theme import visual_theme_tokens
 from workspace_selection import RowSelectionChecks
 from workspace_accents import (
     StatusBadgeDelegate,
@@ -124,7 +126,14 @@ class ReceiptHistoryWorkspace:
             grid.setColumnStretch(column, 0)
         grid.setVerticalSpacing(4)
         grid.setContentsMargins(12, 14, 12, 6)
-        grid.addWidget(h.period_filter, 2, 0, 1, 2)
+        period = QWidget()
+        self.period_filter_block = period
+        period_layout = QVBoxLayout(period)
+        period_layout.setContentsMargins(0, 0, 0, 0)
+        period_layout.setSpacing(4)
+        period_layout.addWidget(QLabel("Período"))
+        period_layout.addWidget(h.period_filter)
+        grid.addWidget(period, 2, 0, 1, 2)
         assignment = QWidget()
         self.assignment_filter = assignment
         assignment_layout = QVBoxLayout(assignment)
@@ -144,7 +153,8 @@ class ReceiptHistoryWorkspace:
         actions.addWidget(h.btn_clear_filters)
         h.btn_search.show()
         h.btn_clear_filters.show()
-        grid.addLayout(actions, 2, 3)
+        actions.setSpacing(6)
+        grid.addLayout(actions, 2, 3, Qt.AlignRight | Qt.AlignBottom)
         self.advanced = QWidget()
         advanced_layout = QVBoxLayout(self.advanced)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
@@ -321,8 +331,30 @@ class ReceiptHistoryWorkspace:
         )
 
 
+def tinted_icon(icon, color, size=16):
+    """The same glyph painted in ``color``; native arrows are always black."""
+    source = icon.pixmap(size, size)
+    if source.isNull():
+        return icon
+    tinted = QPixmap(source.size())
+    tinted.setDevicePixelRatio(source.devicePixelRatio())
+    tinted.fill(Qt.transparent)
+    painter = QPainter(tinted)
+    painter.drawPixmap(0, 0, source)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(tinted.rect(), QColor(color))
+    painter.end()
+    return QIcon(tinted)
+
+
 def apply_history_design_theme(history, dark):
     history._history_design_dark = bool(dark)
+    arrow_color = visual_theme_tokens(bool(dark))["text_primary"]
+    for button, arrow in (
+        (history.btn_previous_page, QStyle.SP_ArrowLeft),
+        (history.btn_next_page, QStyle.SP_ArrowRight),
+    ):
+        button.setIcon(tinted_icon(history.style().standardIcon(arrow), arrow_color))
     replace_workspace_styles(history, dark)
     controller = history.history_workspace
     style_action(controller.advanced_button, "blue", dark, filled=False, compact=True)
@@ -342,6 +374,8 @@ def apply_history_design_theme(history, dark):
         (history.btn_search, "blue", True),
         (history.btn_clear_filters, "neutral", False),
         (history.btn_trash, "amber", False),
+        (history.btn_more_actions, "blue", False),
+        (history.btn_close, "neutral", False),
     ):
         style_action(button, tone, dark, filled=filled, compact=True)
     for key, button in controller.details.buttons.items():

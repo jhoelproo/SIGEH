@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from app_icons import APP_ICONS
+from catalog_item_presentation import display_case
+from senasa_plan import PLAN_PREFIX, is_plan_line
 from sigeh_visual_theme import visual_theme_tokens
 
 
@@ -89,10 +91,15 @@ def items_styles(dark):
         background: transparent; border: none; font-size: 8pt; font-weight: 700;
     }}
     QWidget#DesignCatalogRow {{ background: {panel};
-        border-bottom: 1px solid {border}; border-radius: 0;
+        border: 1px solid {border}; border-radius: 7px; margin: 2px 1px;
     }}
+    QWidget#DesignCatalogRow:hover {{ border-color: {t["border_focus"]}; }}
     QWidget#DesignCatalogRow[selected="true"] {{ background: {t["selection_bg"]};
-        border: 1px solid {t["border_focus"]}; border-radius: 5px;
+        border: 1px solid {t["border_focus"]}; border-radius: 7px;
+    }}
+    QWidget#DesignCatalogRow QLabel#CatalogCartBadge {{ background: {t["button_success_bg"]};
+        color: {t["text_on_accent"]}; border: none; border-radius: 8px;
+        padding: 0 5px; font-size: 8pt; font-weight: 800;
     }}
     QWidget#DesignCatalogRow QLabel {{ background: transparent; border: none;
         color: {text}; padding: 0; font-size: 9pt;
@@ -128,6 +135,7 @@ def items_styles(dark):
     QToolButton#DesignStar {{ color: {t["warning"]}; border: none;
         background: transparent; padding: 0; font-size: 17pt;
     }}
+    QWidget#DesignCatalogRow[selected="true"] QToolButton#DesignStar {{ color: #FFD54A; }}
     QWidget#BillingSummaryCard {{ background: {panel}; border: 1px solid {border};
         border-radius: 8px;
     }}
@@ -178,6 +186,7 @@ def receipt_table_styles(dark):
         border-bottom: 1px solid {border}; padding: 9px 3px;
         font-size: 8pt; font-weight: 700;
     }}
+    QHeaderView {{ background: {panel}; border: none; }}
     QTableCornerButton::section {{ background: {heading}; border: none; }}
     QWidget#CartQuantityHolder, QWidget#CartDeleteHolder {{ background: transparent; }}
     QSpinBox#CartQuantitySpin {{ background: {t["input_bg"]}; color: {text};
@@ -222,6 +231,14 @@ class ReceiptPresentationDelegate(QStyledItemDelegate):
         self.initStyleOption(clean, index)
         if index.column() == 2:
             clean.text = ""
+        elif index.column() == 1:
+            # Same reading as the catalog; the stored name (and the PDF) keep
+            # the original text.
+            if is_plan_line(clean.text):
+                concept = clean.text[len(PLAN_PREFIX):]
+                clean.text = PLAN_PREFIX + display_case(concept)
+            else:
+                clean.text = display_case(clean.text)
         elif index.column() in (3, 4):
             clean.text = receipt_money_text(clean.text)
             clean.font.setBold(index.column() == 4)
