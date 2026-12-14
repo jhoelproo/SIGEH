@@ -31,6 +31,7 @@ def test_receipt_query_links_uuid_and_preserves_closure_cutoff(
             "admission_cedula_snapshot",
         ):
             connection.execute(f"ALTER TABLE recibos ADD COLUMN {column} TEXT")
+        connection.execute("ALTER TABLE recibos ADD COLUMN area TEXT DEFAULT 'GENERAL'")
         connection.execute(
             """INSERT INTO recibos(id,numero,admission_global_attention_id,
             admission_atencion_id,admission_source_instance_id,created_at,fecha,

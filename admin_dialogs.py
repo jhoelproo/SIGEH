@@ -2106,7 +2106,7 @@ class UsersAdminDialog(QDialog):
         user = app.get_user(username)
         if not user: return
         
-        roles = [app.ROLE_AUX, app.ROLE_ADMIN, app.ROLE_AUDIT, app.ROLE_MEDICAL_AUDIT]
+        roles = list(app.ALL_ROLES)
         current_idx = roles.index(user["role"]) if user["role"] in roles else 0
         new_role, ok = QInputDialog.getItem(self, "Cambiar rol", "Selecciona el nuevo rol:", roles, current_idx, False)
         

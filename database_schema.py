@@ -1432,7 +1432,8 @@ def db_init():
             con.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
             con.execute(
                 "ALTER TABLE users ADD CONSTRAINT users_role_check "
-                "CHECK(role IN ('auxiliar','administrador','facturador de auditoria','auditoria medica y cuentas'))"
+                "CHECK(role IN ('auxiliar','administrador','facturador de auditoria',"
+                "'auditoria medica y cuentas','facturacion de pediatria'))"
             )
         except Exception:
             pass

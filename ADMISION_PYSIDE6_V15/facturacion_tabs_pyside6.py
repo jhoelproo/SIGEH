@@ -84,6 +84,7 @@ from emergency_core.single_instance import SingleInstanceGuard
 from primary_transfer_ui import request_primary_transfer
 from gui_blocking_work import run_without_freezing
 from admission_demographics import normalize_patient_sex
+import service_area
 from admission_identity import (
     get_patient_key,
     is_all_zeros,
@@ -2413,6 +2414,16 @@ class DatabaseManager:
         from admission_demographics import attention_display_name
 
         datos = {**datos, "Nombre": attention_display_name(datos.get("Nombre"))}
+        if service_area.is_pediatric():
+            problem = service_area.pediatric_hours_problem() or (
+                service_area.pediatric_age_problem(
+                    datos.get("Edad_num"), datos.get("Unidad")
+                )
+            )
+            if problem:
+                raise ValueError(problem)
+            hoja = "PEDIATRIA"
+            datos["TipoAtencion"] = "EMERGENCIA"
         administrative_override = bool((turno_cfg or {}).get("administrative_override"))
         if not turno_cfg or (
             not administrative_override and not turno_config_es_vigente(turno_cfg)
@@ -3829,6 +3840,13 @@ class DatabaseManager:
         tipo_atencion = (nuevos.get("TipoAtencion") or "EMERGENCIA").strip().upper()
         if tipo_atencion not in ("EMERGENCIA", "URGENCIA", "CONSULTA"):
             tipo_atencion = "EMERGENCIA"
+        if service_area.is_pediatric():
+            problem = service_area.pediatric_age_problem(edad_num, unidad)
+            if problem:
+                raise ValueError(problem)
+            hoja = "PEDIATRIA"
+            if tipo_atencion == "URGENCIA":
+                tipo_atencion = "EMERGENCIA"
         actor = limpiar_nombre_representante(
             usuario
             or (cargar_turno_config(permitir_vencido=True) or {}).get(
@@ -3847,6 +3865,12 @@ class DatabaseManager:
             if str(snapshot["estado"] or "ACTIVA").upper() != "ACTIVA":
                 conn.rollback()
                 raise ValueError("No se puede editar una atención anulada.")
+            if service_area.is_pediatric():
+                from admission_hybrid import attention_comes_from_general
+
+                if attention_comes_from_general(conn, atencion_id):
+                    conn.rollback()
+                    raise ValueError(service_area.BELONGS_TO_GENERAL)
 
             correction_after = {
                 "nombre": nombre,
@@ -4062,6 +4086,15 @@ class DatabaseManager:
             "La reinserción heredada está deshabilitada: las anulaciones conservan el registro y su ID."
         )
 
+
+    def atencion_es_de_general(self, atencion_id) -> bool:
+        """En Pediatría, si la atención llegó desde el sistema general."""
+        if not service_area.is_pediatric():
+            return False
+        from admission_hybrid import attention_comes_from_general
+
+        with closing(self._connect()) as conn:
+            return attention_comes_from_general(conn, atencion_id)
 
     def resumen_turno_actual(self):
         turno_cfg = cargar_turno_config() or cargar_turno_config(permitir_vencido=True)
@@ -9050,6 +9083,9 @@ class App:
             )
         suggestions_visible = self.ars_suggestions.winfo_ismapped()
         for widget, row, column, span, sticky, padx in layout:
+            if widget is self.check_urgencia and service_area.is_pediatric():
+                widget.grid_remove()
+                continue
             widget.grid_configure(
                 row=row,
                 column=column,
@@ -9791,6 +9827,8 @@ class App:
         codigo = str(context.get("turn_code") or "").strip()
         if not codigo:
             return "No configurado"
+        if service_area.is_pediatric():
+            return "8:00 AM → 7:59 AM"
         return {
             "8AM_8AM": "8:00 AM → 8:00 AM",
             "8AM_8PM": "8:00 AM → 8:00 PM",
@@ -10018,6 +10056,11 @@ class App:
                 )
                 total_texto = f"Total atenciones: {total_atenciones}"
                 texto = (
+                    f"Sin seguro: {r.get('sin_seguro', 0)}\n"
+                    f"Pediatría: {r.get('PEDIATRIA', 0)}\n"
+                    f"Urgencias: {r.get('URGENCIAS', 0)}\n"
+                    f"Consultas: {r.get('CONSULTAS', 0)}"
+                ) if service_area.is_pediatric() else (
                     f"Sin seguro: {r.get('sin_seguro', 0)}\n"
                     f"General: {r.get('GENERAL', 0)}\n"
                     f"Pediatría: {r.get('PEDIATRIA', 0)}\n"
@@ -10265,7 +10308,11 @@ class App:
             filtros,
             textvariable=especialidad_var,
             state="readonly",
-            values=[SPECIALTY_ALL, "GENERAL", "PEDIATRIA", "GINECOLOGIA", "OTRAS"],
+            values=(
+                [SPECIALTY_ALL, "PEDIATRIA"]
+                if service_area.is_pediatric()
+                else [SPECIALTY_ALL, "GENERAL", "PEDIATRIA", "GINECOLOGIA", "OTRAS"]
+            ),
         )
         coverage_combo = tb.Combobox(
             filtros,
@@ -11922,6 +11969,8 @@ class App:
                 "Envío a Ginecología pendiente. Se reintentará automáticamente.", "warning"))
 
     def actualizar_embarazada(self):
+        if service_area.is_pediatric():
+            return  # Pediatrics only prints its own sheet.
         try:
             es_femenino = (self.var_sexo.get() == "Femenino")
             if es_femenino:
@@ -11935,6 +11984,8 @@ class App:
             pass
 
     def determinar_hoja(self):
+        if service_area.is_pediatric():
+            return "PEDIATRIA"
         if self.var_sexo.get() == "Femenino" and self.var_embarazada.get():
             return "GINECOLOGIA"
 
@@ -12571,6 +12622,11 @@ class App:
         self.entry_nombre.focus_set()
 
     def _validar_campos_o_alertar(self):
+        fuera_de_horario = service_area.pediatric_hours_problem()
+        if fuera_de_horario:
+            self.set_status(fuera_de_horario, "warning")
+            messagebox.showwarning("Horario de Pediatría", fuera_de_horario, parent=self.root)
+            return None
         from admission_registration_confirmation import registration_warnings
 
         nombre = (self.entry_nombre.get() or "").strip()
@@ -12622,6 +12678,11 @@ class App:
         unidad = self.unidad_edad.get()
         if unidad not in ("Días", "Meses", "Años"):
             self._highlight_error(self.combo_unidad, "Selecciona una unidad de edad válida (Días/Meses/Años).")
+            return None
+        problema = service_area.pediatric_age_problem(edad, unidad)
+        if problema:
+            self._highlight_error(self.entry_edad, problema)
+            messagebox.showwarning("Paciente de General", problema, parent=self.root)
             return None
 
         if cedula:
@@ -13866,7 +13927,12 @@ class App:
 
                 filtro_menu.add_cascade(label="Por ARS", menu=ars_menu)
 
-                for esp_val in ["(Todas)", "GENERAL", "PEDIATRIA", "GINECOLOGIA"]:
+                especialidades = (
+                    ["(Todas)", "PEDIATRIA"]
+                    if service_area.is_pediatric()
+                    else ["(Todas)", "GENERAL", "PEDIATRIA", "GINECOLOGIA"]
+                )
+                for esp_val in especialidades:
                     esp_menu.add_command(label=esp_val, command=lambda v=esp_val: _seleccionar_especialidad_filtro(v))
                 filtro_menu.add_cascade(label="Por especialidad", menu=esp_menu)
 
@@ -14937,6 +15003,9 @@ class App:
         if not at:
             messagebox.showerror("Error", "No se encontró la atención seleccionada.")
             return
+        if self.db.atencion_es_de_general(atencion_id):
+            messagebox.showinfo("Solo consulta", service_area.BELONGS_TO_GENERAL, parent=self.root)
+            return
 
         win = Toplevel(self.root)
         win.title(f"Editar atención #{atencion_id}")
@@ -14999,9 +15068,12 @@ class App:
             )
 
             if kind == "hoja":
+                hojas = ["GENERAL", "PEDIATRIA", "GINECOLOGIA"]
+                if service_area.is_pediatric():
+                    hojas, value = ["PEDIATRIA"], "PEDIATRIA"
                 var = tk.StringVar(value=(value or "GENERAL").upper())
-                ent = tb.Combobox(form, textvariable=var, state="readonly", values=["GENERAL", "PEDIATRIA", "GINECOLOGIA"])
-                ent.after_idle(lambda ent=ent, v=(value or "GENERAL"): ent.current(["GENERAL", "PEDIATRIA", "GINECOLOGIA"].index(v.upper())))
+                ent = tb.Combobox(form, textvariable=var, state="readonly", values=hojas)
+                ent.after_idle(lambda ent=ent, v=(value or "GENERAL"), hojas=hojas: ent.current(hojas.index(v.upper())))
             elif kind == "unidad":
                 val_unidad = value if value in ["Días", "Meses", "Años"] else "Años"
                 var = tk.StringVar(value=val_unidad)
@@ -15009,6 +15081,8 @@ class App:
                 ent.after_idle(lambda ent=ent, v=val_unidad: ent.current(["Días", "Meses", "Años"].index(v)))
             elif kind == "tipo":
                 tipos_atencion = ["EMERGENCIA", "URGENCIA", "CONSULTA"]
+                if service_area.is_pediatric():
+                    tipos_atencion.remove("URGENCIA")
                 valor_tipo = (value or "EMERGENCIA").strip().upper()
                 if valor_tipo not in tipos_atencion:
                     valor_tipo = "EMERGENCIA"

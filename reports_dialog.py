@@ -56,6 +56,7 @@ from admin_workspace_design import (
     fit_admin_dialog,
     selected_table_row,
 )
+import service_area
 from historical_documents import normalize_report_record
 from report_documents import (
     ReportDocumentError,
@@ -567,7 +568,7 @@ class DashboardExportWorker(QThread):
                 view = self.data.get("view", {})
                 context = {
                     "mode": "panel",
-                    "title": "PANEL DE REPORTES Y GRÁFICOS",
+                    "title": service_area.area_title("PANEL DE REPORTES Y GRÁFICOS"),
                     "subtitle": (
                         f"Período analizado: {self.data['start_date']} al "
                         f"{self.data['end_date']}"
@@ -2426,7 +2427,7 @@ class ReportsDialog(LegacyReportsDialog):
         start_date = str(data.get("start_date") or "")
         end_date = str(data.get("end_date") or start_date)
         generated_by = str(self.current_user.get("username") or "Sistema")
-        title = "PANEL DE REPORTES Y GRÁFICOS"
+        title = service_area.area_title("PANEL DE REPORTES Y GRÁFICOS")
         context = {
             "mode": "panel",
             "title": title,

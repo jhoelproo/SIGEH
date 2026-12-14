@@ -1,6 +1,7 @@
 """Coverage and shared tariffs for receipts outside insurance billing."""
 
 from billing_money import money
+from service_area import receipt_area_sql
 
 CONTRIBUTIVE_TARIFF = "SENASA CONTRIBUTIVO"
 INSURED = "ASEGURADO"
@@ -220,6 +221,7 @@ def payment_summary(receipts):
 def receipt_filters(*, start, end, code="", status="", search=""):
     clauses = [
         "r.is_deleted=0",
+        receipt_area_sql("r"),
         "NULLIF(r.created_at,'')::DATE BETWEEN %s::DATE AND %s::DATE",
     ]
     params = [start, end]
