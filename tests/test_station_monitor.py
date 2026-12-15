@@ -228,3 +228,17 @@ def test_launcher_updates_without_error_text(tmp_path, monkeypatch, qt_applicati
     ):
         getattr(lanzador.LauncherDialog, method)(fake, "dato ficticio")
         assert update_channel.launcher_status()[1] == status
+
+
+def test_invalid_pending_does_not_replace_last_count():
+    worker = monitor.Reporter()
+    assert worker.pending is None
+    worker.update_pending({"pending_sync_count": 0})
+    assert worker.pending == 0
+    worker.update_pending({"pending_sync_count": 5})
+    assert worker.pending == 5
+    for value in (None, "", True, -1, 1.1):
+        worker.update_pending({"pending_sync_count": value})
+        assert worker.pending == 5
+    worker.update_pending({})
+    assert worker.pending == 5

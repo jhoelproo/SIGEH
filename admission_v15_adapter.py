@@ -5657,9 +5657,7 @@ class AdmissionV15Factory:
             def apply_state(value: Mapping[str, Any]) -> None:
                 from station_monitor import reporter
                 state = dict(value or {})
-                pending_count = state.get("pending_sync_count")
-                if isinstance(pending_count, int):
-                    reporter.pending = pending_count
+                reporter.update_pending(state)
                 writable = bool(state.get("writable"))
                 offline = bool(state.get("offline"))
                 role = str(state.get("role") or "NONE")
