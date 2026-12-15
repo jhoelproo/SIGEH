@@ -1,0 +1,24 @@
+name: Cambio o incidencia de SIGEH
+description: Registrar una mejora o un fallo sin incluir información de pacientes
+body:
+  - type: markdown
+    attributes:
+      value: Este repositorio es público. Usa solo datos ficticios y omite capturas, credenciales y registros del hospital.
+  - type: input
+    id: area
+    attributes:
+      label: Módulo y versión
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Comportamiento actual y pasos con datos ficticios
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Resultado esperado y cómo comprobarlo
+    validations:
+      required: true
