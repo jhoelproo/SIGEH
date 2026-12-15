@@ -82,6 +82,17 @@ def _privileged_state(authorization: str, low_height: bool) -> tuple[str, bool, 
     return "validated", False, text
 
 
+def _editing_state(authorization: str) -> tuple[str, bool, str]:
+    has_authorization = bool(str(authorization or "").strip())
+    return (
+        "ready" if has_authorization else "validated",
+        has_authorization,
+        "EDICIÓN · Autorización registrada; sujeta a auditoría."
+        if has_authorization
+        else "EDICIÓN · Sin autorización registrada.",
+    )
+
+
 def billing_readiness_presentation(
     *,
     patient_validated: bool,
@@ -92,14 +103,7 @@ def billing_readiness_presentation(
 ) -> tuple[str, bool, str]:
     """Estado visual de validación y auditoría."""
     if editing:
-        has_authorization = bool(str(authorization or "").strip())
-        return (
-            "ready" if has_authorization else "validated",
-            has_authorization,
-            "EDICIÓN · Autorización registrada; sujeta a auditoría."
-            if has_authorization
-            else "EDICIÓN · Sin autorización registrada.",
-        )
+        return _editing_state(authorization)
     ready_for_audit = billing_is_ready_for_audit(
         patient_validated=patient_validated,
         authorization=authorization,
