@@ -2,11 +2,12 @@
 
 import json
 import logging
-from psycopg2 import Error as DatabaseError
 from collections.abc import Callable
 from threading import Lock
 from time import monotonic
 from typing import Any
+
+from psycopg2 import Error as DatabaseError
 
 from sigeh_product import APP_VERSION
 from station_metrics import measurements
