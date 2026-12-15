@@ -1,0 +1,32 @@
+name: Calidad incremental
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  calidad:
+    runs-on: ubuntu-latest
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Revisar módulos nuevos
+        shell: bash
+        run: |
+          python -m pip install ruff==0.16.2 mypy==2.4.1
+          git diff --check "$BASE"
+          mapfile -d '' files < <(git diff --diff-filter=A --name-only -z "$BASE" -- '*.py')
+          if (( ${#files[@]} )); then
+            ruff format --check -- "${files[@]}"
+            ruff check --extend-select C90 -- "${files[@]}"
+            mapfile -d '' src < <(git diff --diff-filter=A --name-only -z "$BASE" -- '*.py' ':!tests/*')
+            if (( ${#src[@]} )); then
+              mypy --follow-imports=silent --ignore-missing-imports --check-untyped-defs -- "${src[@]}"
+              npx --yes jscpd@4.0.5 --threshold 3 --min-lines 8 --format python "${src[@]}"
+            fi
+          fi
