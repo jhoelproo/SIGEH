@@ -56,11 +56,14 @@ jobs:
           # temp folder pytest creates as admin; the runner's temp works.
           python -m coverage run --branch --source=. --omit="tests/*,qa/*" -m pytest tests -q -p no:cacheprovider -rfEs -o faulthandler_timeout=600 --basetemp "$env:RUNNER_TEMP\pytest"
 
-      - name: Cobertura de líneas y ramas cambiadas
+      - name: Cobertura de lï¿½neas y ramas cambiadas
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          python -m coverage json -o "$env:RUNNER_TEMP/coverage.json"
+          $sources = @(git diff --name-only --diff-filter=ACMR $env:BASE -- "*.py" ":!tests/*" ":!qa/*")
+          if ($LASTEXITCODE) { exit 1 }
+          if (!$sources.Count) { exit 0 }
+          python -m coverage json -o "$env:RUNNER_TEMP/coverage.json" @sources
           if ($LASTEXITCODE) { exit 1 }
           python ops/quality_changes.py $env:BASE "$env:RUNNER_TEMP/coverage.json"
