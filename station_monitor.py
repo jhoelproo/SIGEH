@@ -78,6 +78,11 @@ class Reporter:
         self.pending: int | None = None
         self._ready = False
 
+    def update_pending(self, state: dict) -> None:
+        value = state.get("pending_sync_count")
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            self.pending = value
+
     def _prepare(self, db: Any) -> None:
         db.execute("SET LOCAL lock_timeout='500ms'")
         db.execute("SET LOCAL statement_timeout='2s'")
