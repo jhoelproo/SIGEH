@@ -14,7 +14,7 @@ from typing import Any
 
 PRODUCT_NAME = "SIGEH"
 PRODUCT_ID = "SIGEH"
-APP_VERSION = "1.3.28"
+APP_VERSION = "1.3.29"
 GITHUB_OWNER = "jhoelproo"
 GITHUB_REPOSITORY = f"{GITHUB_OWNER}/SIGEH"
 # Ed25519 public keys (base64, raw 32 bytes) that may sign release manifests.
