@@ -1901,6 +1901,10 @@ class UsersAdminDialog(QDialog):
         search_bar.addWidget(search_label)
         search_bar.addWidget(self.search_edit, 1)
         search_bar.addWidget(self.btn_refresh)
+        if app.user_is_admin(self.current_user):
+            self.station_button = QPushButton("Estaciones")
+            self.station_button.clicked.connect(self.open_stations)
+            search_bar.addWidget(self.station_button)
         lay.addLayout(search_bar)
         self.user_count = admin_label(role="Status")
         lay.addWidget(self.user_count)
@@ -1956,6 +1960,11 @@ class UsersAdminDialog(QDialog):
         self.setStyleSheet(app.get_stylesheet(is_dark) + admin_styles(is_dark))
         self.load_users()
         self.search_edit.setFocus()
+
+    def open_stations(self):
+        from station_dialog import StationDialog
+        if app.user_is_admin(self.current_user):
+            StationDialog(self, app.db_connect).exec()
 
     def load_users(self):
         row = selected_table_row(self.table)

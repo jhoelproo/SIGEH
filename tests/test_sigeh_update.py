@@ -436,3 +436,32 @@ def test_v105_update_preserves_history_counts_and_distributed_ids(
     assert json.loads((data / "device_id.json").read_text(encoding="utf-8")) == {
         "device_id": "hospital-device-1"
     }
+
+@pytest.mark.parametrize(("channel","version"),[("stable","1.2.1"),("beta","1.2.2"),("dev","1.2.3")])
+def test_only_explicit_channel_candidates(monkeypatch, tmp_path, channel, version):
+    import update_channel
+    import sigeh_update
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    update_channel.save_channel(channel)
+    monkeypatch.setattr(sigeh_update, "_request_json", lambda *a,**k: _release(version="1.2.1"))
+    def candidate(v, name, **values):
+        return {**_release(version=v), "prerelease":True, "name":name, **values}
+    releases = [candidate("1.2.6","retirada"),candidate("1.2.5","[BETA] prueba",draft=True),
+                candidate("1.2.4","[DEV] incompleta",assets=[]),candidate("1.2.3","[DEV] prueba"),
+                candidate("1.2.2","[BETA] prueba"),candidate("1.2.0","[BETA] anterior"),None]
+    monkeypatch.setattr(sigeh_update,"_request_bytes",lambda *a,**k: json.dumps(releases).encode())
+    assert get_latest_release().version == version
+    for response in (b'{}',b'bad json'):
+        monkeypatch.setattr(sigeh_update,"_request_bytes",lambda *a,**k: response)
+        assert get_latest_release().version == "1.2.1"
+
+
+def test_station_channel_defaults_to_stable(monkeypatch,tmp_path):
+    import update_channel
+    monkeypatch.setenv("LOCALAPPDATA",str(tmp_path))
+    assert update_channel.channel() == "stable"
+    with pytest.raises(ValueError):
+        update_channel.save_channel("url")
+    update_channel.save_channel("dev")
+    update_channel.config_file().write_text("bad")
+    assert update_channel.channel() == "stable"

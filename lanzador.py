@@ -28,6 +28,7 @@ import tempfile
 import uuid
 from pathlib import Path
 from sigeh_product import APP_VERSION, PRODUCT_ID
+from update_channel import report_launcher
 from sigeh_visual_theme import visual_theme_tokens
 from sigeh_update import get_latest_release, is_newer, resolve_release_payload
 from update_preparation import format_progress, prepare_update
@@ -409,6 +410,7 @@ class LauncherDialog(QDialog):
         self.checker.start()
 
     def handle_no_update(self, msg):
+        report_launcher("OK")
         # Ya NO muestra QMessageBox ni requiere presionar OK.
         write_launcher_log(msg)
         self.lbl_status.setText("Sin actualización pendiente. Iniciando sistema...")
@@ -416,6 +418,7 @@ class LauncherDialog(QDialog):
         self.launch_main_app()
 
     def handle_update_check_error(self, err):
+        report_launcher("Consulta")
         # Si falla la verificación, abre la app local sin bloquear al usuario.
         write_launcher_log(f"Error verificando actualización: {err}")
         self.lbl_status.setText("No se pudo verificar actualización. Iniciando sistema...")
@@ -423,6 +426,7 @@ class LauncherDialog(QDialog):
         self.launch_main_app()
 
     def start_download(self, version, url, expected_sha256):
+        report_launcher("OK")
         failure = recent_failed_update(version)
         if failure is not None:
             # The updater just restored the previous version; retrying now would
@@ -451,6 +455,7 @@ class LauncherDialog(QDialog):
         self.downloader.start()
 
     def handle_download_error(self, err):
+        report_launcher("Descarga")
         # No bloquea con OK. Deja registro y continúa con la versión local.
         write_launcher_log(f"Error de descarga: {err}")
         self.lbl_status.setText("No se pudo descargar actualización. Iniciando versión local...")

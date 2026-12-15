@@ -434,11 +434,15 @@ def apply_update(manifest_path: Path, wait_pid: int) -> int:
         if not health_check_install(install_dir):
             raise RuntimeError("La nueva versión no superó el health check.")
         write_log(log_path, f"Version {version} instalada; respaldo: {backup_dir}.")
-        if rollback_dir.exists():
-            shutil.rmtree(rollback_dir, ignore_errors=True)
-        prune_update_backups(backup_dir.parent, backup_dir.name)
-        _clear_failed_update(storage_root)
+        # Keep the original, including operational files, until Windows accepts launch.
         start_launcher(install_dir)
+        try:
+            if rollback_dir.exists():
+                shutil.rmtree(rollback_dir, ignore_errors=True)
+            prune_update_backups(backup_dir.parent, backup_dir.name)
+            _clear_failed_update(storage_root)
+        except OSError as cleanup_error:
+            write_log(log_path, f"Limpieza pendiente: {cleanup_error!r}")
         return 0
     except Exception as exc:
         write_log(log_path, f"Fallo instalando {version}: {exc!r}")
