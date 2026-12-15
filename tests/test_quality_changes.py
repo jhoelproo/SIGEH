@@ -12,12 +12,12 @@ def test_hunks_and_deletions():
 
 
 def test_branch_sources_and_ignored_unchanged_lines():
-    data = dict(
-        executed_lines=[1, 2],
-        missing_lines=[3, 4],
-        executed_branches=[[2, 4]],
-        missing_branches=[[2, -1], [5, 1]],
-    )
+    data = {
+        "executed_lines": [1, 2],
+        "missing_lines": [3, 4],
+        "executed_branches": [[2, 4]],
+        "missing_branches": [[2, -1], [5, 1]],
+    }
     assert calculate(data, {2, 3}) == (1, 2, 1, 2)
     assert calculate(data, set()) == (0, 0, 0, 0)
 
@@ -46,7 +46,10 @@ def test_check_files(monkeypatch):
 
     monkeypatch.setattr(quality, "git_diff", diff)
     assert not quality.check("base", {"files": {}})
-    data = dict(
-        executed_lines=[1], missing_lines=[], executed_branches=[], missing_branches=[]
-    )
+    data = {
+        "executed_lines": [1],
+        "missing_lines": [],
+        "executed_branches": [],
+        "missing_branches": [],
+    }
     assert quality.check("base", {"files": {"app.py": data}})
