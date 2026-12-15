@@ -40,9 +40,10 @@ jobs:
           python -m pip install cryptography==51.0.1
           export STABLE=$(gh release view --json tagName --jq .tagName)
           python -c 'import os; from sigeh_update import is_newer,APP_VERSION; v=os.environ["VERSION"]; assert v==APP_VERSION and is_newer(v,os.environ["STABLE"])'
+          gh release view "v$VERSION" --json id,assets --jq '[.id, (.assets|map([.id,.digest])|sort)]' > assets.json
           gh release download "v$VERSION" --dir candidate
           python verify_release.py --dir candidate --version "$VERSION" --built-commit "$BUILT" --tag "v$VERSION" --remote "$GITHUB_REPOSITORY"
-          gh release view "v$VERSION" --json id,assets --jq '[.id, (.assets|map([.id,.digest])|sort)]' > assets.json
+          gh release view "v$VERSION" --json id,assets --jq '[.id, (.assets|map([.id,.digest])|sort)]' | diff assets.json -
       - uses: actions/upload-artifact@v4
         with:
           name: identidad

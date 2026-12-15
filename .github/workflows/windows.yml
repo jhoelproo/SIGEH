@@ -47,5 +47,7 @@ jobs:
           python -m PyInstaller -y build_app.spec
       - name: Comprobar el arranque empaquetado sin iniciar sesión
         run: |
+          $env:DATABASE_URL = "postgresql://test@127.0.0.1:1/sigeh_sintetico"
+          $env:QT_QPA_FONTDIR = "C:\Windows\Fonts"
           Copy-Item dist/SIGEH_Updater.exe dist/SIGEH/
           python -c "from pathlib import Path; from updater import health_check_install; raise SystemExit(not health_check_install(Path('dist/SIGEH').resolve()))"
