@@ -1,4 +1,5 @@
 import os
+from station_metrics import timed, measurements
 import sys
 import re
 import json
@@ -2338,6 +2339,7 @@ def list_login_usernames() -> list[str]:
     return _OFFLINE_AUTH_CACHE.list_valid_usernames(device_id)
 
 
+@timed("login")
 def authenticate_user_for_login(username: str, password: str):
     """Autentica online y renueva el verificador; offline solo usa ese device."""
     device_id, _device_name = _local_device_identity()
@@ -5163,6 +5165,7 @@ def _filter_cached_validation_attentions(
     ]
 
 
+@timed("validation")
 def load_admission_validation_attentions(
     repository=None,
     identifier: str = "",
@@ -10101,6 +10104,7 @@ def _receipt_history_filter_sql(
     return " AND ".join(clauses), tuple(params)
 
 
+@timed("history")
 def list_receipts_history_rows(*, _connection=None, limit=100, offset=0, **filters):
     where_sql, params = _receipt_history_filter_sql(**filters)
     order = {
@@ -15124,6 +15128,7 @@ class PDFDatabaseWorker(threading.Thread):
         verified["billing_claim_acquired_at"] = attention.get("billing_claim_acquired_at", "")
         return verified
 
+    @timed("receipt")
     def process(self, job):
         """Guarda el snapshot y reconstruye una copia temporal para abrir/imprimir."""
         patient = job["patient"]
@@ -15243,6 +15248,7 @@ class PDFDatabaseWorker(threading.Thread):
                     int(receipt_number),
                 )
                 return
+            measurements.record("pdf", render_elapsed * 1000)
             write_pdf_performance(
                 f"Recibo {receipt_number} SNAPSHOT "
                 f"| número={number_elapsed:.3f}s "
@@ -20108,9 +20114,15 @@ class SessionHealthWorker(QThread):
         started = perf_counter()
         try:
             result = check_session_health(self.username, self.session_id)
-            self.completed.emit(result, (perf_counter() - started) * 1000.0)
         except Exception as exc:
             self.failed.emit(type(exc).__name__, (perf_counter() - started) * 1000.0)
+            return
+        latency = (perf_counter() - started) * 1000.0
+        self.completed.emit(result, latency)
+        if result.get("alive"):
+            from station_monitor import reporter
+            measurements.record("database", latency)
+            reporter.publish(db_connect, _local_device_identity, latency)
 
 
 class ShiftClosureReportWorker(QThread):
@@ -26246,6 +26258,10 @@ def run_v15_packaging_check(output_path: str) -> int:
             load_v15_application_module,
         )
 
+        from catalog_item_presentation import display_case
+
+        if not display_case("PRODUCTO A+B"):
+            raise RuntimeError("Fallo de presentación del catálogo")
         module = load_v15_application_module()
         build_id = str(getattr(module, "V15_SOURCE_BUILD_ID", "") or "").strip()
         result = {

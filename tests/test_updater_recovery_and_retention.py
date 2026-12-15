@@ -191,3 +191,28 @@ def test_launcher_skips_a_recently_failed_version(monkeypatch):
     lanzador.LauncherDialog.start_download(Dialog(), "1.0.1", "url", "a" * 64)
     assert opened == [True]
     assert "1.0.1" in logs[0]
+
+def test_launcher_failure_restores_station_and_documents(station, monkeypatch):
+    attempts = []
+    def start(path):
+        attempts.append(entry(station))
+        if len(attempts) == 1:
+            raise OSError("synthetic start failure")
+    monkeypatch.setattr(updater, "start_launcher", start)
+    assert station["run"]("1.9.0") != 0
+    assert entry(station) == "v1"
+    assert attempts == ["1.9.0", "v1"]
+    assert (station["install"] / "recibos/recibo-0001.pdf").is_file()
+
+def test_cleanup_failure_does_not_rollback_running_launcher(station, monkeypatch):
+    def failed(*args):
+        raise OSError
+    monkeypatch.setattr(updater,"prune_update_backups",failed)
+    assert station["run"]("1.9.1")==0
+    assert entry(station)=="1.9.1"
+
+def test_install_with_no_existing_directory(station):
+    install=station["install"]
+    install.rename(install.with_name("before"))
+    assert station["run"]("1.9.2")==0
+    assert entry(station)=="1.9.2"

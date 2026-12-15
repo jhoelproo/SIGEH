@@ -227,11 +227,43 @@ def release_from_tag(tag: str) -> ReleaseInfo:
     )
 
 
+def _preview_release(stable: ReleaseInfo, channel: str, timeout: int) -> ReleaseInfo:
+    # Withdrawn versions also appear as prereleases. Only opt-in labelled builds qualify.
+    try:
+        url = LATEST_RELEASE_API.removesuffix("/latest") + "?per_page=15"
+        releases = json.loads(_request_bytes(url, timeout=timeout))
+    except (UpdateError, ValueError):
+        return stable
+    best = stable
+    for row in releases if isinstance(releases, list) else ():
+        if not isinstance(row, dict) or row.get("prerelease") is not True:
+            continue
+        if not str(row.get("name")).startswith(f"[{channel.upper()}] "):
+            continue
+        try:
+            candidate = parse_release({**row, "prerelease": False})
+            if is_newer(candidate.version, best.version):
+                best = candidate
+        except (UpdateError, TypeError):
+            continue
+    return best
+
+
 def get_latest_release(
     api_url: str = LATEST_RELEASE_API, timeout: int = 12
 ) -> ReleaseInfo:
     if api_url != LATEST_RELEASE_API:
         raise UpdateError("SIGEH rechazó un canal de actualización no autorizado.")
+    from update_channel import channel
+
+    stable = _stable_channel_release(api_url, timeout)
+    selected = channel()
+    if selected == "stable":
+        return stable
+    return _preview_release(stable, selected, timeout)
+
+
+def _stable_channel_release(api_url: str, timeout: int) -> ReleaseInfo:
     try:
         return parse_release(_request_json(api_url, timeout=timeout))
     except UpdateError as api_error:

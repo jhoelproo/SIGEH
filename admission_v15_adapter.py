@@ -16,6 +16,7 @@ import importlib
 import importlib.util
 import logging
 import os
+from station_metrics import timed
 import re
 import sys
 import threading
@@ -1333,6 +1334,7 @@ class _HybridAdmissionRuntime:
             return {**self.state(), "local_mirror_pending": True}
         return self.state()
 
+    @timed("shift")
     def perform_explicit_turn_handoff(
         self,
         turn_id: int | None = None,
@@ -5653,7 +5655,9 @@ class AdmissionV15Factory:
                     )
 
             def apply_state(value: Mapping[str, Any]) -> None:
+                from station_monitor import reporter
                 state = dict(value or {})
+                reporter.update_pending(state)
                 writable = bool(state.get("writable"))
                 offline = bool(state.get("offline"))
                 role = str(state.get("role") or "NONE")
