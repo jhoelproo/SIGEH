@@ -1,0 +1,51 @@
+name: Instalación de Windows
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  instalador:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: offscreen
+      PGHOSTADDR: 127.0.0.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Preparar dependencias
+        run: |
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE) { exit 1 }
+          python -m playwright install chromium --only-shell
+      - name: Recuperar el lector PDF de la distribución fijada
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.3.28 -R jhoelproo/SIGEH -p '*-windows-x64.zip' -O "$env:RUNNER_TEMP/base.zip"
+          $zip = "$env:RUNNER_TEMP/base.zip"
+          if ((Get-FileHash $zip).Hash -ne '0b9302f67e760290d3af54c46883ad67333b0a301e4c3ba794df725f2e041012') { throw 'ZIP incorrecto' }
+          $reader = "$env:RUNNER_TEMP/SumatraPDF.exe"
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          $entry = $archive.Entries | Where-Object Name -eq 'SumatraPDF.exe' | Select-Object -First 1
+          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $reader)
+          $archive.Dispose()
+          if ((Get-FileHash $reader).Hash -ne '719F689B34F47BE8CA105CE8484948474DAFDE0E106BAB599E4A89326070C3D0') { throw 'Lector incorrecto' }
+          "SIGEH_SUMATRA_PDF=$reader" >> $env:GITHUB_ENV
+      - name: Compilar sin credenciales ni firma
+        run: |
+          python -m PyInstaller -y build_updater.spec
+          if ($LASTEXITCODE) { exit 1 }
+          python -m PyInstaller -y build_app.spec
+      - name: Comprobar el arranque empaquetado sin iniciar sesión
+        run: |
+          Copy-Item dist/SIGEH_Updater.exe dist/SIGEH/
+          python -c "from pathlib import Path; from updater import health_check_install; raise SystemExit(not health_check_install(Path('dist/SIGEH').resolve()))"
