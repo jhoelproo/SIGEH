@@ -13,13 +13,21 @@ CURRENT_OPERATIONAL_SHIFT_SQL = """
 
 
 def ars_enabled_sql(alias="p"):
-    """Mirror the catalog rule used by final eligibility, before pagination."""
+    """Mirror the catalog rule used by final eligibility, before pagination.
+
+    An ARS is billed unless the first entry with its name says otherwise. The
+    list of the disabled ones does not depend on the attention, so the server
+    reads the catalog once per query and not once per patient.
+    """
     if alias != "p":
         raise ValueError("Unsupported projection alias")
-    return """COALESCE((
-        SELECT ars.billing_enabled FROM ars
-        WHERE UPPER(TRIM(ars.nombre))=UPPER(TRIM(p.canonical_ars))
-        ORDER BY ars.id LIMIT 1
+    return """COALESCE(UPPER(TRIM(p.canonical_ars)) NOT IN (
+        SELECT catalog.name FROM (
+            SELECT DISTINCT ON (UPPER(TRIM(ars.nombre)))
+                   UPPER(TRIM(ars.nombre)) AS name,ars.billing_enabled
+            FROM ars WHERE ars.nombre IS NOT NULL
+            ORDER BY UPPER(TRIM(ars.nombre)),ars.id
+        ) catalog WHERE catalog.billing_enabled=FALSE
     ),TRUE)"""
 
 

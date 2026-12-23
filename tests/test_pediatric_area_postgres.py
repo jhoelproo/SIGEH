@@ -74,10 +74,11 @@ def admit(con, number, *, at, specialty="PEDIATRÍA", source=GENERAL_SOURCE, tur
              coverage_status,canonical_ars,service_type,specialty,source_status,readiness,
              snapshot_hash,contract_version,synced_at,global_attention_id,
              operational_source_id,created_at_effective_utc,server_revision,latest_payload_json)
-           VALUES(%s,%s,%s,%s,'2026-12-14','PACIENTE SINTETICO','ASEGURADO_VALIDADO',
+           VALUES(%s,%s,%s,%s,%s,'PACIENTE SINTETICO','ASEGURADO_VALIDADO',
                   'FUTURO','EMERGENCIA',%s,'ACTIVA','LISTA','h',1,'',%s,%s,%s,1,
                   '{"detail_sheet":"PEDIATRIA"}')""",
-        (source, number, number, turn, specialty, attention, source, at),
+        (source, number, number, turn, at.strftime("%Y-%m-%d"), specialty, attention,
+         source, at),
     )
     return attention
 

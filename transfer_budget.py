@@ -26,6 +26,7 @@ STREAMS = ("attention", "patients", "projection", "other")
 TRANSFER_BATCH_SIZE = 128
 TRANSFER_FLUSH_SECONDS = 30
 TRANSFER_RETRY_SECONDS = 60
+MEASURED_ROWS_PER_BLOCK = 500
 _METER = None
 _METER_LOCK = threading.Lock()
 
@@ -78,6 +79,33 @@ def payload_bytes(value):
     if isinstance(value, (bytes, bytearray, memoryview)):
         return len(value)
     return len(json.dumps(value, default=str, ensure_ascii=False).encode("utf-8"))
+
+
+def rows_bytes(rows):
+    """Add up ``payload_bytes`` of every cell, encoding the rows in blocks.
+
+    A report reads hundreds of thousands of cells, and encoding them one by one
+    took longer than the queries themselves.
+    """
+    binary = 0
+
+    def encodable(value):
+        nonlocal binary
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            binary += len(value) - len("null")
+            return None
+        return str(value)
+
+    size = 0
+    for start in range(0, len(rows), MEASURED_ROWS_PER_BLOCK):
+        block = rows[start : start + MEASURED_ROWS_PER_BLOCK]
+        text = json.dumps(
+            block, default=encodable, ensure_ascii=False, check_circular=False
+        )
+        # The brackets and commas around rows and cells are not payload.
+        separators = 2 * len(block) + 2 * sum(len(row) for row in block)
+        size += len(text.encode("utf-8")) - separators
+    return size + binary
 
 
 def query_stream(query) -> str:
@@ -299,8 +327,7 @@ class MeasuredCursor:
         return getattr(self.cursor, name)
 
     def _record(self, rows):
-        size = sum(payload_bytes(value) for row in rows for value in row)
-        self.meter.record(self.stream, rows=len(rows), response_bytes=size)
+        self.meter.record(self.stream, rows=len(rows), response_bytes=rows_bytes(rows))
         return rows
 
     def fetchone(self):
