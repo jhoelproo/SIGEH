@@ -1,4 +1,4 @@
-"""The capture that replaces the one of 1.3.29 stores the same closures, faster."""
+"""The capture that replaces the one of 1.3.29: same sheets, faster and storing less."""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -11,6 +11,7 @@ import pytest
 
 import CALCULOS_QT as app
 import billing_close_store
+from billing_close_model import build_close_snapshot
 from billing_close_store import (
     CAPTURE_FUNCTION,
     CAPTURE_SQL,
@@ -102,16 +103,27 @@ def hand_off(con, turn, start, transition):
     )
 
 
-def closures(con, capture, seed):
-    """Nine turns; in each, some receipts arrive dated up to five days before."""
-    rng = random.Random(seed)
+def start_over(con, capture):
     con.execute(
         "TRUNCATE billing_close_snapshots,recibos,receipt_self_pay,"
         "admission_attention_projection,admission_operational_audit,"
         "admission_operational_turn_intervals"
     )
     con.execute(capture)
-    known, identity = [], 0
+
+
+def closures(con, capture, seed):
+    """Nine turns; in each, some receipts arrive dated up to five days before,
+    and some earlier receipts and attentions are deleted or restored."""
+    rng = random.Random(seed)
+    start_over(con, capture)
+    first = START - 5 * SHIFT  # The reports began in the middle of this shift.
+    con.execute(
+        "INSERT INTO admission_operational_turn_intervals VALUES('test',1,95,%s,%s,NULL)",
+        (first, first + SHIFT),
+    )
+    known, identity = [attentions(rng, n + 1, first) for n in range(15)], 0
+    insert(con, "admission_attention_projection", known)
     for turn in range(TURNS):
         start = START + turn * SHIFT
         known += [attentions(rng, len(known) + n + 1, start) for n in range(15)]
@@ -139,28 +151,108 @@ def closures(con, capture, seed):
                 for row in paid
             ],
         )
+        con.execute(
+            "UPDATE recibos SET is_deleted=1-is_deleted WHERE id=ANY(%s)",
+            (rng.sample(range(1, identity + 1), 2),),
+        )
+        con.execute(
+            "UPDATE admission_attention_projection SET is_deleted=NOT is_deleted "
+            "WHERE attention_id=ANY(%s)",
+            (rng.sample(range(1, len(known) + 1), 2),),
+        )
         hand_off(con, 100 + turn, start, str(UUID(int=seed * 1000 + turn + 1)))
-    stored = con.execute(
-        "SELECT turn_id,closed_at,dataset FROM billing_close_snapshots ORDER BY turn_id"
-    ).fetchall()
-    for row in stored:
-        for rows in (row["dataset"]["receipts"], row["dataset"]["admissions"]):
-            rows.sort(key=lambda item: str(item["id"]))
-    return stored
+    return stored_closures(con)
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3])
-def test_every_closure_keeps_the_same_content(close_database, seed):
-    with close_database() as con:
-        before = closures(con, OLD_CAPTURE, seed)
-        after = closures(con, CAPTURE_SQL, seed)
-    assert len(before) == TURNS
-    assert after == before
-    carried = [
-        sum(row["carried_over"] for row in stored["dataset"]["receipts"])
-        for stored in before
+def stored_closures(con):
+    return [
+        row["dataset"]
+        for row in con.execute(
+            "SELECT dataset FROM billing_close_snapshots ORDER BY turn_id"
+        ).fetchall()
     ]
+
+
+@pytest.mark.parametrize("service_area", ["GENERAL", "PEDIATRIA"])
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_every_closure_gives_the_same_sheet(close_database, seed, service_area):
+    def captured(capture):
+        if service_area == "PEDIATRIA":  # The only condition its copy changes.
+            capture = capture.replace("r.area<>'PEDIATRIA'", "TRUE")
+        return closures(con, capture, seed)
+
+    with close_database() as con:
+        before, after = captured(OLD_CAPTURE), captured(CAPTURE_SQL)
+    sheets = [build_close_snapshot(**dataset) for dataset in before]
+    assert [build_close_snapshot(**dataset) for dataset in after] == sheets
+    assert len(sheets) == TURNS
+    for old, new in zip(before, after):
+        for rows in ("admissions", "receipts"):
+            assert all(row in old[rows] for row in new[rows])
+    # The data reaches every part of the sheet.
+    for part in ("pending_historical", "previous_resolved", "historical_billed"):
+        assert sum(sheet[part] for sheet in sheets) > 0
+    assert any("self_pay" in sheet for sheet in sheets)
+    carried = [row["carried_over"] for dataset in before for row in dataset["receipts"]]
     assert sum(carried) >= TURNS
+
+
+def test_a_closure_does_not_grow_with_the_previous_shifts(close_database):
+    """Each shift bills two attentions and deletes one; the first leaves one pending."""
+
+    def sizes(capture):
+        start_over(con, capture)
+        for turn in range(6):
+            start, first = START + turn * SHIFT, turn * 4 + 1
+            seen = [
+                attentions(random.Random(1), first + n, start)
+                | {
+                    "global_attention_id": UUID(int=first + n),
+                    "canonical_ars": "FUTURO",
+                    "service_type": "EMERGENCIA",
+                    "coverage_status": "ASEGURADO",
+                    "source_status": "ACTIVA",
+                    "is_deleted": n == 2,
+                }
+                for n in range(3 if turn else 4)
+            ]
+            insert(con, "admission_attention_projection", seen)
+            bills = [
+                {
+                    "id": row["attention_id"],
+                    "created_at": start,
+                    "admission_global_attention_id": row["global_attention_id"],
+                }
+                for row in seen[:2]
+            ]
+            insert(con, "recibos", bills)
+            hand_off(con, 100 + turn, start, str(UUID(int=turn + 1)))
+        return [
+            (len(dataset["admissions"]), len(dataset["receipts"]))
+            for dataset in stored_closures(con)
+        ]
+
+    with close_database() as con:
+        assert sizes(OLD_CAPTURE) == [(4 + 3 * n, 2 + 2 * n) for n in range(6)]
+        assert sizes(CAPTURE_SQL) == [(4, 2)] * 6
+
+
+def test_a_damaged_date_in_an_old_receipt_does_not_stop_the_shift_change(close_database):
+    with close_database() as con:
+        insert(
+            con,
+            "admission_attention_projection",
+            [attentions(random.Random(1), 1, START) | {"global_attention_id": pg.GLOBAL}],
+        )
+        con.execute(
+            """INSERT INTO recibos(id,created_at,admission_global_attention_id)
+               VALUES(1,%s,%s)""",
+            (START, pg.GLOBAL),
+        )
+        hand_off(con, 100, START, str(UUID(int=1)))
+        con.execute("UPDATE recibos SET autorizacion_at='sin fecha'")
+        hand_off(con, 101, START + SHIFT, str(UUID(int=2)))
+        assert [len(row["receipts"]) for row in stored_closures(con)] == [1, 0]
 
 
 def test_a_stored_closure_is_not_reopened_for_each_receipt(close_database):

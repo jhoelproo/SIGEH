@@ -7,9 +7,9 @@ from self_pay_billing import SCHEMA as SELF_PAY_SCHEMA
 from service_area import PEDIATRIC_SCHEMA
 
 CAPTURE_FUNCTION = "sigeh_capture_billing_close"
-# Found only in the capture that versions up to 1.3.29 installed: it reopened
-# every stored closure, complete, once per recent receipt.
-SLOW_CAPTURE_MARK = "prior.dataset->'receipts' @>"
+# Found only in older captures, which stored in every closure all the attentions
+# since the reports began, with their receipts.
+SLOW_CAPTURE_MARK = "(p.turn_id=old_turn OR (p.created_at_effective_utc>=baseline"
 
 _TABLES = r"""
 CREATE TABLE IF NOT EXISTS billing_reporting_policy(
@@ -68,37 +68,20 @@ BEGIN
   ORDER BY i.ended_at DESC,i.started_at DESC LIMIT 1;
 
  WITH closed_receipts AS MATERIALIZED (
-   -- Last closure that holds each receipt a carry could still pick up. Every
-   -- snapshot is several MB: each one is opened once, never once per receipt.
+   -- Last closure that holds each receipt a carry could still pick up. Older
+   -- snapshots are several MB: each one is opened once, never once per receipt.
    SELECT (receipt->>'id')::BIGINT AS id,MAX(prior.closed_at) AS closed_at
    FROM billing_close_snapshots prior
    CROSS JOIN LATERAL jsonb_array_elements(prior.dataset->'receipts') receipt
    WHERE prior.source_id=source
      AND prior.closed_at>GREATEST(enabled,baseline,start_at-INTERVAL '72 hours')
    GROUP BY 1
- ), admissions AS MATERIALIZED (
-   SELECT p.global_attention_id::TEXT AS id,p.turn_id,
-          p.created_at_effective_utc AS created_at,p.canonical_ars AS ars,
-          (COALESCE(p.is_deleted,FALSE)
-           OR UPPER(COALESCE(p.source_status,'')) IN ('ANULADA','CANCELLED','TOMBSTONED')
-           OR UPPER(COALESCE(p.service_type,''))<>'EMERGENCIA'
-           OR COALESCE(p.coverage_status,'')='SIN_SEGURO_DECLARADO'
-           OR UPPER(COALESCE(p.canonical_ars,'')) IN ('SIN SEGURO','SENASA SUBSIDIADO','BANCO CENTRAL','YUNEN')) AS excluded
-   FROM admission_attention_projection p
-   WHERE p.operational_source_id=source AND p.global_attention_id IS NOT NULL
-     AND p.created_at_effective_utc<end_at
-     AND (p.turn_id=old_turn OR (p.created_at_effective_utc>=baseline
-          AND EXISTS(SELECT 1 FROM admission_operational_turn_intervals i
-                     JOIN admission_operational_sessions s USING(operational_session_id)
-                     WHERE s.operational_source_id=source AND i.turn_id=p.turn_id
-                       AND i.ended_at<=end_at)))
- ), receipts AS MATERIALIZED (
+ ), valid_receipts AS MATERIALIZED (
    SELECT r.id,r.ars,r.total,COALESCE(sp.coverage,'') AS self_pay_coverage,
           COALESCE(sp.payment_status,'') AS payment_status,sp.paid_at,
-          stamp.at AS created_at,carry.carried_over,
-          CASE WHEN COALESCE(NULLIF(r.autorizacion_at,''),NULLIF(r.created_at,''))::TIMESTAMPTZ<end_at
-               THEN r.numero_autorizacion ELSE '' END AS authorization,
-          linked.global_attention_id::TEXT AS attention_id,
+          stamp.at AS created_at,carry.carried_over,r.numero_autorizacion,
+          COALESCE(NULLIF(r.autorizacion_at,''),NULLIF(r.created_at,'')) AS authorized_at,
+          linked.global_attention_id AS attention_id,
           COALESCE(linked.is_deleted,FALSE)
            OR UPPER(COALESCE(linked.source_status,'')) IN ('ANULADA','CANCELLED','TOMBSTONED')
            OR (linked.global_attention_id IS NOT NULL
@@ -139,9 +122,45 @@ BEGIN
      AND UPPER(COALESCE(r.estado_documento,'')) NOT IN ('ANULADO','CANCELADO','INVALIDO','CANCELLED')
      AND UPPER(COALESCE(r.estado_facturacion,'')) NOT IN ('ANULADO','CANCELADO','INVALIDO','CANCELLED')
      AND stamp.at<end_at
-     AND (stamp.at>=start_at OR carry.carried_over
-          OR (sp.payment_status='PAGADO' AND sp.paid_at>=start_at AND sp.paid_at<end_at)
-          OR linked.global_attention_id::TEXT IN (SELECT id FROM admissions))
+ ), billed_before AS (
+   SELECT DISTINCT attention_id FROM valid_receipts
+   WHERE attention_id IS NOT NULL AND created_at<start_at
+ ), admissions AS MATERIALIZED (
+   -- What the sheet counts: the whole shift, and the attentions of other shifts
+   -- that were still pending when it started. Those billed before add to no
+   -- number: stored, they made each closure larger than the previous one.
+   SELECT p.global_attention_id::TEXT AS id,p.turn_id,
+          p.created_at_effective_utc AS created_at,p.canonical_ars AS ars,state.excluded
+   FROM admission_attention_projection p
+   LEFT JOIN billed_before ON billed_before.attention_id=p.global_attention_id
+   CROSS JOIN LATERAL (
+     SELECT COALESCE(p.is_deleted,FALSE)
+         OR UPPER(COALESCE(p.source_status,'')) IN ('ANULADA','CANCELLED','TOMBSTONED')
+         OR UPPER(COALESCE(p.service_type,''))<>'EMERGENCIA'
+         OR COALESCE(p.coverage_status,'')='SIN_SEGURO_DECLARADO'
+         OR UPPER(COALESCE(p.canonical_ars,'')) IN ('SIN SEGURO','SENASA SUBSIDIADO','BANCO CENTRAL','YUNEN')
+         AS excluded
+   ) state
+   WHERE p.operational_source_id=source AND p.global_attention_id IS NOT NULL
+     AND p.created_at_effective_utc<end_at
+     AND (p.turn_id=old_turn OR (NOT state.excluded
+          AND billed_before.attention_id IS NULL
+          AND p.created_at_effective_utc>=baseline
+          AND EXISTS(SELECT 1 FROM admission_operational_turn_intervals i
+                     JOIN admission_operational_sessions s USING(operational_session_id)
+                     WHERE s.operational_source_id=source AND i.turn_id=p.turn_id
+                       AND i.ended_at<=end_at)))
+ ), receipts AS MATERIALIZED (
+   -- authorized_at is read only here: a damaged date in an old receipt must not
+   -- stop a shift change.
+   SELECT id,ars,total,self_pay_coverage,payment_status,paid_at,created_at,carried_over,
+          CASE WHEN authorized_at::TIMESTAMPTZ<end_at
+               THEN numero_autorizacion ELSE '' END AS authorization,
+          attention_id::TEXT AS attention_id,attention_excluded
+   FROM valid_receipts
+   WHERE created_at>=start_at OR carried_over
+      OR (payment_status='PAGADO' AND paid_at>=start_at AND paid_at<end_at)
+      OR attention_id::TEXT IN (SELECT id FROM admissions)
  ) SELECT jsonb_build_object(
      'source',source,'turn',old_turn,'previous_turn',previous_turn,
      'transition_id',NEW.transition_id,'started_at',start_at,'closed_at',end_at,
