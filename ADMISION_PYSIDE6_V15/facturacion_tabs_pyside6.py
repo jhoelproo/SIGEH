@@ -12144,7 +12144,7 @@ class App:
                 int(contexto.get("turno_id") or 0),
             )
             self.set_status(
-                "Turno cerrado correctamente. No se generÃ³ reporte porque el turno no contiene pacientes.",
+                "Turno cerrado correctamente. No se generó reporte porque el turno no contiene pacientes.",
                 "ok",
             )
             return ""

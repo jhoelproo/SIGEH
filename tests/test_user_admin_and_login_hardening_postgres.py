@@ -106,7 +106,9 @@ def test_non_admin_cannot_administer_accounts(accounts, operation):
 
 def test_deactivation_closes_open_sessions(accounts):
     app.set_user_active("aux.demo", False, actor=ADMIN)
-    assert accounts["logouts"] == [("aux.demo", "adm.demo", {"close_all": True})]
+    assert accounts["logouts"] == [
+        ("aux.demo", "adm.demo", {"close_all": True, "missing_ok": True})
+    ]
 
 
 def test_admin_cannot_delete_own_account(accounts):

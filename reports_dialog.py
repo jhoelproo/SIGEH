@@ -461,8 +461,8 @@ class LegacyReportsDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Reporte protegido",
-                "Los reportes automÃ¡ticos de cierre forman parte del control del turno "
-                "y no pueden eliminarse desde la aplicaciÃ³n.",
+                "Los reportes automáticos de cierre forman parte del control del turno "
+                "y no pueden eliminarse desde la aplicación.",
             )
             return
 

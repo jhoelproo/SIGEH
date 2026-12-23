@@ -297,7 +297,7 @@ def profile_ratios(profile: str) -> tuple[float, float, float]:
 
 
 def should_expand_main_module_tabs(logical_width: int) -> bool:
-    """Distribuye la navegaciÃ³n completa salvo en un ancho lÃ³gico extremo."""
+    """Distribuye la navegación completa salvo en un ancho lógico extremo."""
     return int(logical_width or 0) >= 720
 
 
