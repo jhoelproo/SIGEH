@@ -4677,6 +4677,9 @@ class BillingAdmissionQueryService:
             re.search(r"[A-Za-zÀ-ÿ]", search_text)
         )
         text_search = bool(search_text) and not numeric_search
+        # A lone "0" also finds every attention without a receipt: no short list.
+        short_list = numeric_search and digits != "0"
+        number = min(int(digits[:20] or 0), 2**63 - 1)
         search_like = f"%{search_text}%"
         ars_text = str(ars or "").strip()
         ars_key = medication_ars_key(ars_text)
@@ -4685,6 +4688,7 @@ class BillingAdmissionQueryService:
         )
         queue_ars_exclusion = admission_ars_sql_exclusion("p.canonical_ars")
         receipt_identity = admission_receipt_identity_sql("receipt", "p")
+        found_identity = admission_receipt_identity_sql("receipt", "found")
         inherited_scope = inherited_attention_sql("p", "cs", "inheritance")
         active_inherited_scope = f"""(
             {inherited_scope}
@@ -4725,6 +4729,14 @@ class BillingAdmissionQueryService:
                                  FROM admission_attention_projection
                                 WHERE canonical_ars>ars_names.name)
                          FROM ars_names WHERE ars_names.name IS NOT NULL
+                   ), sources AS (
+                       SELECT MIN(source_instance_id) AS id
+                         FROM admission_attention_projection
+                       UNION ALL
+                       SELECT (SELECT MIN(source_instance_id)
+                                 FROM admission_attention_projection
+                                WHERE source_instance_id>sources.id)
+                         FROM sources WHERE sources.id IS NOT NULL
                    ), current_shift AS (
                        SELECT ls.source_instance_id,
                               os.operational_source_id::TEXT AS operational_source_id,
@@ -4815,6 +4827,24 @@ class BillingAdmissionQueryService:
                         OR (%s='ASEGURADOS' AND p.coverage_status<>%s)
                         OR (%s='SIN_SEGURO' AND p.coverage_status=%s)
                      )
+                     -- The attentions a number may belong to, each through an index and
+                     -- before any join. The next condition decides which ones it finds.
+                     AND (NOT %s OR p.ctid=ANY(ARRAY(
+                           SELECT ctid FROM admission_attention_projection
+                            WHERE REGEXP_REPLACE(COALESCE(nss_snapshot,''),
+                                                 '[^0-9]','','g')=%s
+                               OR REGEXP_REPLACE(COALESCE(cedula_snapshot,''),
+                                                 '[^0-9]','','g')=%s
+                           UNION ALL
+                           SELECT found.ctid
+                             FROM sources JOIN admission_attention_projection found
+                               ON found.source_instance_id=sources.id
+                              AND found.attention_id=%s
+                           UNION ALL
+                           SELECT found.ctid
+                             FROM recibos receipt JOIN admission_attention_projection found
+                               ON {found_identity}
+                            WHERE receipt.numero=%s)))
                      AND (
                            (NOT %s AND NOT %s)
                         OR (%s AND (
@@ -4854,6 +4884,7 @@ class BillingAdmissionQueryService:
                     coverage_filter, coverage_filter,
                     COVERAGE_UNINSURED_DECLARED,
                     coverage_filter, COVERAGE_UNINSURED_DECLARED,
+                    bool(short_list), digits, digits, number, number,
                     bool(numeric_search), bool(text_search),
                     bool(numeric_search), digits, digits, digits, digits,
                     bool(text_search), search_like,
