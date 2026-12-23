@@ -6,6 +6,8 @@ from uuid import uuid4
 import pytest
 
 import CALCULOS_QT as app
+from admission_report_tools import load_billing_followup
+from admission_turn_history import adjacent_turn, search_turns
 from billing_inheritance_scope import HOSPITAL_TIMEZONE
 import pediatric_schema
 import service_area
@@ -291,6 +293,28 @@ def test_the_path_lasts_one_transaction_and_never_reaches_schema_changes(central
     service_area.use_session_area(service_area.GENERAL)
     with central() as con:
         assert con.execute("SELECT current_schema()").fetchone()[0] == "public"
+
+
+def test_turn_search_and_followup_open_in_pediatrics(central):
+    """Their queries are composed with psycopg2.sql instead of plain text."""
+    with service_area.area_scope(PEDIATRIC):
+        with central() as con:
+            source = con.execute(
+                "SELECT operational_source_id FROM admission_operational_identity"
+            ).fetchone()[0]
+            earlier = open_turn(con, day_start() - timedelta(days=1))
+            current = open_turn(con, day_start())
+            child = admit(con, 1, at=now(), source=source, turn=current)
+        first, last = day_start() - timedelta(days=3), day_start() + timedelta(days=2)
+        # Each connection starts with the composed query, as the report does.
+        with central() as con:
+            turns = search_turns(con, first, last)
+        assert [row["turn_id"] for row in turns] == [current, earlier]
+        with central() as con:
+            assert adjacent_turn(con, turns[0], "previous")["turn_id"] == earlier
+        with central() as con:
+            (row,) = load_billing_followup(con, [{"global_attention_id": child}])
+        assert row["global_attention_id"] == child and row["receipt_id"] is None
 
 
 def test_installing_again_keeps_data_and_adds_new_columns(central):
