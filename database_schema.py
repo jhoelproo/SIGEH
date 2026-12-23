@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
+from service_area import PEDIATRIC_SCHEMA
+
 app: ModuleType | None = None
 
 
@@ -1225,6 +1227,40 @@ def _apply_admission_hybrid_migration(con):
         ("admission-hybrid-v1",),
     )
     app.install_central_hybrid_schema(con)
+
+
+def add_admission_history_index(con) -> list[str]:
+    """Let the history read its newest rows instead of sorting every attention.
+
+    PostgreSQL uses the index only while its expression and its condition match
+    the ones in ``load_admission_history_batch``. Servers already installed skip
+    the migrations, so every start looks for it, by content: the Pediatrics
+    tables copy it under another name. Returns the areas that lacked it.
+    """
+    lacking = con.execute(
+        """SELECT n.nspname FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+            WHERE t.relname='admission_attention_projection' AND n.nspname=ANY(%s)
+              AND NOT EXISTS(
+                SELECT 1 FROM pg_index i WHERE i.indrelid=t.oid
+                   AND position(%s IN pg_get_indexdef(i.indexrelid))>0)
+            ORDER BY n.nspname""",
+        (["public", PEDIATRIC_SCHEMA], "(COALESCE(created_at_effective_utc,"),
+    ).fetchall()
+    areas = [row[0] for row in lacking]
+    if areas:
+        con.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+            ("admission-history-index-v1",),
+        )
+    # General first, the order in which a new attention locks both tables.
+    for area in areas:
+        con.execute(
+            f"""CREATE INDEX IF NOT EXISTS idx_admission_projection_recent
+                ON {area}.admission_attention_projection(
+                  (COALESCE(created_at_effective_utc,TO_TIMESTAMP(0))) DESC)
+                WHERE COALESCE(is_deleted,FALSE)=FALSE"""
+        )
+    return areas
 
 
 def _apply_admission_cancellation_receipt_trash_migration(con):

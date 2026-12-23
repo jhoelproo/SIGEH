@@ -1274,6 +1274,7 @@ from database_schema import (  # noqa: E402
     _apply_admission_hybrid_migration,
     _apply_admission_cancellation_receipt_trash_migration,
     _apply_admission_data_lifecycle_migrations,
+    add_admission_history_index,
     db_init,
 )
 
@@ -1924,6 +1925,28 @@ def _repair_patient_directory_sex_once():
         )
 
 
+def _add_admission_history_index():
+    """The history opens faster with it; a failure must not stop the start."""
+    try:
+        with db_connect() as con:
+            areas = add_admission_history_index(con)
+    except Exception as exc:
+        write_main_app_log(
+            "ADMISSION_HISTORY_INDEX_NOT_ADDED",
+            stage="DB_MIGRATION_CHECK",
+            success=False,
+            exception=exc,
+        )
+        return
+    if areas:
+        write_main_app_log(
+            "ADMISSION_HISTORY_INDEX_ADDED",
+            stage="DB_MIGRATION_CHECK",
+            success=True,
+            details=",".join(areas),
+        )
+
+
 def _complete_database_schema_preparation(status):
     from client_security import ensure_schema as ensure_client_security_schema
     from diagnosis_recommendation_schema import ensure_schema
@@ -1932,6 +1955,7 @@ def _complete_database_schema_preparation(status):
         ensure_schema(con)
     with db_connect() as con:
         ensure_client_security_schema(con)
+    _add_admission_history_index()
     _repair_patient_directory_sex_once()
     _prepare_pediatric_area()
     return status
