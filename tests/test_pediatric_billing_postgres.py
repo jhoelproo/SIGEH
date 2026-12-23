@@ -133,7 +133,8 @@ def test_pediatrics_bills_its_patients_from_start_to_end(central):
         )
         assert (result["eligible"], result["reason_code"]) == (False, "GENERAL_ATTENTION")
         receipt = app.save_receipt_with_items(
-            None, app.get_next_recibo_number(), "PACIENTE SINTETICO", "2026-12-14",
+            None, app.get_next_recibo_number(), "PACIENTE SINTETICO",
+            area.now().strftime("%Y-%m-%d"),
             "FIEBRE", "FUTURO", 0.0, 150.0, "", "pediatra", 0, app.now_str(), CHARGES,
             authorization_number="123456", admission_attention=claimed.snapshot(),
             admission_session_id=session,
