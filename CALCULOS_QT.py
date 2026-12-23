@@ -5943,6 +5943,9 @@ class AdmissionDatabaseImportTaskManager(QObject):
         worker = self._worker
         if worker is not None:
             worker.wait()
+            # The operation holds this manager. Dropping it only when Qt deletes the
+            # worker could delete the manager, and through it the worker again.
+            worker.operation = None
             worker.deleteLater()
             self._worker = None
 
