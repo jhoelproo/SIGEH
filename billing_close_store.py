@@ -2,11 +2,16 @@
 
 from uuid import UUID
 
-from pediatric_schema import RECEIPT_AREA_SQL
+from pediatric_schema import RECEIPT_AREA_SQL, copy_area_function
 from self_pay_billing import SCHEMA as SELF_PAY_SCHEMA
+from service_area import PEDIATRIC_SCHEMA
 
-# The capture reads the area of each receipt: no closure may run without it.
-SCHEMA = SELF_PAY_SCHEMA + RECEIPT_AREA_SQL + r"""
+CAPTURE_FUNCTION = "sigeh_capture_billing_close"
+# Found only in the capture that versions up to 1.3.29 installed: it reopened
+# every stored closure, complete, once per recent receipt.
+SLOW_CAPTURE_MARK = "prior.dataset->'receipts' @>"
+
+_TABLES = r"""
 CREATE TABLE IF NOT EXISTS billing_reporting_policy(
  singleton SMALLINT PRIMARY KEY CHECK(singleton=1),
  baseline_at TIMESTAMPTZ NOT NULL DEFAULT '2026-09-23T00:00:00-04:00',
@@ -18,7 +23,9 @@ CREATE TABLE IF NOT EXISTS billing_close_snapshots(
  closed_at TIMESTAMPTZ NOT NULL, schema_version INTEGER NOT NULL DEFAULT 3,
  dataset JSONB NOT NULL, PRIMARY KEY(source_id,turn_id));
 ALTER TABLE billing_close_snapshots ENABLE ROW LEVEL SECURITY;
+"""
 
+CAPTURE_SQL = r"""
 CREATE OR REPLACE FUNCTION sigeh_capture_billing_close() RETURNS trigger
 LANGUAGE plpgsql SET search_path=public,pg_temp SET timezone='America/Santo_Domingo'
 AS $function$
@@ -60,7 +67,16 @@ BEGIN
     AND i.ended_at<=start_at
   ORDER BY i.ended_at DESC,i.started_at DESC LIMIT 1;
 
- WITH admissions AS MATERIALIZED (
+ WITH closed_receipts AS MATERIALIZED (
+   -- Last closure that holds each receipt a carry could still pick up. Every
+   -- snapshot is several MB: each one is opened once, never once per receipt.
+   SELECT (receipt->>'id')::BIGINT AS id,MAX(prior.closed_at) AS closed_at
+   FROM billing_close_snapshots prior
+   CROSS JOIN LATERAL jsonb_array_elements(prior.dataset->'receipts') receipt
+   WHERE prior.source_id=source
+     AND prior.closed_at>GREATEST(enabled,baseline,start_at-INTERVAL '72 hours')
+   GROUP BY 1
+ ), admissions AS MATERIALIZED (
    SELECT p.global_attention_id::TEXT AS id,p.turn_id,
           p.created_at_effective_utc AS created_at,p.canonical_ars AS ars,
           (COALESCE(p.is_deleted,FALSE)
@@ -92,14 +108,19 @@ BEGIN
                        ('SIN SEGURO','SENASA SUBSIDIADO','BANCO CENTRAL','YUNEN'))) AS attention_excluded
    FROM recibos r
    LEFT JOIN receipt_self_pay sp ON sp.receipt_id=r.id
+   LEFT JOIN closed_receipts ON closed_receipts.id=r.id
    LEFT JOIN LATERAL (
      SELECT p.global_attention_id,p.is_deleted,p.source_status,p.service_type,
             p.coverage_status,p.canonical_ars
      FROM admission_attention_projection p
-     WHERE (r.admission_global_attention_id IS NOT NULL
-            AND p.global_attention_id=r.admission_global_attention_id)
-        OR (r.admission_global_attention_id IS NULL AND p.attention_id=r.admission_atencion_id
-            AND p.source_instance_id=COALESCE(r.admission_source_instance_id,'LEGACY'))
+     WHERE p.global_attention_id=r.admission_global_attention_id
+     UNION ALL
+     SELECT p.global_attention_id,p.is_deleted,p.source_status,p.service_type,
+            p.coverage_status,p.canonical_ars
+     FROM admission_attention_projection p
+     WHERE r.admission_global_attention_id IS NULL
+       AND p.attention_id=r.admission_atencion_id
+       AND p.source_instance_id=COALESCE(r.admission_source_instance_id,'LEGACY')
      LIMIT 1
    ) linked ON TRUE
    CROSS JOIN LATERAL (
@@ -111,11 +132,7 @@ BEGIN
    CROSS JOIN LATERAL (
      SELECT (stamp.at<start_at
              AND stamp.at>=GREATEST(enabled,baseline,start_at-INTERVAL '72 hours')
-             AND NOT EXISTS(
-               SELECT 1 FROM billing_close_snapshots prior
-                WHERE prior.source_id=source AND prior.closed_at>stamp.at
-                  AND prior.dataset->'receipts' @> jsonb_build_array(
-                        jsonb_build_object('id',r.id)))) AS carried_over
+             AND NOT COALESCE(closed_receipts.closed_at>stamp.at,FALSE)) AS carried_over
    ) carry
    WHERE r.is_deleted=0
      AND r.area<>'PEDIATRIA' -- pediatric_schema replaces this line in its copy.
@@ -141,6 +158,9 @@ BEGIN
  RETURN NEW;
 END;
 $function$;
+"""
+
+_TRIGGERS = r"""
 REVOKE ALL ON FUNCTION sigeh_capture_billing_close() FROM PUBLIC;
 DROP TRIGGER IF EXISTS sigeh_capture_billing_close ON admission_operational_audit;
 CREATE TRIGGER sigeh_capture_billing_close AFTER INSERT OR UPDATE
@@ -157,8 +177,41 @@ CREATE TRIGGER sigeh_keep_billing_close_immutable BEFORE UPDATE OR DELETE
 """
 
 
+# The capture reads the area of each receipt: no closure may run without it.
+SCHEMA = SELF_PAY_SCHEMA + RECEIPT_AREA_SQL + _TABLES + CAPTURE_SQL + _TRIGGERS
+
+
 def install_close_snapshot_schema(connection):
     connection.executescript(SCHEMA)
+
+
+def _areas_with_slow_capture(connection):
+    rows = connection.execute(
+        """SELECT n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+           WHERE p.proname=%s AND n.nspname=ANY(%s) AND position(%s IN p.prosrc)>0""",
+        (CAPTURE_FUNCTION, ["public", PEDIATRIC_SCHEMA], SLOW_CAPTURE_MARK),
+    ).fetchall()
+    return {row[0] for row in rows}
+
+
+def replace_slow_capture(connection):
+    """Bring the capture of an existing server up to date; True when it changed.
+
+    Looks for the old text instead of comparing with this version's, so a
+    station never undoes what a later version installed. Replacing a function
+    locks no table: stations at work keep registering and billing.
+    """
+    if not _areas_with_slow_capture(connection):
+        return False
+    connection.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", ("sigeh-pediatric-schema",)
+    )
+    areas = _areas_with_slow_capture(connection)
+    if "public" in areas:
+        connection.executescript(CAPTURE_SQL)
+    if PEDIATRIC_SCHEMA in areas:
+        copy_area_function(connection, CAPTURE_FUNCTION)
+    return bool(areas)
 
 
 def load_close_snapshot(connection, source, turn, *, closed_at=None):

@@ -1934,7 +1934,29 @@ def _complete_database_schema_preparation(status):
         ensure_client_security_schema(con)
     _repair_patient_directory_sex_once()
     _prepare_pediatric_area()
+    _replace_slow_close_capture()
     return status
+
+
+def _replace_slow_close_capture():
+    """Shift changes took longer with every stored closure; never blocks startup."""
+    from billing_close_store import replace_slow_capture
+
+    try:
+        with db_connect() as con:
+            replaced = replace_slow_capture(con)
+    except Exception as exc:
+        write_main_app_log(
+            "CLOSE_CAPTURE_NOT_REPLACED",
+            stage="DB_MIGRATION_CHECK",
+            success=False,
+            exception=exc,
+        )
+        return
+    if replaced:
+        write_main_app_log(
+            "CLOSE_CAPTURE_REPLACED", stage="DB_MIGRATION_CHECK", success=True
+        )
 
 
 def _prepare_pediatric_area():
