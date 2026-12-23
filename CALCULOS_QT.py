@@ -15541,12 +15541,24 @@ def import_word_to_universal_catalog(parsed: dict):
     for cat in UNIVERSAL_CATEGORIES:
         for existing_name in get_universal(cat).keys():
             existing_maps[cat].setdefault(catalog_identity_key(existing_name), []).append(existing_name)
+    renamed = []
     with db_connect() as con:
         for cat in UNIVERSAL_CATEGORIES:
             for name, price in parsed[cat]:
                 display_name = normalize_catalog_name(name)
                 key = catalog_identity_key(display_name)
                 previous_names = list(existing_maps[cat].get(key, []))
+                if previous_names and display_name not in previous_names:
+                    # The same row takes the new spelling and keeps its linked materials.
+                    # An inactive row may already have that name: they trade places.
+                    old_name = previous_names[0]
+                    for before, after in ((old_name, ""), (display_name, old_name), ("", display_name)):
+                        con.execute(
+                            "UPDATE universal_items SET nombre=%s WHERE categoria=%s AND nombre=%s",
+                            (after, cat, before),
+                        )
+                    renamed.append((cat, old_name, cat, display_name))
+                    previous_names[0] = display_name
                 for previous_name in previous_names:
                     if previous_name != display_name:
                         con.execute(
@@ -15562,6 +15574,8 @@ def import_word_to_universal_catalog(parsed: dict):
                 else:
                     summary[cat]["inserted"] += 1
                 existing_maps[cat][key] = [display_name]
+    for names in renamed:
+        rename_catalog_favorites(*names)
     return summary
 
 def import_word_to_ars_catalog(parsed: dict, ars_name: str):

@@ -3,10 +3,13 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+from docx import Document
 import pytest
 
+from billing_item_rule_store import load_material_rules
 import CALCULOS_QT as app
 from tests.test_billing_consistency_postgres import server as server
+from tests.test_pediatric_area_postgres import central as central
 from tests.test_receipt_optional_uuid_postgres import receipts as receipts
 from tests.test_word_catalog_import import PRICES
 
@@ -34,6 +37,49 @@ def test_synthetic_document_persists_and_reimport_keeps_identifiers(receipts):
         "Materiales": {"updated": 2, "inserted": 0},
     }
     assert catalog_rows() == before
+
+
+@pytest.mark.parametrize("retired_row_with_the_new_name", [False, True])
+def test_a_new_spelling_keeps_the_linked_materials_and_favorites(
+    central, tmp_path, retired_row_with_the_new_name
+):
+    admin = {"username": "admin.qa", "role": app.ROLE_ADMIN, "is_active": 1}
+    with central() as con:
+        con.execute("TRUNCATE users,universal_items,user_catalog_favorites CASCADE")
+        con.execute(
+            """INSERT INTO users(full_name,username,role,password_hash,password_salt,
+                 security_question,security_answer_hash,security_answer_salt,is_active,created_at)
+               VALUES('ADMIN','admin.qa',%s,'','','','','',1,'')""",
+            (app.ROLE_ADMIN,),
+        )
+    app.upsert_universal("Medicamentos", "Dipirona amp", 10)
+    app.upsert_universal("Materiales", "Cateter qa", 5)
+    ids = {name: identity for (_category, name), (identity, _price) in catalog_rows().items()}
+    app.save_medication_material_links(ids["Dipirona amp"], {ids["Cateter qa"]: 2}, admin)
+    app.set_user_catalog_favorite("admin.qa", "Medicamentos", "Dipirona amp", True)
+    if retired_row_with_the_new_name:
+        app.upsert_universal("Medicamentos", "DIPIRONA AMP", 1)
+        app.delete_universal("Medicamentos", "DIPIRONA AMP")
+    document = Document()
+    for line in ("MEDICAMENTOS", "DIPIRONA AMP $12.00", "MATERIALES", "CATETER QA $6.00"):
+        document.add_paragraph(line)
+    document.save(tmp_path / "precios.docx")
+
+    _target, summary = app.import_word_catalog(
+        str(tmp_path / "precios.docx"), "Medicamentos", ""
+    )
+
+    assert [counts["updated"] for counts in summary.values()] == [1, 1]
+    assert app.get_universal("Medicamentos") == {"DIPIRONA AMP": 12}
+    assert app.get_universal("Materiales") == {"CATÉTER QA": 6}
+    with central() as con:
+        links = load_material_rules(con)["links"]
+    assert links == {
+        "DIPIRONA AMP": [
+            {"id": ids["Cateter qa"], "name": "CATÉTER QA", "units": 2, "active": True}
+        ]
+    }
+    assert app.list_user_catalog_favorites("admin.qa") == {("Medicamentos", "DIPIRONA AMP")}
 
 
 def test_services_saved_with_a_damaged_name_are_updated_not_repeated(receipts):
