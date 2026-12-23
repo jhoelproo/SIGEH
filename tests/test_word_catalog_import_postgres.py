@@ -36,6 +36,30 @@ def test_synthetic_document_persists_and_reimport_keeps_identifiers(receipts):
     assert catalog_rows() == before
 
 
+def test_services_saved_with_a_damaged_name_are_updated_not_repeated(receipts):
+    def services():
+        return app.get_ars_items("Laboratorios", "FUTURO")
+
+    def save(*items):
+        parsed = {category: [] for category in app.ARS_CATEGORIES}
+        parsed["Laboratorios"] = list(items)
+        return app.import_word_to_ars_catalog(parsed, "FUTURO")["Laboratorios"]
+
+    app.upsert_ars_item("Laboratorios", "FUTURO", "• UREA QA", 100)
+    app.upsert_ars_item("Laboratorios", "FUTURO", "HECES QA RD", 80)
+    app.upsert_ars_item("Laboratorios", "FUTURO", "- GLICEMIA QA", 90)
+    app.upsert_ars_item("Laboratorios", "FUTURO", "Glicemia QA", 90)
+    before = services()
+    document = ("UREA QA", 250), ("HECES QA", 95), ("GLICEMIA QA", 120)
+    assert save(*document) == {"updated": 3, "inserted": 0}
+    assert services() == {
+        **before,
+        "• UREA QA": 250,
+        "HECES QA RD": 95,
+        "Glicemia QA": 120,
+    }
+
+
 def test_import_rolls_back_if_a_later_item_fails(receipts, monkeypatch):
     original_connect = app.db_connect
     before = catalog_rows()
@@ -57,5 +81,5 @@ def test_import_rolls_back_if_a_later_item_fails(receipts, monkeypatch):
     with monkeypatch.context() as context:
         context.setattr(app, "db_connect", fail_later_item)
         with pytest.raises(RuntimeError, match="Synthetic interrupted import"):
-            app.import_word_to_universal_catalog(str(PRICES))
+            app.import_word_catalog(str(PRICES), "Medicamentos", "")
     assert catalog_rows() == before

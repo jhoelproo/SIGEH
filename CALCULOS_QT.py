@@ -48,6 +48,13 @@ from admission_billing_consistency import (
 )
 from billing_inheritance_scope import inherited_attention_sql
 from query_snapshot_cache import QuerySnapshotCache
+from word_catalog import (
+    catalog_identity_key,
+    normalize_catalog_name,
+    read_word_catalog,
+    service_identity_key,
+)
+from word_catalog_dialog import review_word_catalog
 from database_capacity import (
     DEFAULT_DATABASE_LIMIT_BYTES,
     DatabaseCapacityAnalyzer,
@@ -11545,27 +11552,6 @@ def _parse_price(text: str):
     if not nums: return None
     return _to_float(nums[-1])
 
-def _norm_cat(txt: str):
-    if not txt: return None
-    t = txt.strip().casefold()
-    if 'medic' in t: return 'Medicamentos'
-    if 'mater' in t: return 'Materiales'
-    return None
-
-def _norm_ars_cat(txt: str):
-    if not txt: return None
-    t = txt.strip().casefold()
-    t = t.replace('á', 'a').replace('é', 'e').replace('í', 'i').replace('ó', 'o').replace('ú', 'u')
-    if 'laborat' in t: return 'Laboratorios'
-    if 'imagen' in t: return 'Imágenes'
-    if 'proced' in t: return 'Procedimientos'
-    if 'honorario' in t: return 'Honorarios'
-    return None
-
-def apply_price_rule(category: str, base_price: float) -> float:
-    return round(float(base_price), 2)
-
-
 MEDICATION_MARKUP_SETTING_KEY = "medication_markup_percent"
 DEFAULT_MEDICATION_MARKUP_PERCENT = 35.0
 _medication_markup_lock = threading.RLock()
@@ -12415,138 +12401,6 @@ class ComparisonPdfDialog(QDialog):
         return self._pdf_view
 
 
-def _clean_name(s: str):
-    s = (s or '').strip()
-    if '$' in s: s = s.rsplit('$', 1)[0]
-    s = re.sub(r'[\s\-\–\—\|\:]+$', '', s).strip()
-    s = re.sub(r'\s+', ' ', s)
-    return s
-
-
-CATALOG_SPELLING_CORRECTIONS = {
-    "ACIDO": "ÁCIDO",
-    "ACETILISTEINA": "ACETILCISTEÍNA",
-    "ACETLCISTEINA": "ACETILCISTEÍNA",
-    "AMITROTILINA": "AMITRIPTILINA",
-    "AMOXICIINA": "AMOXICILINA",
-    "CALVULAMICO": "CLAVULÁNICO",
-    "CANULA": "CÁNULA",
-    "CATETER": "CATÉTER",
-    "CARVELIDOL": "CARVEDILOL",
-    "CEFEPINE": "CEFEPIMA",
-    "CEFTRIAZONA": "CEFTRIAXONA",
-    "CIPROFLAXACINA": "CIPROFLOXACINA",
-    "DEXAMETOZONA": "DEXAMETASONA",
-    "DIAZEPAN": "DIAZEPAM",
-    "DICLOXOCILINA": "DICLOXACILINA",
-    "EPINEFINA": "EPINEFRINA",
-    "ESTERIL": "ESTÉRIL",
-    "ERITROPROYECTINA": "ERITROPOYETINA",
-    "FENTANYLO": "FENTANILO",
-    "GANMAGLOBULINA": "GAMMAGLOBULINA",
-    "IBERSARTAN": "IRBESARTÁN",
-    "IBUPREFENO": "IBUPROFENO",
-    "IMIPENEN": "IMIPENEM",
-    "KETEROLACO": "KETOROLACO",
-    "LEVETITACETAM": "LEVETIRACETAM",
-    "MEROPENEN": "MEROPENEM",
-    "MIDAZOLAN": "MIDAZOLAM",
-    "OMEPREZOL": "OMEPRAZOL",
-    "OXIGENO": "OXÍGENO",
-    "PEDIATRICO": "PEDIÁTRICO",
-    "QUIROFANO": "QUIRÓFANO",
-    "RISPERIDENA": "RISPERIDONA",
-    "SOLUCION DESTROSA": "SOLUCIÓN DEXTROSA",
-    "SOLUCION": "SOLUCIÓN",
-    "SULFATO DE MAGENSIO": "SULFATO DE MAGNESIO",
-    "SURFARCTANTE": "SURFACTANTE",
-    "SEVOFLUXANO": "SEVOFLURANO",
-    "TRIMETROPIN": "TRIMETOPRIM",
-    "VIAS": "VÍAS",
-}
-
-
-def normalize_catalog_name(raw_name: str) -> str:
-    """Normaliza nombres importados sin alterar dosis, tamaños ni marcas."""
-    name = str(raw_name or "").strip().upper()
-    name = re.sub(r"^[\s•·●▪◦*\-–—]+", "", name)
-    name = name.replace("“", '"').replace("”", '"').replace("''", '""')
-    name = re.sub(r"\s+", " ", name)
-    name = re.sub(r"\(\s+", "(", name)
-    name = re.sub(r"\s+\)", ")", name)
-    name = re.sub(r"\s*/\s*", "/", name)
-    for incorrect, correct in CATALOG_SPELLING_CORRECTIONS.items():
-        name = re.sub(rf"\b{re.escape(incorrect)}\b", correct, name)
-    return name.strip(" -–—,.;")
-
-
-def catalog_identity_key(raw_name: str) -> str:
-    """Compara ítems ignorando viñetas, acentos y espacios de formato."""
-    normalized = remove_accents(normalize_catalog_name(raw_name)).casefold()
-    return re.sub(r"[^a-z0-9]+", "", normalized)
-
-
-def _ditto_base(previous_name: str) -> str:
-    """Obtiene el nombre base para líneas Word que usan comillas de repetición."""
-    base = normalize_catalog_name(previous_name)
-    base = re.sub(r"\s+(?:#\s*)?\d+(?:[.,]\d+)?\s*$", "", base)
-    return base.strip()
-
-
-def _parse_word_price_token(token: str):
-    """Interpreta separadores dominicanos sin confundir 3.400 con 3.40."""
-    value = str(token or "").strip().replace(" ", "")
-    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", value):
-        value = value.replace(".", "")
-    return _parse_price(value)
-
-
-def parse_universal_catalog_line(raw_text: str, previous_name: str = "") -> list[tuple[str, float]]:
-    """Convierte una línea Word en uno o varios ítems independientes."""
-    text = str(raw_text or "").strip()
-    if not text:
-        return []
-    text = text.replace("RD$", "$")
-    ditto = bool(re.match(r'^\s*(?:""|″|〃)', text))
-    if ditto:
-        text = re.sub(r'^\s*(?:""|″|〃)\s*', f"{_ditto_base(previous_name)} ", text, count=1)
-
-    prices = list(re.finditer(r"\$\s*([0-9][0-9.,]*)", text))
-    if not prices:
-        return []
-
-    upper = remove_accents(text).upper()
-    is_multi_sonda = "SONDA" in upper and "VIA" in upper and len(prices) > 1
-    if is_multi_sonda:
-        first_prefix = text[:prices[0].start()]
-        base_match = re.match(r"^(.*?\b(?:2|3)\s*V[IÍ]AS?)\b(.*)$", first_prefix, re.I)
-        base = normalize_catalog_name(base_match.group(1) if base_match else first_prefix)
-        variants = []
-        prior_end = len(base_match.group(1)) if base_match else 0
-        for index, match in enumerate(prices):
-            segment_start = prior_end if index == 0 else prices[index - 1].end()
-            variant_text = text[segment_start:match.start()]
-            size = re.findall(r"#?\s*(\d+(?:[.,]\d+)?)", variant_text)
-            if not size:
-                continue
-            price = _parse_word_price_token(match.group(1))
-            if price is not None:
-                variants.append((f"{base} (#{size[-1]})", float(price)))
-        return variants
-
-    # Explicaciones como "equivale a $ 2.60" no son el precio del ítem;
-    # el precio final de la línea es el que se importa.
-    match = prices[-1]
-    price = _parse_word_price_token(match.group(1))
-    if price is None:
-        return []
-    before = text[:match.start()].strip()
-    after = text[match.end():].strip(" ,;.-")
-    if after:
-        before = f"{before} {after}"
-    name = normalize_catalog_name(_clean_name(before))
-    return [(name, float(price))] if name else []
-
 def open_file_path(path: str) -> bool:
     try:
         if sys.platform.startswith("win"): os.startfile(path)
@@ -12564,12 +12418,6 @@ def stable_storage_path(folder: str, stored_path_or_filename: str) -> str:
     if not filename:
         return ""
     return os.path.join(folder, filename)
-
-_MONTHS_ES = r"(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)"
-_MONTH_LINE_RE = re.compile(rf"^\s*\(?\s*{_MONTHS_ES}\s*\)?(?:\s*(?:de)?\s*\d{{4}})?\s*$", re.IGNORECASE)
-
-def _looks_like_month_or_month_year(txt: str) -> bool:
-    return bool(txt and _MONTH_LINE_RE.match(txt.strip()))
 
 def user_can_manage_catalog(user: dict) -> bool:
     return bool(user) and user.get("role") in (
@@ -15634,41 +15482,6 @@ def safe_generate_pending_reports(username: str):
         print(f"Error generando reporte pendiente: {e}")
     return generated, errors
 
-def _word_catalog_texts(doc):
-    texts = [paragraph.text for paragraph in doc.paragraphs]
-    texts.extend(
-        cell.text for table in doc.tables for row in table.rows for cell in row.cells
-    )
-    return texts
-
-
-def _word_catalog_target(path: str, preferred_category: str) -> str:
-    if Document is None:
-        raise RuntimeError("Falta dependencia python-docx")
-    doc = Document(path)
-    categories = UNIVERSAL_CATEGORIES + ARS_CATEGORIES
-    for text in _word_catalog_texts(doc):
-        heading = remove_accents(text).strip().casefold().rstrip(":")
-        heading = re.sub(
-            r"^(?:precios?|listado|lista|catalogo)\s+(?:de\s+)?", "", heading
-        )
-        for category in categories:
-            if heading == remove_accents(category).casefold():
-                return "universal" if category in UNIVERSAL_CATEGORIES else "ars"
-    return "universal" if preferred_category in UNIVERSAL_CATEGORIES else "ars"
-
-
-def import_word_catalog(path: str, preferred_category: str, ars_name: str):
-    target = _word_catalog_target(path, preferred_category)
-    if target == "universal":
-        return target, import_word_to_universal_catalog(path)
-    if not ars_name:
-        raise ValueError(
-            "Selecciona una ARS para importar los servicios del documento."
-        )
-    return target, import_word_to_ars_catalog(path, ars_name)
-
-
 def word_catalog_import_message(target: str, summary: dict, ars_name: str) -> str:
     if target == "universal":
         return (
@@ -15685,17 +15498,44 @@ def word_catalog_import_message(target: str, summary: dict, ars_name: str) -> st
     return "\n".join(rows)
 
 
-def _require_word_catalog_items(parsed, message: str):
-    if not any(parsed.values()):
-        raise ValueError(message)
+def import_word_catalog(path: str, preferred_category: str, ars_name: str, review=None):
+    """Save a Word price list in the catalog that its headings name.
+
+    ``review`` receives a document with lines in doubt and returns the items to
+    save. Without it only the clear ones are saved. ``None``: nothing was saved.
+    """
+    if Document is None:
+        raise RuntimeError("Falta dependencia python-docx")
+    catalog = read_word_catalog(Document(path), preferred_category)
+    if catalog.target == "ars" and not ars_name:
+        raise ValueError(
+            "Selecciona una ARS para importar los servicios del documento."
+        )
+    if not catalog.items:
+        message = (
+            "No se encontraron medicamentos o materiales con precios válidos en el archivo Word."
+            if catalog.target == "universal"
+            else "No se detectaron encabezados válidos de servicios ARS en el archivo Word."
+        )
+        lines = [f"• {line}: {reason}." for line, reason in catalog.left_out[:6]]
+        raise ValueError("\n".join([message, *lines]))
+    items = [item for item in catalog.items if not item.doubt]
+    if review is not None and (catalog.left_out or len(items) < len(catalog.items)):
+        items = review(catalog)
+    if not items:
+        return None
+    parsed = {
+        category: [(item.name, item.price) for item in items if item.category == category]
+        for category in (
+            UNIVERSAL_CATEGORIES if catalog.target == "universal" else ARS_CATEGORIES
+        )
+    }
+    if catalog.target == "universal":
+        return catalog.target, import_word_to_universal_catalog(parsed)
+    return catalog.target, import_word_to_ars_catalog(parsed, ars_name)
 
 
-def import_word_to_universal_catalog(path: str):
-    parsed = parse_word_for_universal_categories(path)
-    _require_word_catalog_items(
-        parsed,
-        "No se encontraron medicamentos o materiales con precios válidos en el archivo Word.",
-    )
+def import_word_to_universal_catalog(parsed: dict):
     summary = {cat: {"updated": 0, "inserted": 0} for cat in UNIVERSAL_CATEGORIES}
     existing_maps = {cat: {} for cat in UNIVERSAL_CATEGORIES}
     for cat in UNIVERSAL_CATEGORIES:
@@ -15724,21 +15564,22 @@ def import_word_to_universal_catalog(path: str):
                 existing_maps[cat][key] = [display_name]
     return summary
 
-def import_word_to_ars_catalog(path: str, ars_name: str):
-    if not ars_name: raise ValueError("Debes seleccionar una ARS.")
+def import_word_to_ars_catalog(parsed: dict, ars_name: str):
     ars_name = require_medication_ars(ars_name)
-    parsed = parse_word_for_ars_categories(path)
-    _require_word_catalog_items(
-        parsed,
-        "No se detectaron encabezados válidos de servicios ARS en el archivo Word.",
-    )
     summary = {cat: {"updated": 0, "inserted": 0} for cat in ARS_CATEGORIES}
-    existing_maps = {cat: {name.strip().casefold(): name for name in get_ars_items(cat, ars_name).keys()} for cat in ARS_CATEGORIES}
+    existing_maps = {}
+    for cat in ARS_CATEGORIES:
+        names = existing_maps[cat] = {}
+        for existing_name in get_ars_items(cat, ars_name):
+            key = service_identity_key(existing_name)
+            # Up to 1.3.29 bullets and "RD" stayed in the name; a clean one goes first.
+            if key not in names or key == existing_name.strip().casefold():
+                names[key] = existing_name
     _ensure_ars(ars_name)
     with db_connect() as con:
         for cat in ARS_CATEGORIES:
             for name, price in parsed[cat]:
-                key = name.casefold()
+                key = service_identity_key(name)
                 display_name = existing_maps[cat].get(key, name)
                 con.execute(
                     """
@@ -15753,87 +15594,6 @@ def import_word_to_ars_catalog(path: str, ars_name: str):
                     summary[cat]["inserted"] += 1
                     existing_maps[cat][key] = display_name
     return summary
-
-def parse_word_for_universal_categories(path: str):
-    if Document is None: raise RuntimeError("Falta dependencia python-docx")
-    doc = Document(path); parsed = {"Medicamentos": [], "Materiales": []}; current_cat = None
-    previous_names = {"Medicamentos": "", "Materiales": ""}
-    def push(cat: str, raw_name: str, raw_price_text: str):
-        if cat not in UNIVERSAL_CATEGORIES: return
-        if _looks_like_month_or_month_year(raw_name): return
-        combined = str(raw_name or "")
-        if "$" not in combined and raw_price_text:
-            combined = f"{combined} ${raw_price_text}"
-        entries = parse_universal_catalog_line(combined, previous_names.get(cat, ""))
-        for name, price in entries:
-            parsed[cat].append((name, apply_price_rule(cat, price)))
-            previous_names[cat] = name
-    for tbl in doc.tables:
-        for row in tbl.rows:
-            cells = [c.text.strip() for c in row.cells]
-            if not any(cells): continue
-            if len(cells) == 1:
-                one = cells[0]; cat = _norm_cat(one)
-                if cat: current_cat = cat; continue
-                if current_cat: push(current_cat, one, one)
-                continue
-            joined_lower = "|".join(cells).casefold()
-            if ("nombre" in joined_lower and "precio" in joined_lower) or ("item" in joined_lower and "precio" in joined_lower): continue
-            cat = _norm_cat(cells[0]) or current_cat or _norm_cat(" ".join(cells)) or "Medicamentos"
-            name = cells[1] if _norm_cat(cells[0]) and len(cells) >= 2 else cells[0]
-            push(cat, name, cells[-1])
-    for para in doc.paragraphs:
-        txt = (para.text or "").strip()
-        if not txt or _looks_like_month_or_month_year(txt): continue
-        maybe_cat = _norm_cat(txt)
-        if maybe_cat: current_cat = maybe_cat; continue
-        m = re.match(r'^\s*(?P<cat>Medicamentos?|Materiales?)\s*[:\\-|]\s*(?P<name>.+?)\s*[:\\-|]\s*(?P<price>.+?)\s*$', txt, re.I)
-        if m: push(_norm_cat(m.group('cat')), m.group('name').strip(), m.group('price')); continue
-        if '$' in txt and current_cat: push(current_cat, txt, txt)
-    dedup = {"Medicamentos": {}, "Materiales": {}}
-    for cat in parsed:
-        # Si el Word repite un ítem, conserva únicamente la última aparición.
-        for name, price in parsed[cat]: dedup[cat][catalog_identity_key(name)] = (name, price)
-    return {cat: list(dedup[cat].values()) for cat in dedup}
-
-def parse_word_for_ars_categories(path: str):
-    if Document is None: raise RuntimeError("Falta dependencia python-docx")
-    doc = Document(path); parsed = {cat: [] for cat in ARS_CATEGORIES}; current_cat = None
-    def push(cat: str, raw_name: str, raw_price_text: str):
-        if cat not in ARS_CATEGORIES: return
-        if _looks_like_month_or_month_year(raw_name): return
-        name = _clean_name(raw_name)
-        if not name: return
-        price = _parse_price(raw_price_text)
-        if price is None: return
-        parsed[cat].append((name, apply_price_rule(cat, price)))
-    for tbl in doc.tables:
-        for row in tbl.rows:
-            cells = [c.text.strip() for c in row.cells]
-            if not any(cells): continue
-            if len(cells) == 1:
-                one = cells[0]; cat = _norm_ars_cat(one)
-                if cat: current_cat = cat; continue
-                if current_cat: push(current_cat, one, one)
-                continue
-            joined_lower = "|".join(cells).casefold()
-            if ("nombre" in joined_lower and "precio" in joined_lower) or ("item" in joined_lower and "precio" in joined_lower): continue
-            cat = _norm_ars_cat(cells[0]) or current_cat or _norm_ars_cat(" ".join(cells))
-            if not cat: continue
-            name = cells[1] if _norm_ars_cat(cells[0]) and len(cells) >= 2 else cells[0]
-            push(cat, name, cells[-1])
-    for para in doc.paragraphs:
-        txt = (para.text or "").strip()
-        if not txt or _looks_like_month_or_month_year(txt): continue
-        maybe_cat = _norm_ars_cat(txt)
-        if maybe_cat: current_cat = maybe_cat; continue
-        m = re.match(r'^\s*(?P<cat>Laboratorios?|Imagenes?|Imágenes?|Procedimientos?|Honorarios?)\s*[:\\-|]\s*(?P<name>.+?)\s*[:\\-|]\s*(?P<price>.+?)\s*$', txt, re.I)
-        if m: push(_norm_ars_cat(m.group('cat')), m.group('name').strip(), m.group('price')); continue
-        if ('$' in txt or re.search(r'\d', txt)) and current_cat: push(current_cat, txt, txt)
-    dedup = {cat: {} for cat in ARS_CATEGORIES}
-    for cat in parsed:
-        for name, price in parsed[cat]: dedup[cat][name.casefold()] = (name, price)
-    return {cat: list(dedup[cat].values()) for cat in dedup}
 
 class QInputDialogWithText(QDialog):
     @staticmethod
@@ -24326,7 +24086,13 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Seleccionar archivo Word", "", "Word (*.docx)")
         if not path: return
         try:
-            target, summary = import_word_catalog(path, current_cat, self.current_ars)
+            imported = import_word_catalog(
+                path, current_cat, self.current_ars,
+                review=lambda catalog: review_word_catalog(self, catalog),
+            )
+            if imported is None:
+                return
+            target, summary = imported
             if target == "universal":
                 self.universal["Medicamentos"] = get_universal("Medicamentos")
                 self.universal["Materiales"] = get_universal("Materiales")

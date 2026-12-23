@@ -1820,7 +1820,13 @@ class ARSManagerDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, "Seleccionar archivo Word", "", "Word (*.docx)")
         if not path: return
         try:
-            target, summary = app.import_word_catalog(path, "Laboratorios", ars_name)
+            imported = app.import_word_catalog(
+                path, "Laboratorios", ars_name,
+                review=lambda catalog: app.review_word_catalog(self, catalog),
+            )
+            if imported is None:
+                return
+            target, summary = imported
             is_universal = target == "universal"
             if is_universal:
                 self.universal_catalog_changed = True
