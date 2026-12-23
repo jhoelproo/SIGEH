@@ -1,6 +1,7 @@
 """The index that lets the Admission history open without sorting every attention."""
 
 from concurrent.futures import ThreadPoolExecutor
+import re
 
 import pytest
 
@@ -98,11 +99,12 @@ def attentions(con):
         )
 
 
-def history(role):
+def history(role, **filters):
     pages, cursor = [], None
     while cursor or not pages:
         page = app.list_admission_history(
-            current_user={"username": "u", "role": role}, limit=100, cursor=cursor
+            current_user={"username": "u", "role": role}, limit=100, cursor=cursor,
+            **filters,
         )
         pages.append(page["rows"])
         cursor = page["next_cursor"]
@@ -150,3 +152,34 @@ def test_the_history_is_the_same_and_reads_only_the_newest(
             assert rows_read(con, *asked[1]) < 300
     listed = [row["attention_id"] for page in before for row in page]
     assert len(listed) == len(set(listed)) > (2700 if role == app.ROLE_ADMIN else 300)
+
+
+NAMES = ("MAPFRE/PALIC", "Mapfre - Palic", "FUTURO", "SENASA CONTRIBUTIVO", "", "--", None)
+TYPED = ("mapfre palic", "Futuro", "Fut", "senasa  contributivo", "--", "NINGUNA")
+
+
+@pytest.mark.parametrize("scope", [service_area.GENERAL, service_area.PEDIATRICS])
+def test_the_insurer_filter_still_ignores_case_and_symbols(central, scope):
+    with central() as con:
+        attentions(con)
+        for schema in BOTH:
+            con.execute(
+                f"UPDATE {schema}.admission_attention_projection"
+                " SET canonical_ars=(%s::TEXT[])[1+attention_id%%7]",
+                (list(NAMES),),
+            )
+
+    def listed(**filters):
+        return [row for page in history(app.ROLE_ADMIN, **filters) for row in page]
+
+    with service_area.area_scope(scope):
+        rows = listed()
+        assert {row["canonical_ars"] for row in rows} == set(NAMES)
+        for typed in TYPED:
+            key = app.medication_ars_key(typed)
+            expected = [
+                row for row in rows
+                if re.sub("[^A-Za-z0-9]+", "", row["canonical_ars"] or "").upper() == key
+            ]
+            assert listed(ars=typed) == expected, typed
+            assert bool(expected) == (typed not in ("Fut", "NINGUNA")), typed

@@ -4714,8 +4714,17 @@ class BillingAdmissionQueryService:
         has_cursor = bool(cursor_data and (cursor_global or cursor_attention))
 
         rows, _timings = self.central_reader.fetch_all(
-                f"""WITH local_shift AS (
+                f"""WITH RECURSIVE local_shift AS (
                        SELECT %s::TEXT AS source_instance_id,%s::BIGINT AS turn_id
+                   ), ars_names AS (
+                       -- The few distinct names, one step of the index each. The last is NULL.
+                       SELECT MIN(canonical_ars) AS name
+                         FROM admission_attention_projection
+                       UNION ALL
+                       SELECT (SELECT MIN(canonical_ars)
+                                 FROM admission_attention_projection
+                                WHERE canonical_ars>ars_names.name)
+                         FROM ars_names WHERE ars_names.name IS NOT NULL
                    ), current_shift AS (
                        SELECT ls.source_instance_id,
                               os.operational_source_id::TEXT AS operational_source_id,
@@ -4788,9 +4797,11 @@ class BillingAdmissionQueryService:
                      )
                      AND (%s='' OR p.service_date>=%s)
                      AND (%s='' OR p.service_date<=%s)
-                     AND (%s='' OR UPPER(REGEXP_REPLACE(
-                           COALESCE(p.canonical_ars,''),'[^A-Za-z0-9]+','','g'
-                         ))=%s)
+                     AND (%s='' OR COALESCE(p.canonical_ars,'')=ANY(ARRAY(
+                           SELECT COALESCE(name,'') FROM ars_names
+                            WHERE UPPER(REGEXP_REPLACE(
+                                    COALESCE(name,''),'[^A-Za-z0-9]+','','g'
+                                  ))=%s)))
                      AND (%s='TODOS'
                           OR (%s='CON_HOJA' AND p.has_detail_sheet)
                           OR (%s='SIN_HOJA' AND NOT p.has_detail_sheet))
