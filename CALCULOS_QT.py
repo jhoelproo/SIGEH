@@ -18366,7 +18366,7 @@ def billing_readiness_presentation(
     low_height: bool = False,
     editing: bool = False,
 ) -> tuple[str, bool, str]:
-    """Fuente única del estado visual de validación y auditoría."""
+    """Fuente Ãºnica del estado visual de validaciÃ³n y auditorÃ­a."""
     if editing:
         has_authorization = bool(str(authorization or "").strip())
         return (

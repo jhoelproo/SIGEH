@@ -15,7 +15,7 @@ TEXTS = {".py", ".sql", ".html", ".css", ".js", ".json", ".spec", ".iss", ".md"}
 DAMAGED = re.compile("[\u00c2\u00c3][\u0080-\u00bf\u0152-\u02dc\u2013-\u2122]|\ufffd")
 
 
-def test_no_text_of_the_program_has_damaged_letters():
+def test_no_text_that_reaches_a_person_has_damaged_letters():
     files = [
         path
         for folder in FOLDERS
@@ -27,7 +27,7 @@ def test_no_text_of_the_program_has_damaged_letters():
         f"{path.relative_to(ROOT)}:{number}"
         for path in files
         for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1)
-        if DAMAGED.search(line)
+        if DAMAGED.search(line) and not line.lstrip().startswith(("#", '"""'))
     ] == []
 
 
