@@ -15,6 +15,7 @@ from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from openpyxl import load_workbook
 
 from admission_statistical_reports import build_admission_report_dataset
@@ -219,3 +220,35 @@ def test_dialog_sends_the_opened_version_and_keeps_up_with_its_own_saves(v15, tm
     messages.showerror.assert_not_called()
     assert station.versions == [2, 3]
     assert state["server_revision"] == 4
+
+
+@pytest.mark.parametrize(
+    ("problem", "title"),
+    [
+        (PermissionError("La edición requiere una sesión válida."), "Guardar"),
+        (PermissionError(13, "archivo en uso"), "Excel abierto"),
+    ],
+)
+def test_dialog_does_not_blame_excel_for_a_refused_edit(v15, tmp_path, problem, title):
+    database = _database(v15, tmp_path / "clinical.db")
+    database.guardar_atencion(_patient(Sexo="Femenino"), "GENERAL", turno_cfg=_config())
+    patient_id = database.buscar_paciente_para_edicion(CEDULA)["paciente_id"]
+    station = Mock(wraps=database, uses_central_history=False)
+    station.actualizar_datos_paciente_por_identidad.side_effect = problem
+    messages = Mock()
+
+    editor_callback(
+        "guardar_edicion",
+        original_identidad={"valor": f"P:{patient_id}", "paciente_id": patient_id},
+        campos={
+            key: Mock(get=Mock(return_value=value))
+            for key, value in _master_fields(database, Sexo="Masculino").items()
+        },
+        self=Mock(db=station),
+        estado_var=Mock(),
+        messagebox=messages,
+    )()
+
+    shown, text = messages.showwarning.call_args.args
+    assert shown == title
+    assert (text == str(problem)) is (title == "Guardar")

@@ -1,14 +1,34 @@
 """Filesystem integration tests with synthetic workbooks only."""
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
+import ctypes
+import errno
+import os
 from pathlib import Path
+import threading
 from unittest.mock import Mock
 import zipfile
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.worksheet import _writer
 
 import excel_artifact as artifacts
+
+windows_only = pytest.mark.skipif(
+    os.name != "nt", reason="Needs the file locks of Windows"
+)
+SHARE_NOTHING, SHARE_READING = 0, 1
+
+
+def open_in_another_program(path, share):
+    """Return what closes the file, opened with Windows sharing rules."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel32.CreateFileW(str(path), 0x80000000, share, None, 3, 0x80, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value)
+    return lambda: kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 def write_value(target, value):
@@ -67,7 +87,7 @@ def test_failed_publish_preserves_previous_and_cleans_temporary(
     if failure == "write":
         book.save = Mock(side_effect=OSError("disk failure"))
     elif failure == "invalid_zip":
-        book.save = lambda path: Path(path).write_bytes(b"incomplete zip")
+        book.save = lambda stream: stream.write(b"incomplete zip")
     elif failure == "invalid_workbook":
 
         def invalid_workbook(path):
@@ -152,3 +172,83 @@ def test_a_file_kept_open_still_raises_after_the_retries(tmp_path, monkeypatch):
 
     with pytest.raises(PermissionError):
         excel_artifact._replace(tmp_path / "a.tmp", tmp_path / "a.xlsx")
+
+
+@windows_only
+@pytest.mark.parametrize("place", ["sheet", "pending", "destination", "lock"])
+def test_a_brief_windows_lock_does_not_stop_the_save(tmp_path, monkeypatch, place):
+    target = tmp_path / "target.xlsx"
+    write_value(target, "previous")
+    locked = []
+
+    def scan(path):
+        """What an antivirus does with a file that has just been written."""
+        if not locked:
+            locked.append(path)
+            close = open_in_another_program(path, SHARE_NOTHING)
+            threading.Timer(0.25, close).start()
+
+    if place == "sheet":
+        create = _writer.create_temporary_file
+
+        def create_and_scan(suffix=""):
+            path = create(suffix)
+            scan(path)
+            return path
+
+        monkeypatch.setattr(_writer, "create_temporary_file", create_and_scan)
+    elif place == "pending":
+        temporary_xlsx = artifacts._temporary_xlsx
+
+        @contextmanager
+        def scanned_temporary(destination):
+            with temporary_xlsx(destination) as temporary:
+                scan(temporary)
+                yield temporary
+
+        monkeypatch.setattr(artifacts, "_temporary_xlsx", scanned_temporary)
+    else:
+        scan(target if place == "destination" else f"{target}.lock")
+
+    write_value(target, "new")
+
+    assert locked
+    assert read_value(target) == "new"
+    assert not list(tmp_path.glob("*.pending.xlsx"))
+
+
+@windows_only
+def test_a_workbook_open_in_excel_is_still_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "_REPLACE_DELAY", 0)
+    target = tmp_path / "target.xlsx"
+    write_value(target, "previous")
+    close = open_in_another_program(target, SHARE_READING)
+    try:
+        with pytest.raises(PermissionError):
+            write_value(target, "new")
+    finally:
+        close()
+    assert read_value(target) == "previous"
+    assert not list(tmp_path.glob("*.pending.xlsx"))
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [OSError(errno.ENOSPC, "No space left on device"), ValueError("unsupported value")],
+    ids=["disk_full", "bad_value"],
+)
+def test_an_error_halfway_reaches_the_caller_and_leaves_no_temporary(
+    tmp_path, monkeypatch, problem
+):
+    """openpyxl leaves its archive open; Windows then refused to remove the
+    temporary and that PermissionError was announced as "Excel abierto"."""
+    target = tmp_path / "target.xlsx"
+    write_value(target, "previous")
+    monkeypatch.setattr(
+        "openpyxl.writer.excel.write_stylesheet", Mock(side_effect=problem)
+    )
+    with pytest.raises(type(problem)) as caught:
+        write_value(target, "new")
+    assert caught.value is problem
+    assert read_value(target) == "previous"
+    assert not list(tmp_path.glob("*.pending.xlsx"))

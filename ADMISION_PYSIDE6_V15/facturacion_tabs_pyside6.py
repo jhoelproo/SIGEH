@@ -4276,12 +4276,21 @@ def guardar_excel_seguro(wb, ruta_excel=EXCEL_PATH, accion="guardar el Excel", i
                 except Exception:
                     pass
                 raise
+            if excel_canonical_in_use(ruta_excel):
+                titulo = "Excel abierto"
+                motivo = (
+                    "El listado de Excel está abierto.\n\n"
+                    "Cierre el archivo y presione 'Reintentar'."
+                )
+            else:
+                titulo = "Excel"
+                motivo = (
+                    "Windows no permitió guardar el archivo en este momento.\n\n"
+                    "Espere unos segundos y presione 'Reintentar'."
+                )
             try:
                 retry = messagebox.askretrycancel(
-                    "Excel abierto",
-                    "El listado de Excel está abierto.\n\n"
-                    "Cierre el archivo y presione 'Reintentar'.\n\n"
-                    f"Acción pendiente: {accion}."
+                    titulo, f"{motivo}\n\nAcción pendiente: {accion}."
                 )
             except Exception:
                 retry = False
@@ -4723,16 +4732,15 @@ def _read_excel_export_state() -> dict:
 
 
 def _write_excel_export_state(*, revision: str, status: str, patient_count: int) -> None:
+    from excel_artifact import retry_brief_lock
+
     payload = {
         "excel_dataset_revision": str(revision or ""),
         "excel_last_generated_at": datetime.now().isoformat(timespec="seconds"),
         "excel_status": str(status or "ERROR"),
         "patient_count": int(patient_count or 0),
     }
-    temp_path = EXCEL_EXPORT_STATE_PATH + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2)
-    os.replace(temp_path, EXCEL_EXPORT_STATE_PATH)
+    retry_brief_lock(atomic_write_json, EXCEL_EXPORT_STATE_PATH, payload)
 
 
 def excel_canonical_in_use(path: str = EXCEL_PATH) -> bool:
@@ -15753,7 +15761,10 @@ class App:
                     else ""
                 )
                 messagebox.showinfo("Guardado", "Datos actualizados correctamente. No se generó una hoja nueva." + receipt_notice)
-            except PermissionError:
+            except PermissionError as e:
+                if e.errno is None:  # SIGEH refused the change; no file is locked.
+                    messagebox.showwarning("Guardar", str(e))
+                    return
                 messagebox.showwarning(
                     "Excel abierto",
                     "El listado de Excel está abierto.\n\nCierre el archivo y vuelva a intentar guardar."
