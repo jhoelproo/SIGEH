@@ -97,8 +97,8 @@ class PanelDataService:
             params.append(category)
         return " AND ".join(clauses), params, date_expr, definition
 
-    @staticmethod
-    def _summary(con, where, params):
+    @classmethod
+    def _summary(cls, con, where, params):
         row = con.execute(
             f"""SELECT COUNT(*) AS receipt_count,
                        COALESCE(SUM(r.total), 0) AS total_amount,
@@ -107,6 +107,57 @@ class PanelDataService:
                 FROM recibos r WHERE {where}""",
             tuple(params),
         ).fetchone()
+        return cls._totals(row)
+
+    @classmethod
+    def _breakdown(cls, con, where, params, time_expression):
+        """Read the receipts of a scope once and total them overall and by group.
+
+        Returns the rows by grouping: ``()``, ``("period",)``, ``("coverage",)``,
+        ``("ars",)`` and ``("coverage", "ars")``.
+        """
+        rows = con.execute(
+            f"""SELECT scope.period, scope.coverage, scope.ars,
+                       GROUPING(scope.period) AS without_period,
+                       GROUPING(scope.coverage) AS without_coverage,
+                       GROUPING(scope.ars) AS without_ars,
+                       COUNT(*) AS receipt_count,
+                       COALESCE(SUM(scope.total), 0) AS total_amount,
+                       COALESCE(AVG(scope.total), 0) AS average_amount,
+                       COALESCE(SUM(scope.sala), 0) AS room_total
+                FROM (SELECT {time_expression} AS period,
+                             {cls.COVERAGE_EXPR} AS coverage,
+                             COALESCE(NULLIF(r.ars, ''), 'Sin ARS') AS ars,
+                             r.total, r.sala
+                      FROM recibos r WHERE {where}) scope
+                GROUP BY GROUPING SETS (
+                    (), (scope.period), (scope.coverage), (scope.ars),
+                    (scope.coverage, scope.ars))
+                ORDER BY scope.period, scope.coverage,
+                         SUM(scope.total) DESC, COUNT(*) DESC, scope.ars""",
+            tuple(params),
+        ).fetchall()
+        groups = {}
+        for row in rows:
+            key = tuple(
+                name for name in ("period", "coverage", "ars") if not row["without_" + name]
+            )
+            groups.setdefault(key, []).append(row)
+        return groups
+
+    @staticmethod
+    def _labelled(rows, name):
+        return [
+            {
+                "label": str(row[name]),
+                "receipts": int(row["receipt_count"]),
+                "total": float(row["total_amount"]),
+            }
+            for row in rows
+        ]
+
+    @staticmethod
+    def _totals(row):
         return {
             "receipts": int(row["receipt_count"] or 0),
             "total": float(row["total_amount"] or 0),
@@ -169,7 +220,8 @@ class PanelDataService:
         }.get(trend_granularity, f"TO_CHAR({receipt_date_expr}, 'YYYY-MM-DD')")
 
         with self.connection_factory() as con:
-            summary = self._summary(con, receipt_where, receipt_params)
+            current = self._breakdown(con, receipt_where, receipt_params, time_expression)
+            summary = self._totals(current[()][0])
             previous = self._summary(con, previous_where, previous_params) if compare_previous else {}
             consultation_where, consultation_params, _, _ = self._receipt_where(
                 start_date,
@@ -182,48 +234,16 @@ class PanelDataService:
                 analysis_type,
                 "CONSULTA",
             )
-            raw_consultation = con.execute(
-                f"""SELECT COUNT(*) AS receipt_count,
-                           COALESCE(SUM(r.total),0) AS total_amount
-                    FROM recibos r WHERE {consultation_where}""",
-                tuple(consultation_params),
-            ).fetchone()
+            consultation_groups = self._breakdown(
+                con, consultation_where, consultation_params, time_expression
+            )
+            consultation_totals = self._totals(consultation_groups[()][0])
             consultation_summary = {
-                "receipts": int(raw_consultation["receipt_count"] or 0),
-                "total": float(raw_consultation["total_amount"] or 0),
+                name: consultation_totals[name] for name in ("receipts", "total")
             }
-            consultation_ars_rows = con.execute(
-                f"""SELECT COALESCE(NULLIF(r.ars,''),'Sin ARS') AS label,
-                           COUNT(*) AS receipt_count,
-                           COALESCE(SUM(r.total),0) AS total_amount
-                    FROM recibos r WHERE {consultation_where}
-                    GROUP BY 1 ORDER BY SUM(r.total) DESC""",
-                tuple(consultation_params),
-            ).fetchall()
-            consultations = [
-                {
-                    "label": str(row["label"]),
-                    "receipts": int(row["receipt_count"]),
-                    "total": float(row["total_amount"]),
-                }
-                for row in consultation_ars_rows
-            ]
+            consultations = self._labelled(consultation_groups.get(("ars",), ()), "ars")
 
-            trend_rows = con.execute(
-                f"""SELECT {time_expression} AS label,
-                           COUNT(*) AS receipt_count,
-                           COALESCE(SUM(r.total), 0) AS total_amount
-                    FROM recibos r WHERE {receipt_where} GROUP BY 1 ORDER BY 1""",
-                tuple(receipt_params),
-            ).fetchall()
-            trend = [
-                {
-                    "label": str(row["label"]),
-                    "receipts": int(row["receipt_count"]),
-                    "total": float(row["total_amount"]),
-                }
-                for row in trend_rows
-            ]
+            trend = self._labelled(current.get(("period",), ()), "period")
             for row in trend:
                 row["average"] = row["total"] / row["receipts"] if row["receipts"] else 0.0
             if trend_granularity == "day":
@@ -266,48 +286,21 @@ class PanelDataService:
                 if compare_previous else []
             )
 
-            insured_where = f"{receipt_where} AND {self.COVERAGE_EXPR}='ASEGURADO'"
-            raw_ars_rows = [] if coverage == "No asegurados" else con.execute(
-                f"""SELECT COALESCE(NULLIF(r.ars, ''), 'Sin ARS') AS label,
-                           COUNT(*) AS receipt_count,
-                           COALESCE(SUM(r.total), 0) AS total_amount
-                    FROM recibos r WHERE {insured_where}
-                    GROUP BY COALESCE(NULLIF(r.ars, ''), 'Sin ARS')
-                    ORDER BY SUM(r.total) DESC, COUNT(*) DESC""",
-                tuple(receipt_params),
-            ).fetchall()
-            ars_rows = [
-                {
-                    "label": str(row["label"]),
-                    "receipts": int(row["receipt_count"]),
-                    "total": float(row["total_amount"]),
-                }
-                for row in raw_ars_rows
-            ]
-
-            coverage_rows = con.execute(
-                f"""SELECT {self.COVERAGE_EXPR} AS coverage_type,
-                           COUNT(*) AS receipt_count,
-                           COALESCE(SUM(r.total), 0) AS total_amount,
-                           COALESCE(AVG(r.total), 0) AS average_amount,
-                           COALESCE(SUM(r.sala), 0) AS room_total
-                    FROM recibos r WHERE {receipt_where}
-                    GROUP BY {self.COVERAGE_EXPR} ORDER BY 1""",
-                tuple(receipt_params),
-            ).fetchall()
+            ars_rows = [] if coverage == "No asegurados" else self._labelled(
+                (
+                    row for row in current.get(("coverage", "ars"), ())
+                    if row["coverage"] == "ASEGURADO"
+                ),
+                "ars",
+            )
             coverage_stats = [
                 {
                     "label": (
-                        "Asegurados"
-                        if row["coverage_type"] == "ASEGURADO"
-                        else "No asegurados"
+                        "Asegurados" if row["coverage"] == "ASEGURADO" else "No asegurados"
                     ),
-                    "receipts": int(row["receipt_count"]),
-                    "total": float(row["total_amount"]),
-                    "average": float(row["average_amount"]),
-                    "room": float(row["room_total"]),
+                    **self._totals(row),
                 }
-                for row in coverage_rows
+                for row in current.get(("coverage",), ())
             ]
 
             detailed_rows = con.execute(
@@ -336,34 +329,38 @@ class PanelDataService:
                     ORDER BY {receipt_date_expr}, r.numero, ri.categoria, ri.nombre""",
                 tuple(item_params),
             ).fetchall()
+            # By position: a report brings tens of thousands of lines, and DictRow
+            # resolves every column name again on each line.
             details = [
                 {
-                    "receipt": int(row["receipt_number"]),
-                    "service_date": str(row["service_date"] or ""),
-                    "created_at": str(row["created_at"] or ""),
-                    "username": str(row["username"] or ""),
-                    "ars": str(row["ars"] or ""),
-                    "coverage": str(row["coverage_type"] or ""),
-                    "category": str(row["category"]),
-                    "item": str(row["item_name"]),
-                    "quantity": int(row["item_quantity"]),
-                    "unit_price": float(row["unit_price"]),
-                    "total": float(row["item_total"]),
-                    "billing_status": str(row["billing_status"] or ""),
-                    "billing_status_at": str(row["billing_status_at"] or ""),
-                    "validated_by": str(row["validated_by"] or ""),
-                    "billing_reference": str(row["billing_reference"] or ""),
-                    "audit_assignee": str(row["audit_assignee"] or ""),
-                    "audit_risk": int(row["audit_risk"] or 0),
-                    "not_invoiced_reason_code": str(
-                        row["not_invoiced_reason_code"] or ""
-                    ),
-                    "document_state": str(row["document_state"] or ""),
-                    "authorization_number": str(
-                        row["authorization_number"] or ""
-                    ),
+                    "receipt": int(number),
+                    "service_date": str(service_date or ""),
+                    "created_at": str(created_at or ""),
+                    "username": str(username or ""),
+                    "ars": str(ars or ""),
+                    "coverage": str(coverage_type or ""),
+                    "category": str(item_category),
+                    "item": str(item_name),
+                    "quantity": int(quantity),
+                    "unit_price": float(unit_price),
+                    "total": float(item_total),
+                    "billing_status": str(billing_status or ""),
+                    "billing_status_at": str(billing_status_at or ""),
+                    "validated_by": str(validated_by or ""),
+                    "billing_reference": str(billing_reference or ""),
+                    "audit_assignee": str(audit_assignee or ""),
+                    "audit_risk": int(audit_risk or 0),
+                    "not_invoiced_reason_code": str(reason_code or ""),
+                    "document_state": str(document_state or ""),
+                    "authorization_number": str(authorization_number or ""),
                 }
-                for row in detailed_rows
+                for (
+                    number, service_date, created_at, username, ars, coverage_type,
+                    item_category, item_name, quantity, unit_price, item_total,
+                    billing_status, billing_status_at, validated_by, billing_reference,
+                    audit_assignee, audit_risk, reason_code, document_state,
+                    authorization_number,
+                ) in detailed_rows
             ]
 
         for row in ars_rows:

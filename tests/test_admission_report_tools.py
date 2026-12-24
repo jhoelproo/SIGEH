@@ -189,7 +189,6 @@ def test_followup_sql_uses_parameters_and_deduplicates_requested_ids():
     record = _row(1)
     assert load_billing_followup(connection, [record, record]) == []
     sql, params = connection.execute.call_args.args
-    sql = sql.as_string(None)
     assert "jsonb_to_recordset(%s::jsonb)" in sql
     assert record["global_attention_id"] not in sql
     assert params[0].count(record["global_attention_id"]) == 1

@@ -1,11 +1,21 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone
+from decimal import Decimal
 import sqlite3
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 
-from transfer_budget import AdaptivePoll, TransferMeter, MeasuredCursor, billing_period
+from transfer_budget import (
+    MEASURED_ROWS_PER_BLOCK,
+    AdaptivePoll,
+    MeasuredCursor,
+    TransferMeter,
+    billing_period,
+    payload_bytes,
+    rows_bytes,
+)
 
 
 def test_batch_flushes_at_size_and_snapshot_without_losing_cycles(tmp_path):
@@ -275,3 +285,28 @@ def test_export_script_entry_point(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as result:
         runpy.run_module("transfer_usage", run_name="__main__")
     assert result.value.code == 0
+
+
+def test_measuring_rows_in_blocks_adds_up_the_same_as_cell_by_cell():
+    cells = [
+        None,
+        True,
+        -7,
+        1.5,
+        float("nan"),
+        Decimal("1234.50"),
+        "",
+        'PEÑA "JOSÉ"\n\t\\',
+        "emoji 😀",
+        date(2026, 12, 23),
+        datetime(2026, 12, 23, 8, tzinfo=timezone.utc),
+        UUID(int=7),
+        {"hoja": "PEDIATRÍA", "lista": [1, None, {"x": "ñ"}]},
+        [],
+        b"abc",
+        memoryview(b"\x00\xff"),
+        bytearray(),
+    ]
+    rows = [cells[index % 5 :] for index in range(2 * MEASURED_ROWS_PER_BLOCK + 3)]
+    assert rows_bytes(rows) == sum(payload_bytes(value) for row in rows for value in row)
+    assert rows_bytes([]) == 0

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping
 from admission_specialty import resolve_specialty
@@ -42,11 +43,17 @@ def _plain_text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _fold(value: Any) -> str:
-    normalized = unicodedata.normalize("NFKD", _plain_text(value))
+@lru_cache(maxsize=4096)
+def _fold_text(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
     return "".join(
         char for char in normalized if not unicodedata.combining(char)
     ).upper()
+
+
+def _fold(value: Any) -> str:
+    # A report repeats a few states, specialties and ARS thousands of times.
+    return _fold_text(_plain_text(value))
 
 
 def _truthy(value: Any) -> bool:
@@ -375,6 +382,8 @@ def _normalize_record(row: Mapping[str, Any]) -> dict[str, Any] | None:
     service_type = _normalize_attention_type(
         _first_truthy(row, "service_type", "tipo_atencion")
     )
+    service_date = occurred_at.date().isoformat()
+    service_time = occurred_at.time().isoformat("seconds")
     result = dict(row)
     result.update(
         {
@@ -384,10 +393,10 @@ def _normalize_record(row: Mapping[str, Any]) -> dict[str, Any] | None:
             "patient_name": name.upper(),
             "nombre": name.upper(),
             "occurred_at": occurred_at,
-            "service_date": occurred_at.strftime("%Y-%m-%d"),
-            "service_time": occurred_at.strftime("%H:%M:%S"),
-            "fecha": occurred_at.strftime("%Y-%m-%d"),
-            "hora": occurred_at.strftime("%H:%M:%S"),
+            "service_date": service_date,
+            "service_time": service_time,
+            "fecha": service_date,
+            "hora": service_time,
             "canonical_ars": ars,
             "ars_display": ars,
             "ars": ars,

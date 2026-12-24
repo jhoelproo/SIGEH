@@ -3,7 +3,6 @@
 from collections import Counter, defaultdict
 import json
 from uuid import UUID
-from psycopg2 import sql
 
 from admission_statistical_reports import ARS_MODES, COVERAGE_MODES
 from authorization_validation import numeric_authorization
@@ -105,8 +104,6 @@ def _requested_identity(row):
 
 
 def load_billing_followup(connection, records):
-    from CALCULOS_QT import admission_receipt_identity_sql
-
     wanted = {}
     for row in records:
         identity = _requested_identity(row)
@@ -114,8 +111,10 @@ def load_billing_followup(connection, records):
             wanted[report_record_key(row)] = identity
     if not wanted:
         return []
-    identity_sql = admission_receipt_identity_sql("r", "p")
-    query = sql.SQL("""
+    # Same match as admission_receipt_identity_sql. Its two alternatives go as
+    # separate branches, which cannot return the same receipt twice, because
+    # with an OR the server compares every patient with every receipt.
+    query = """
         WITH wanted AS (
             SELECT * FROM jsonb_to_recordset(%s::jsonb)
             AS w(global_id UUID,source_id TEXT,attention_id BIGINT)
@@ -130,9 +129,21 @@ def load_billing_followup(connection, records):
             OR (w.global_id IS NULL AND p.source_instance_id=w.source_id
                 AND p.attention_id=w.attention_id)
         )
-        LEFT JOIN recibos r ON {identity} AND COALESCE(r.is_deleted,0)=0
+        LEFT JOIN LATERAL (
+            SELECT linked.* FROM recibos linked
+            WHERE linked.admission_global_attention_id=p.global_attention_id
+              AND linked.is_deleted=0
+            UNION ALL
+            SELECT legacy.* FROM recibos legacy
+            WHERE legacy.admission_atencion_id=p.attention_id
+              AND COALESCE(legacy.admission_source_instance_id,'LEGACY')
+                  =p.source_instance_id
+              AND (p.global_attention_id IS NULL
+                   OR legacy.admission_global_attention_id IS NULL)
+              AND legacy.is_deleted=0
+        ) r ON TRUE
         ORDER BY p.attention_id,r.id
-    """).format(identity=sql.SQL(identity_sql))
+    """
     return [
         dict(row)
         for row in connection.execute(
