@@ -8,8 +8,9 @@ import threading
 import time
 import zipfile
 import uuid
+from io import BytesIO
 from xml.etree.ElementTree import ParseError
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -19,9 +20,26 @@ from openpyxl.utils.exceptions import InvalidFileException
 _LOCKS = tuple(threading.RLock() for _ in range(64))
 
 
+_REPLACE_ATTEMPTS = 6
+_REPLACE_DELAY = 0.1
+
+
+def retry_brief_lock(action, *arguments):
+    """Run one file step, tolerating the brief locks antivirus, the indexer or
+    OneDrive take on a fresh file. A file kept open (Excel) still fails after
+    about two seconds and reaches the caller's "Excel abierto" prompt."""
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            return action(*arguments)
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_DELAY * (attempt + 1))
+
+
 @contextmanager
 def _process_lock(path):
-    with open(str(path) + ".lock", "a+b") as stream:
+    with retry_brief_lock(open, str(path) + ".lock", "a+b") as stream:
         if sys.platform == "win32":
             import msvcrt
 
@@ -51,25 +69,15 @@ def artifact_lock(path):
         yield target
 
 
-_REPLACE_ATTEMPTS = 6
-_REPLACE_DELAY = 0.1
-
-
 def _replace(source, destination):
-    """os.replace, tolerating the brief locks antivirus, the indexer or
-    OneDrive take on a fresh file. A file kept open (Excel) still fails after
-    about two seconds and reaches the caller's "Excel abierto" prompt."""
-    for attempt in range(_REPLACE_ATTEMPTS):
-        try:
-            os.replace(source, destination)
-            return
-        except PermissionError:
-            if attempt == _REPLACE_ATTEMPTS - 1:
-                raise
-            time.sleep(_REPLACE_DELAY * (attempt + 1))
+    retry_brief_lock(os.replace, source, destination)
 
 
 def validate_xlsx(path):
+    retry_brief_lock(_read_whole_workbook, path)
+
+
+def _read_whole_workbook(path):
     with zipfile.ZipFile(path) as archive:
         if archive.testzip() is not None:
             raise zipfile.BadZipFile("XLSX CRC validation failed")
@@ -93,7 +101,9 @@ def _temporary_xlsx(target):
     try:
         yield temporary
     finally:
-        temporary.unlink(missing_ok=True)
+        # A cleanup problem must not hide what stopped the save.
+        with suppress(PermissionError):
+            retry_brief_lock(temporary.unlink, True)
 
 
 def xlsx_is_valid(path):
@@ -120,29 +130,41 @@ def _retain_previous(target, recover_corrupt=False):
         evidence = target.with_name(
             target.stem + ".corrupt-" + uuid.uuid4().hex + ".xlsx"
         )
-        shutil.copy2(target, evidence)
+        retry_brief_lock(shutil.copy2, target, evidence)
         return
     validate_xlsx(target)
     backup = target.with_name(target.stem + ".last-valid.xlsx")
     with _temporary_xlsx(backup) as temporary:
-        shutil.copy2(target, temporary)
+        retry_brief_lock(shutil.copy2, target, temporary)
         _replace(temporary, backup)
+
+
+def _flush_to_disk(path):
+    with open(path, "r+b") as stream:
+        os.fsync(stream.fileno())
 
 
 def _replace_validated(target, writer, recover_corrupt=False):
     with artifact_lock(target) as destination:
         with _temporary_xlsx(destination) as temporary:
-            writer(temporary)
+            retry_brief_lock(writer, temporary)
             validate_xlsx(temporary)
-            with open(temporary, "r+b") as stream:
-                os.fsync(stream.fileno())
+            retry_brief_lock(_flush_to_disk, temporary)
             _retain_previous(destination, recover_corrupt)
             _replace(temporary, destination)
 
 
 def save_workbook(workbook, target, *, recover_corrupt=False):
     """Keep workbook ownership with the caller, including after a failed save."""
-    _replace_validated(target, workbook.save, recover_corrupt)
+
+    def write(temporary):
+        # In memory first: when openpyxl fails halfway it leaves its archive
+        # open, the temporary cannot be removed and that hides the real error.
+        content = BytesIO()
+        workbook.save(content)
+        temporary.write_bytes(content.getvalue())
+
+    _replace_validated(target, write, recover_corrupt)
 
 
 def copy_workbook(source, target, *, recover_corrupt=False):

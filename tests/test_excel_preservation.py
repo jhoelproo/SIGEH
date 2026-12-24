@@ -20,10 +20,8 @@ def test_partial_save_does_not_damage_previous_file(tmp_path, excel_module):
     workbook.save(target)
     previous = target.read_bytes()
 
-    def partial_save(path):
-        from pathlib import Path
-
-        Path(path).write_bytes(b"incomplete zip")
+    def partial_save(stream):
+        stream.write(b"incomplete zip")
         raise OSError("simulated disk failure")
 
     with pytest.raises(OSError, match="disk failure"):
@@ -31,6 +29,49 @@ def test_partial_save_does_not_damage_previous_file(tmp_path, excel_module):
             Mock(save=partial_save), str(target), interactivo=False
         )
     assert target.read_bytes() == previous
+
+
+@pytest.mark.parametrize("open_in_excel", [True, False])
+def test_only_an_open_workbook_is_announced_as_open(
+    tmp_path, monkeypatch, excel_module, open_in_excel
+):
+    v15 = excel_module
+    monkeypatch.setattr(
+        "excel_artifact.save_workbook", Mock(side_effect=PermissionError(13, "denied"))
+    )
+    monkeypatch.setattr(v15, "excel_canonical_in_use", lambda _path: open_in_excel)
+    question = Mock(return_value=False)
+    monkeypatch.setattr(v15.messagebox, "askretrycancel", question)
+
+    assert not v15.guardar_excel_seguro(Mock(), str(tmp_path / "a.xlsx"), "exportar")
+
+    title, text = question.call_args.args
+    assert (title == "Excel abierto") is open_in_excel
+    assert ("Cierre el archivo" in text) is open_in_excel
+    assert "Reintentar" in text and "exportar" in text
+
+
+def test_the_listing_state_survives_a_brief_lock(tmp_path, monkeypatch, excel_module):
+    """The listing was already saved, yet the user was told that Excel was open."""
+    import os
+
+    v15 = excel_module
+    monkeypatch.setattr(v15, "EXCEL_EXPORT_STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setattr("excel_artifact._REPLACE_DELAY", 0)
+    replace = os.replace
+    refused = iter([PermissionError(13, "scanned"), PermissionError(13, "scanned")])
+
+    def busy_twice(source, destination):
+        for problem in refused:
+            raise problem
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", busy_twice)
+    v15._write_excel_export_state(revision="r1", status="SYNCED", patient_count=3)
+
+    state = v15._read_excel_export_state()
+    assert (state["excel_dataset_revision"], state["patient_count"]) == ("r1", 3)
+    assert [path.name for path in tmp_path.iterdir()] == ["state.json"]
 
 
 def test_corrupt_open_preserves_evidence_without_recreation(
