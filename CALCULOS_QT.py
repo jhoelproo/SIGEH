@@ -659,8 +659,8 @@ MEDICATION_EXCLUDED_ARS_KEYS = frozenset({
     "SENASASUB",
 })
 
-# Estas exclusiones pertenecen a las vistas de enlace con AdmisiÃ³n. No cambian
-# el catÃ¡logo clÃ­nico ni eliminan atenciones del repositorio de origen.
+# Estas exclusiones pertenecen a las vistas de enlace con Admisión. No cambian
+# el catálogo clínico ni eliminan atenciones del repositorio de origen.
 VALIDATION_EXCLUDED_ARS_KEYS = frozenset({
     "SENASASUBSIDIADO", "SENASASUB", "UNIVERSAL", "BANCOCENTRAL",
 })
@@ -2430,7 +2430,9 @@ def set_user_active(username: str, is_active: bool, *, actor=None):
         con.execute("UPDATE users SET is_active=%s WHERE username=%s", (1 if is_active else 0, username))
     if not is_active:
         # Deactivation must also end the sessions the user already has open.
-        request_remote_logout(username, admin["username"], "Usuario desactivado", close_all=True)
+        request_remote_logout(
+            username, admin["username"], "Usuario desactivado", close_all=True, missing_ok=True
+        )
 
 SESSION_TIMEOUT_SECONDS = IDLE_TIMEOUT_MINUTES * 60
 SESSION_HEARTBEAT_TIMEOUT_SECONDS = 180
@@ -2577,6 +2579,7 @@ def request_remote_logout(
     session_id: str = "",
     *,
     close_all: bool = False,
+    missing_ok: bool = False,
 ):
     username = (username or "").strip()
     requested_by = (requested_by or "Sistema").strip()
@@ -2621,6 +2624,8 @@ def request_remote_logout(
                 (username,),
             ).fetchall()
         if not active_rows:
+            if missing_ok:
+                return []
             raise ValueError("Ese usuario no tiene una sesión activa.")
         target_session_ids = [str(row["session_id"]) for row in active_rows]
         target_devices = [
@@ -6669,7 +6674,7 @@ def load_current_shift_billing_summary(repository=None) -> dict:
     source_instance_id = str(shift.get("operational_source_id") or "")
     turn_id = int(shift.get("turn_id") or 0)
     if not source_instance_id or turn_id <= 0:
-        raise AdmissionBridgeError("No hay un turno abierto vigente en AdmisiÃ³n.")
+        raise AdmissionBridgeError("No hay un turno abierto vigente en Admisión.")
 
     attentions = []
     operational_source_id = source_instance_id
@@ -7430,7 +7435,7 @@ def mark_shift_report_error(closure: dict, message: str) -> None:
 
 
 def mark_shift_report_skipped_empty(closure: dict) -> None:
-    """Finaliza el efecto documental sin crear PDF, historial ni impresiÃ³n."""
+    """Finaliza el efecto documental sin crear PDF, historial ni impresión."""
     with db_connect() as con:
         con.execute(
             """UPDATE billing_shift_closures
@@ -17701,7 +17706,7 @@ class FullAdmissionPage(QWidget):
                 self._shift_closure_cursor, limit=20
             )
         except AdmissionBridgeError as exc:
-            write_runtime_log(f"RecepciÃ³n de cierres de turno: {exc}")
+            write_runtime_log(f"Recepción de cierres de turno: {exc}")
             return
         for closure in events:
             try:
@@ -19445,7 +19450,7 @@ class AdmissionValidationDialog(QDialog):
         worker = self._load_worker
         elapsed_ms = float(getattr(worker, "elapsed_ms", 0.0) or 0.0)
         write_runtime_log(
-            "FacturaciÃ³n validaciÃ³n "
+            "Facturación validación "
             f"fase=cola ms={elapsed_ms:.1f} filas={len(loaded)} consultas=1"
         )
         self._has_next_page = len(loaded) > self._page_size
@@ -21071,7 +21076,7 @@ class MainWindow(QMainWindow):
             "Sin autorización se guarda una versión PRELIMINAR editable. "
             "Al colocarla, el recibo queda listo para auditoría."
         )
-        # FacturaciÃ³n conserva foco de teclado en todos sus controles editables.
+        # Facturación conserva foco de teclado en todos sus controles editables.
         for billing_control in (
             self.name_edit,
             self.dx_edit,
@@ -22299,21 +22304,21 @@ class MainWindow(QMainWindow):
         document = QPdfDocument(self)
         document.load(pdf_path)
         if document.pageCount() <= 0:
-            raise RuntimeError("El PDF del turno no contiene pÃ¡ginas imprimibles.")
+            raise RuntimeError("El PDF del turno no contiene páginas imprimibles.")
         painter = QPainter(printer)
         if not painter.isActive():
-            raise RuntimeError("Windows no pudo iniciar la impresiÃ³n.")
+            raise RuntimeError("Windows no pudo iniciar la impresión.")
         try:
             for page_index in range(document.pageCount()):
                 if page_index and not printer.newPage():
-                    raise RuntimeError("La impresora rechazÃ³ una pÃ¡gina del reporte.")
+                    raise RuntimeError("La impresora rechazó una página del reporte.")
                 page_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
                 page_size = QSize(int(page_rect.width()), int(page_rect.height()))
                 target = QSize(page_size)
                 target.scale(QSize(2400, 2400), Qt.KeepAspectRatio)
                 image = document.render(page_index, target)
                 if image.isNull():
-                    raise RuntimeError("No se pudo preparar una pÃ¡gina para impresiÃ³n.")
+                    raise RuntimeError("No se pudo preparar una página para impresión.")
                 scaled = image.size().scaled(page_size, Qt.KeepAspectRatio)
                 x = page_rect.x() + (page_rect.width() - scaled.width()) // 2
                 y = page_rect.y() + (page_rect.height() - scaled.height()) // 2
@@ -23974,7 +23979,7 @@ class MainWindow(QMainWindow):
         ):
             role = normalize_role(self.current_user.get("role"))
             self.current_verification_bypass = {
-                "reason": "FacturaciÃ³n administrativa sin validaciÃ³n previa",
+                "reason": "Facturación administrativa sin validación previa",
                 "role": role,
                 "username": str(self.current_user.get("username") or ""),
                 "device": str(os.environ.get("COMPUTERNAME") or "ESTACION"),

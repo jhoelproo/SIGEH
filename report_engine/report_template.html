@@ -200,9 +200,9 @@
     {% if data.consultation_summary and data.consultation_summary.receipts %}
     <section class="filter-summary">
       <strong>Consultas (apartadas de Emergencias):</strong>
-      {{ data.consultation_summary.receipts }} recibos Â·
+      {{ data.consultation_summary.receipts }} recibos ·
       RD$ {{ "{:,.2f}".format(data.consultation_summary.total) }}
-      {% for row in data.consultations %} Â· {{ row.label }}: {{ row.receipts }}{% endfor %}
+      {% for row in data.consultations %} · {{ row.label }}: {{ row.receipts }}{% endfor %}
     </section>
     {% endif %}
 

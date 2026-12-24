@@ -2986,7 +2986,7 @@ class OfflineAdmissionStore:
         return queued
 
     def recent_attention_entity_ids(self, *, limit: int = 100) -> list[str]:
-        """Identidades recientes para reparar una proyecciÃ³n central degradada."""
+        """Identidades recientes para reparar una proyección central degradada."""
         self.initialize()
         with self.connection() as con:
             rows = con.execute(
@@ -9253,7 +9253,7 @@ class AdmissionCloudRepository:
     def rematerialize_attention_events(
         self, entity_uuids: list[str], *, force: bool = False
     ) -> int:
-        """Reproduce eventos centrales cuando su proyecciÃ³n falta o fue degradada."""
+        """Reproduce eventos centrales cuando su proyección falta o fue degradada."""
         normalized = []
         for value in entity_uuids:
             try:

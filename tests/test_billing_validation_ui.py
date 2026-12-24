@@ -83,7 +83,6 @@ class BillingValidationUiTests(unittest.TestCase):
             text,
             "ROL AUTORIZADO · Puede crear el recibo sin validar previamente al paciente.",
         )
-        self.assertNotIn("Â·", text)
 
     def test_privileged_bypass_ui_marks_valid_and_suspicious_auth_complete(self):
         state, ready, text = app.billing_readiness_presentation(

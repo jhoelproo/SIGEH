@@ -299,7 +299,7 @@ main_datas = [
     *([(str(V15_ASSETS), f"{V15_PACKAGE}/assets")] if V15_AVAILABLE else []),
     *([(str(V15_TEMPLATES), f"{V15_PACKAGE}/HOJAS")] if V15_AVAILABLE else []),
     # V15 resuelve plantillas e identidad desde sys._MEIPASS al ejecutarse
-    # empaquetada; se incluyen tambiÃ©n en la raÃ­z interna sin cambiar V15.
+    # empaquetada; se incluyen también en la raíz interna sin cambiar V15.
     *([(str(V15_TEMPLATES), "HOJAS")] if V15_AVAILABLE else []),
     *[(str(source_path), ".") for source_path in V15_IMAGE_FILES],
     (
