@@ -190,6 +190,17 @@ def test_import_manager_survives_close_reopen_and_does_not_duplicate(tmp_path):
     assert qt_app is not None
 
 
+def test_a_finished_worker_no_longer_holds_its_manager(tmp_path):
+    """Qt deletes the worker later: it must not take the manager with it."""
+    manager = _manager(_Importer())
+    database = tmp_path / "patients.db"
+    database.touch()
+    manager.start_analysis(database, "SEED")
+    worker = manager._worker
+    _wait_until(lambda: not manager.is_running())
+    assert worker.operation is None
+
+
 def test_import_progress_is_monotonic_and_apply_reuses_the_same_task(tmp_path):
     qt_app = QApplication.instance() or QApplication([])
     importer = _Importer()

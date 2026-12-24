@@ -1274,6 +1274,7 @@ from database_schema import (  # noqa: E402
     _apply_admission_hybrid_migration,
     _apply_admission_cancellation_receipt_trash_migration,
     _apply_admission_data_lifecycle_migrations,
+    add_admission_history_index,
     db_init,
 )
 
@@ -1924,6 +1925,28 @@ def _repair_patient_directory_sex_once():
         )
 
 
+def _add_admission_history_index():
+    """The history opens faster with it; a failure must not stop the start."""
+    try:
+        with db_connect() as con:
+            areas = add_admission_history_index(con)
+    except Exception as exc:
+        write_main_app_log(
+            "ADMISSION_HISTORY_INDEX_NOT_ADDED",
+            stage="DB_MIGRATION_CHECK",
+            success=False,
+            exception=exc,
+        )
+        return
+    if areas:
+        write_main_app_log(
+            "ADMISSION_HISTORY_INDEX_ADDED",
+            stage="DB_MIGRATION_CHECK",
+            success=True,
+            details=",".join(areas),
+        )
+
+
 def _complete_database_schema_preparation(status):
     from client_security import ensure_schema as ensure_client_security_schema
     from diagnosis_recommendation_schema import ensure_schema
@@ -1932,6 +1955,7 @@ def _complete_database_schema_preparation(status):
         ensure_schema(con)
     with db_connect() as con:
         ensure_client_security_schema(con)
+    _add_admission_history_index()
     _repair_patient_directory_sex_once()
     _prepare_pediatric_area()
     _replace_slow_close_capture()
@@ -4675,6 +4699,9 @@ class BillingAdmissionQueryService:
             re.search(r"[A-Za-zÀ-ÿ]", search_text)
         )
         text_search = bool(search_text) and not numeric_search
+        # A lone "0" also finds every attention without a receipt: no short list.
+        short_list = numeric_search and digits != "0"
+        number = min(int(digits[:20] or 0), 2**63 - 1)
         search_like = f"%{search_text}%"
         ars_text = str(ars or "").strip()
         ars_key = medication_ars_key(ars_text)
@@ -4683,6 +4710,7 @@ class BillingAdmissionQueryService:
         )
         queue_ars_exclusion = admission_ars_sql_exclusion("p.canonical_ars")
         receipt_identity = admission_receipt_identity_sql("receipt", "p")
+        found_identity = admission_receipt_identity_sql("receipt", "found")
         inherited_scope = inherited_attention_sql("p", "cs", "inheritance")
         active_inherited_scope = f"""(
             {inherited_scope}
@@ -4712,8 +4740,25 @@ class BillingAdmissionQueryService:
         has_cursor = bool(cursor_data and (cursor_global or cursor_attention))
 
         rows, _timings = self.central_reader.fetch_all(
-                f"""WITH local_shift AS (
+                f"""WITH RECURSIVE local_shift AS (
                        SELECT %s::TEXT AS source_instance_id,%s::BIGINT AS turn_id
+                   ), ars_names AS (
+                       -- The few distinct names, one step of the index each. The last is NULL.
+                       SELECT MIN(canonical_ars) AS name
+                         FROM admission_attention_projection
+                       UNION ALL
+                       SELECT (SELECT MIN(canonical_ars)
+                                 FROM admission_attention_projection
+                                WHERE canonical_ars>ars_names.name)
+                         FROM ars_names WHERE ars_names.name IS NOT NULL
+                   ), sources AS (
+                       SELECT MIN(source_instance_id) AS id
+                         FROM admission_attention_projection
+                       UNION ALL
+                       SELECT (SELECT MIN(source_instance_id)
+                                 FROM admission_attention_projection
+                                WHERE source_instance_id>sources.id)
+                         FROM sources WHERE sources.id IS NOT NULL
                    ), current_shift AS (
                        SELECT ls.source_instance_id,
                               os.operational_source_id::TEXT AS operational_source_id,
@@ -4786,9 +4831,11 @@ class BillingAdmissionQueryService:
                      )
                      AND (%s='' OR p.service_date>=%s)
                      AND (%s='' OR p.service_date<=%s)
-                     AND (%s='' OR UPPER(REGEXP_REPLACE(
-                           COALESCE(p.canonical_ars,''),'[^A-Za-z0-9]+','','g'
-                         ))=%s)
+                     AND (%s='' OR COALESCE(p.canonical_ars,'')=ANY(ARRAY(
+                           SELECT COALESCE(name,'') FROM ars_names
+                            WHERE UPPER(REGEXP_REPLACE(
+                                    COALESCE(name,''),'[^A-Za-z0-9]+','','g'
+                                  ))=%s)))
                      AND (%s='TODOS'
                           OR (%s='CON_HOJA' AND p.has_detail_sheet)
                           OR (%s='SIN_HOJA' AND NOT p.has_detail_sheet))
@@ -4802,6 +4849,24 @@ class BillingAdmissionQueryService:
                         OR (%s='ASEGURADOS' AND p.coverage_status<>%s)
                         OR (%s='SIN_SEGURO' AND p.coverage_status=%s)
                      )
+                     -- The attentions a number may belong to, each through an index and
+                     -- before any join. The next condition decides which ones it finds.
+                     AND (NOT %s OR p.ctid=ANY(ARRAY(
+                           SELECT ctid FROM admission_attention_projection
+                            WHERE REGEXP_REPLACE(COALESCE(nss_snapshot,''),
+                                                 '[^0-9]','','g')=%s
+                               OR REGEXP_REPLACE(COALESCE(cedula_snapshot,''),
+                                                 '[^0-9]','','g')=%s
+                           UNION ALL
+                           SELECT found.ctid
+                             FROM sources JOIN admission_attention_projection found
+                               ON found.source_instance_id=sources.id
+                              AND found.attention_id=%s
+                           UNION ALL
+                           SELECT found.ctid
+                             FROM recibos receipt JOIN admission_attention_projection found
+                               ON {found_identity}
+                            WHERE receipt.numero=%s)))
                      AND (
                            (NOT %s AND NOT %s)
                         OR (%s AND (
@@ -4841,6 +4906,7 @@ class BillingAdmissionQueryService:
                     coverage_filter, coverage_filter,
                     COVERAGE_UNINSURED_DECLARED,
                     coverage_filter, COVERAGE_UNINSURED_DECLARED,
+                    bool(short_list), digits, digits, number, number,
                     bool(numeric_search), bool(text_search),
                     bool(numeric_search), digits, digits, digits, digits,
                     bool(text_search), search_like,
@@ -5930,6 +5996,9 @@ class AdmissionDatabaseImportTaskManager(QObject):
         worker = self._worker
         if worker is not None:
             worker.wait()
+            # The operation holds this manager. Dropping it only when Qt deletes the
+            # worker could delete the manager, and through it the worker again.
+            worker.operation = None
             worker.deleteLater()
             self._worker = None
 
