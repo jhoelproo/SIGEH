@@ -1,4 +1,8 @@
-"""Idempotent receipt evidence and compact, versioned group synchronization."""
+"""Idempotent receipt evidence and compact, versioned group synchronization.
+
+Both areas share this queue, so receipts are always read from ``public.recibos``:
+in a Pediatrics session ``recibos`` alone hides what the general system billed.
+"""
 
 import json
 
@@ -130,7 +134,7 @@ def save_config(con, value, actor, expected_version, *, audit):
     )
     _publish(con, [{"change_key": "config", "payload": {**value, "version": version}}])
     con.execute(
-        "INSERT INTO sigeh_recommendations.jobs(receipt_id) SELECT id FROM recibos ON CONFLICT(receipt_id) DO UPDATE SET touched_at=NOW()"
+        "INSERT INTO sigeh_recommendations.jobs(receipt_id) SELECT id FROM public.recibos ON CONFLICT(receipt_id) DO UPDATE SET touched_at=NOW()"
     )
     audit(
         con,
@@ -203,7 +207,7 @@ def _receipt_rows(con, identities):
                   COALESCE((SELECT jsonb_agg(jsonb_build_object('category',i.categoria,'item',i.nombre))
                     FROM recibo_items i WHERE i.recibo_id=r.id AND i.categoria IN ('Medicamentos','Laboratorios','Imágenes')
                       AND NOT starts_with(i.nombre,%s)),'[]'::jsonb) AS items
-           FROM recibos r LEFT JOIN ars a ON a.nombre=r.ars WHERE r.id=ANY(%s)""",
+           FROM public.recibos r LEFT JOIN ars a ON a.nombre=r.ars WHERE r.id=ANY(%s)""",
         (PLAN_PREFIX, identities),
     ).fetchall()
 
@@ -393,7 +397,7 @@ def _prepare_normalization(con):
     )
     _publish(con, [{"change_key": "config", "payload": {**value, "version": version}}])
     con.execute(
-        "INSERT INTO sigeh_recommendations.jobs(receipt_id) SELECT id FROM recibos "
+        "INSERT INTO sigeh_recommendations.jobs(receipt_id) SELECT id FROM public.recibos "
         "ON CONFLICT(receipt_id) DO UPDATE SET touched_at=NOW()"
     )
     return True

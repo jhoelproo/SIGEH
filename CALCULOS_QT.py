@@ -132,6 +132,7 @@ ENV_FILE_PATH = application_base_dir() / ".env"
 try:
     import psycopg2  # type: ignore
     import psycopg2.extras  # type: ignore
+    import psycopg2.sql  # type: ignore
     from psycopg2 import pool  # type: ignore
 except ImportError:
     psycopg2 = None
@@ -1454,6 +1455,8 @@ def _run_with_fresh_pool_after_read_only(operation, *, stage: str):
 def _area_sql(con, query):
     if not service_area.is_pediatric():
         return query
+    if isinstance(query, psycopg2.sql.Composable):  # Turn search and follow-up.
+        query = query.as_string(con)
     return service_area.scoped_sql(
         query,
         transaction_open=con.info.transaction_status
