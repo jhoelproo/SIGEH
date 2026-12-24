@@ -8,6 +8,8 @@ import pytest
 from docx import Document
 
 import CALCULOS_QT as app
+from word_catalog import read_word_catalog
+from word_catalog_dialog import WordCatalogReviewDialog
 
 
 PRICES = Path(__file__).parent / "fixtures/word/catalogo_sintetico.docx"
@@ -50,7 +52,8 @@ def test_medications_document_imports_from_every_billing_tab(category, imports):
         search_and_maybe_switch_tab=Mock(),
     )
     app.MainWindow.import_meds_mats_from_word(window)
-    imports.universal.assert_called_once_with(str(PRICES))
+    imports.universal.assert_called_once()
+    assert list(imports.universal.call_args.args[0]) == app.UNIVERSAL_CATEGORIES
     imports.ars.assert_not_called()
     imports.critical.assert_not_called()
     assert "Medicamentos" in imports.information.call_args.args[2]
@@ -67,17 +70,21 @@ def test_medications_document_imports_from_ars_manager(imports):
         current_user={"username": "QA"},
     )
     app.ARSManagerDialog.import_ars_word(window)
-    imports.universal.assert_called_once_with(str(PRICES))
+    imports.universal.assert_called_once()
+    assert list(imports.universal.call_args.args[0]) == app.UNIVERSAL_CATEGORIES
     imports.ars.assert_not_called()
     imports.critical.assert_not_called()
     assert "Medicamentos" in imports.information.call_args.args[2]
 
 
 def test_synthetic_prices_document_keeps_names_and_base_prices():
-    parsed = app.parse_word_for_universal_categories(str(PRICES))
-    assert len(parsed["Medicamentos"]) == 2
-    assert len(parsed["Materiales"]) == 2
-    meds, materials = (dict(parsed[cat]) for cat in app.UNIVERSAL_CATEGORIES)
+    catalog = read_word_catalog(Document(str(PRICES)), "Laboratorios")
+    assert not catalog.left_out and not any(item.doubt for item in catalog.items)
+    meds, materials = (
+        {item.name: item.price for item in catalog.items if item.category == category}
+        for category in app.UNIVERSAL_CATEGORIES
+    )
+    assert len(meds) == len(materials) == 2
     assert meds["PRODUCTO QA ALFA 10 MG"] == 12.34
     assert meds["PRODUCTO QA BETA 5 MG"] == 0.43
     assert materials["INSUMO QA JERINGA"] == 2.00
@@ -100,16 +107,18 @@ def test_service_document_routes_to_ars_from_medications_tab(
     path = write_document(tmp_path, category, "SERVICIO QA $100.00")
     target, _summary = app.import_word_catalog(path, "Medicamentos", "ARS QA")
     assert target == "ars"
-    imports.ars.assert_called_once_with(path, "ARS QA")
+    parsed = {name: [] for name in app.ARS_CATEGORIES}
+    parsed[category] = [("SERVICIO QA", 100)]
+    imports.ars.assert_called_once_with(parsed, "ARS QA")
     imports.universal.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "category,target", [("Medicamentos", "universal"), ("Honorarios", "ars")]
 )
-def test_no_heading_preserves_selected_catalog(tmp_path, imports, category, target):
+def test_no_heading_preserves_selected_catalog(tmp_path, category, target):
     path = write_document(tmp_path, "SIN ENCABEZADO $12.00")
-    assert app.import_word_catalog(path, category, "ARS QA")[0] == target
+    assert read_word_catalog(Document(path), category).target == target
 
 
 def test_medication_document_does_not_require_selected_ars(imports):
@@ -124,7 +133,7 @@ def test_empty_ars_document_does_not_open_database(tmp_path, monkeypatch):
         app, "get_ars_items", Mock(side_effect=AssertionError("Unexpected read"))
     )
     with pytest.raises(ValueError, match="encabezados"):
-        app.import_word_to_ars_catalog(path, "ARS QA")
+        app.import_word_catalog(path, "Laboratorios", "ARS QA")
     connect.assert_not_called()
 
 
@@ -136,7 +145,7 @@ def test_empty_universal_document_does_not_report_success(tmp_path, monkeypatch)
         app, "get_universal", Mock(side_effect=AssertionError("Unexpected read"))
     )
     with pytest.raises(ValueError, match="precios"):
-        app.import_word_to_universal_catalog(path)
+        app.import_word_catalog(path, "Medicamentos", "")
     connect.assert_not_called()
 
 
@@ -173,7 +182,8 @@ def test_ars_manager_keeps_service_import_and_summary(tmp_path, imports, monkeyp
         current_user={"username": "QA"},
     )
     app.ARSManagerDialog.import_ars_word(window)
-    imports.ars.assert_called_once_with(path, "ARS QA")
+    imports.ars.assert_called_once()
+    assert imports.ars.call_args.args[0]["Honorarios"] == [("HONORARIO DIA", 100)]
     imports.universal.assert_not_called()
     assert "Honorarios" in imports.information.call_args.args[2]
     assert not getattr(window, "universal_catalog_changed", False)
@@ -195,7 +205,7 @@ def test_billing_reloads_service_catalog_after_detecting_ars_document(
         search_and_maybe_switch_tab=Mock(),
     )
     app.MainWindow.import_meds_mats_from_word(window)
-    imports.ars.assert_called_once_with(path, "ARS QA")
+    imports.ars.assert_called_once()
     assert set(window.ars_cache) == set(app.ARS_CATEGORIES)
     assert "ARS QA" in imports.information.call_args.args[2]
     window.refresh_picker.assert_called_once()
@@ -237,3 +247,70 @@ def test_failed_import_keeps_catalog_and_does_not_report_success(imports):
     imports.critical.assert_called_once()
     assert window.universal == {"old": {}}
     window.refresh_picker.assert_not_called()
+
+
+DOUBTS = ("LABORATORIOS", "HEMOGRAMA $350", "UREA 200", "GLICEMIA 2 HORAS")
+
+
+def test_doubtful_prices_are_not_saved_without_asking(tmp_path, imports):
+    path = write_document(tmp_path, *DOUBTS)
+    app.import_word_catalog(path, "Laboratorios", "ARS QA")
+    assert imports.ars.call_args.args[0]["Laboratorios"] == [("HEMOGRAMA", 350)]
+
+
+@pytest.mark.parametrize(
+    "button,saved",
+    [
+        ("Importar todo", [("HEMOGRAMA", 350), ("UREA", 200)]),
+        ("Importar sin los dudosos", [("HEMOGRAMA", 350)]),
+        ("Cancelar", None),
+    ],
+)
+@pytest.mark.parametrize("screen", ["billing", "ars manager"])
+def test_the_person_decides_about_the_lines_in_doubt(
+    tmp_path, imports, monkeypatch, screen, button, saved
+):
+    path = write_document(tmp_path, *DOUBTS)
+    monkeypatch.setattr(app.QFileDialog, "getOpenFileName", lambda *_: (path, ""))
+    shown = []
+
+    def press(dialog):
+        table = dialog.table
+        shown.extend(
+            tuple(table.item(row, column).text() for column in range(3))
+            for row in range(table.rowCount())
+        )
+        buttons = {item.text(): item for item in dialog.findChildren(app.QPushButton)}
+        assert not any(item.isDefault() or item.autoDefault() for item in buttons.values())
+        buttons[button].click()
+
+    monkeypatch.setattr(WordCatalogReviewDialog, "exec", press)
+    window = app.QWidget()
+    window.current_user = {"username": "QA"}
+    if screen == "billing":
+        window.mark_activity = window.refresh_picker = Mock()
+        window.search_and_maybe_switch_tab = Mock()
+        window.get_current_category = lambda: "Medicamentos"
+        window.current_ars, window.ars_cache = "ARS QA", {}
+        app.MainWindow.import_meds_mats_from_word(window)
+    else:
+        window.ars_combo = SimpleNamespace(currentText=lambda: "ARS QA")
+        app.ARSManagerDialog.import_ars_word(window)
+    assert shown == [
+        ("UREA", "200.00", "El precio no tiene «$»"),
+        ("GLICEMIA 2 HORAS", "No se importa", "No se ve su precio"),
+    ]
+    if saved is None:
+        imports.ars.assert_not_called()
+        app.log_action.assert_not_called()
+    else:
+        assert imports.ars.call_args.args[0]["Laboratorios"] == saved
+    assert imports.information.called == (saved is not None)
+    imports.critical.assert_not_called()
+
+
+def test_a_document_without_headings_says_what_it_left_out(tmp_path, imports):
+    path = write_document(tmp_path, "HEMOGRAMA $350")
+    with pytest.raises(ValueError, match="HEMOGRAMA .350: no dice de qué categoría es"):
+        app.import_word_catalog(path, "Laboratorios", "ARS QA")
+    imports.ars.assert_not_called()
