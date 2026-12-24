@@ -1765,10 +1765,37 @@ class Button(QPushButton, _WidgetMixin):
         if self._command: return self._command()
 
 
+CEDULA_GROUPS = (3, 7, 1)
+PHONE_GROUPS = (3, 3, 4)
+
+
+def group_digits(text, groups):
+    """«4021234567» as «402-1234567»; text that does not fit the format is kept as it is."""
+    raw = str(text or "")
+    digits = re.sub(r"[\s().+-]", "", raw)
+    if not re.fullmatch(r"[0-9]+", digits) or len(digits) > sum(groups):
+        return raw
+    parts = []
+    for size in groups:
+        parts.append(digits[:size])
+        digits = digits[size:]
+    return "-".join(part for part in parts if part)
+
+
 class Entry(QLineEdit, _WidgetMixin):
-    def __init__(self, parent=None, textvariable=None, validate=None, validatecommand=None, show=None, **kwargs):
+    """Text field. With ``digit_groups`` it writes the hyphens while typing.
+
+    ``get`` still returns only the digits, so what is searched, compared and
+    stored is the same as before the hyphens existed.
+    """
+
+    _digit_groups: tuple[int, ...] = ()
+    _last_valid = ""
+
+    def __init__(self, parent=None, textvariable=None, validate=None, validatecommand=None, show=None, digit_groups=None, **kwargs):
         kwargs.setdefault("style", "TEntry")
         QLineEdit.__init__(self, _qt_parent(parent))
+        self._digit_groups = tuple(digit_groups or ())
         self._textvariable = textvariable
         self._validate = validate
         self._validatecommand = validatecommand
@@ -1779,7 +1806,10 @@ class Entry(QLineEdit, _WidgetMixin):
             self.setText(str(textvariable.get() or ""))
             textvariable.changed.connect(self._from_var)
             self.textChanged.connect(self._to_var)
-        if validate == "key" and validatecommand:
+        if self._digit_groups:
+            self.setPlaceholderText("-".join("0" * size for size in self._digit_groups))
+            self.textEdited.connect(self._format_typed)
+        elif validate == "key" and validatecommand:
             self.textEdited.connect(self._validate_text)
         self._last_valid = self.text()
         self._compat_init(parent, textvariable=textvariable, validate=validate, validatecommand=validatecommand, show=show, **kwargs)
@@ -1812,7 +1842,52 @@ class Entry(QLineEdit, _WidgetMixin):
                 self.setText(self._last_valid)
             self._to_var(self._last_valid)
 
-    def get(self): return self.text()
+    def setText(self, text):
+        if self._digit_groups:
+            text = group_digits(text, self._digit_groups)
+            self._last_valid = text
+        QLineEdit.setText(self, text)
+
+    def _format_typed(self, text):
+        limit = sum(self._digit_groups)
+        digits = re.sub(r"[^0-9]", "", text)
+        before = len(re.sub(r"[^0-9]", "", text[:self.cursorPosition()]))
+        previous = re.sub(r"[^0-9]", "", self._last_valid)
+        if (
+            self._digit_groups == PHONE_GROUPS
+            and len(digits) == limit + 1
+            and digits.startswith("1")
+        ):
+            digits, before = digits[1:], max(0, before - 1)  # Pasted as +1 (809)…
+        if len(digits) > limit:
+            if len(digits) < len(previous):
+                self._last_valid = text  # A longer stored number being shortened.
+                return
+            before = max(0, before - (len(digits) - len(previous)))
+            digits = self._last_valid
+        self.setText(digits)
+        position = 0
+        while before > 0 and position < len(self.text()):
+            before -= self.text()[position].isdigit()
+            position += 1
+        self.setCursorPosition(position)
+
+    def keyPressEvent(self, event):
+        # A hyphen is never deleted by itself: the key acts on the next digit.
+        if self._digit_groups and not self.hasSelectedText():
+            text, position = self.text(), self.cursorPosition()
+            if event.key() == Qt.Key_Backspace and text[max(0, position - 1):position] == "-":
+                self.setCursorPosition(position - 1)
+            elif event.key() == Qt.Key_Delete and text[position:position + 1] == "-":
+                self.setCursorPosition(position + 1)
+        QLineEdit.keyPressEvent(self, event)
+
+    def get(self):
+        text = self.text()
+        if self._digit_groups and re.fullmatch(r"[0-9-]+", text):
+            return text.replace("-", "")
+        return text
+
     def delete(self, first, last=None):
         txt = self.text()
         ss = self.selectionStart()
@@ -1828,7 +1903,10 @@ class Entry(QLineEdit, _WidgetMixin):
         ss = self.selectionStart(); se = ss + len(self.selectedText()) if ss >= 0 else None
         pos = _tk_index(index, len(txt), self.cursorPosition(), ss if ss >= 0 else None, se)
         self.setText(txt[:pos] + str(string or "") + txt[pos:])
-        self.setCursorPosition(pos + len(str(string or "")))
+        if self._digit_groups:
+            self.end(False)
+        else:
+            self.setCursorPosition(pos + len(str(string or "")))
         self._to_var(self.text())
     def icursor(self, index): self.setCursorPosition(_tk_index(index, len(self.text()), self.cursorPosition()))
     def index(self, index):

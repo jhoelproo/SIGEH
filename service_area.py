@@ -77,6 +77,19 @@ def area_for_user(user: Any, requested: str = GENERAL) -> str:
     return requested
 
 
+def attention_types_for_sheet(sheet: Any) -> tuple[str, ...]:
+    """Urgencies exist only on the general sheet; Gynecology and Pediatrics do not use them."""
+    if str(sheet or "").strip().upper() == GENERAL:
+        return ("EMERGENCIA", "URGENCIA", "CONSULTA")
+    return ("EMERGENCIA", "CONSULTA")
+
+
+def attention_type_for_sheet(kind: Any, sheet: Any) -> str:
+    """The type an attention gets on this sheet; anything else counts as an emergency."""
+    kind = str(kind or "").strip().upper()
+    return kind if kind in attention_types_for_sheet(sheet) else "EMERGENCIA"
+
+
 def current_area() -> str:
     return getattr(_thread, "area", None) or _session_area
 

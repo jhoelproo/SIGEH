@@ -2436,9 +2436,9 @@ class DatabaseManager:
 
         nss = (datos.get('NSS', '') or '').strip().upper()
         cedula = (datos.get('Cédula', '') or '').strip()
-        tipo_atencion = (datos.get("TipoAtencion") or datos.get("tipo_atencion") or "EMERGENCIA").strip().upper()
-        if tipo_atencion not in ("EMERGENCIA", "URGENCIA", "CONSULTA"):
-            tipo_atencion = "EMERGENCIA"
+        tipo_atencion = service_area.attention_type_for_sheet(
+            datos.get("TipoAtencion") or datos.get("tipo_atencion"), hoja
+        )
 
         with closing(self._connect(operation="attention-local-save")) as conn:
             conn.row_factory = sqlite3.Row
@@ -3815,7 +3815,9 @@ class DatabaseManager:
         actualizar_ficha=False,
         usuario="",
         motivo="Corrección de atención específica",
+        restaurar=False,
     ):
+        """``restaurar`` returns a record to what it was, old urgencies included."""
         correction_reason = str(motivo or "").strip()
         if len(correction_reason) < 5:
             raise ValueError("Debe indicar un motivo de rectificación de al menos 5 caracteres.")
@@ -3838,15 +3840,11 @@ class DatabaseManager:
         edad_num = int(nuevos.get("Edad_num", 0) or 0)
         unidad = (nuevos.get("Unidad") or "Años").strip()
         tipo_atencion = (nuevos.get("TipoAtencion") or "EMERGENCIA").strip().upper()
-        if tipo_atencion not in ("EMERGENCIA", "URGENCIA", "CONSULTA"):
-            tipo_atencion = "EMERGENCIA"
         if service_area.is_pediatric():
             problem = service_area.pediatric_age_problem(edad_num, unidad)
             if problem:
                 raise ValueError(problem)
             hoja = "PEDIATRIA"
-            if tipo_atencion == "URGENCIA":
-                tipo_atencion = "EMERGENCIA"
         actor = limpiar_nombre_representante(
             usuario
             or (cargar_turno_config(permitir_vencido=True) or {}).get(
@@ -3871,6 +3869,13 @@ class DatabaseManager:
                 if attention_comes_from_general(conn, atencion_id):
                     conn.rollback()
                     raise ValueError(service_area.BELONGS_TO_GENERAL)
+            # Correcting a phone must not move an old urgency to another count.
+            same_kind_and_sheet = (tipo_atencion, hoja) == (
+                str(snapshot["tipo_atencion"] or "").strip().upper(),
+                str(snapshot["hoja"] or "").strip().upper(),
+            )
+            if service_area.is_pediatric() or not (restaurar or same_kind_and_sheet):
+                tipo_atencion = service_area.attention_type_for_sheet(tipo_atencion, hoja)
 
             correction_after = {
                 "nombre": nombre,
@@ -5145,6 +5150,10 @@ def agregar_excel_temporal(nombre, especialidad, ars_canonico):
 # -------------------------------
 # UTILIDADES GENERALES
 # -------------------------------
+# Campos que ponen sus guiones al escribir, en los cuadros de corrección.
+_DIGIT_GROUPS = {"Cédula": qt_compat.CEDULA_GROUPS, "Teléfono": qt_compat.PHONE_GROUPS}
+
+
 def formatear_cedula(cedula):
     cedula = (cedula or "").strip()
     if not cedula or is_all_zeros(cedula):
@@ -6948,9 +6957,6 @@ class App:
         self.style = style
         self._configurar_estilos_desde_preferencias()
 
-        self.val_cedula = (self.root.register(lambda P, *_: self.validar_numerico(P, 'cedula')), '%P')
-        self.val_telefono = (self.root.register(lambda P, *_: self.validar_numerico(P, 'telefono')), '%P')
-
         self.main = tb.Frame(self.root, padding=14, style="Root.TFrame")
         self.main.pack(fill="both", expand=True)
 
@@ -7194,16 +7200,21 @@ class App:
             bootstyle=INFO
         )
         self.check_urgencia.grid(row=5, column=3, columnspan=3, sticky="w", padx=(4, 4), pady=(0, 10))
+        # Lo que se marcó se recuerda: al escribir 45 la edad pasa por 4.
+        self._urgencia_en_espera = False
+        for variable in (self.var_sexo, self.var_embarazada, self.unidad_edad):
+            variable.trace_add("write", lambda *args: self._actualizar_urgencia())
+        self.entry_edad.textChanged.connect(lambda _text: self._actualizar_urgencia())
 
         self.lbl_cedula = lbl("Cédula  ·  11 dígitos", 6, 0, 3)
-        self.entry_cedula = tb.Entry(self.frame, validate="key", validatecommand=self.val_cedula)
+        self.entry_cedula = tb.Entry(self.frame, digit_groups=qt_compat.CEDULA_GROUPS)
         self.entry_cedula.grid(row=7, column=0, columnspan=3, sticky="ew", padx=(4, 24), pady=(0, 10), ipady=6)
         self.entry_cedula.bind("<KeyRelease>", lambda e: (self.limitar_caracteres(self.entry_cedula, 11), self._try_autocomplete_cedula()))
         self.entry_cedula.bind("<FocusOut>", self.auto_completar)
         self.entry_cedula.bind("<Return>", self.auto_completar)
 
         self.lbl_telefono = lbl("Teléfono  ·  10 dígitos", 6, 3, 3)
-        self.entry_telefono = tb.Entry(self.frame, validate="key", validatecommand=self.val_telefono)
+        self.entry_telefono = tb.Entry(self.frame, digit_groups=qt_compat.PHONE_GROUPS)
         self.entry_telefono.grid(row=7, column=3, columnspan=3, sticky="ew", padx=(4, 4), pady=(0, 10), ipady=6)
         self.entry_telefono.bind("<KeyRelease>", lambda e: self.limitar_caracteres(self.entry_telefono, 10))
 
@@ -9707,21 +9718,21 @@ class App:
         self.root.bind("<F9>", registrar_desde_teclado)
         self.root.bind("<Return>", self._enter_generar_si_completo, add="+")
 
+    def _focus_desde(self, widget, paso):
+        """Tab skips what cannot take the focus; otherwise it would stay stuck before it."""
+        idx = self._tab_order.index(widget)
+        for salto in range(1, len(self._tab_order)):
+            destino = self._tab_order[(idx + paso * salto) % len(self._tab_order)]
+            if destino.isEnabled() and not destino.isHidden():
+                destino.focus_set()
+                break
+        return "break"
+
     def _focus_siguiente(self, widget):
-        try:
-            idx = self._tab_order.index(widget)
-            self._tab_order[(idx + 1) % len(self._tab_order)].focus_set()
-            return "break"
-        except Exception:
-            return None
+        return self._focus_desde(widget, 1)
 
     def _focus_anterior(self, widget):
-        try:
-            idx = self._tab_order.index(widget)
-            self._tab_order[(idx - 1) % len(self._tab_order)].focus_set()
-            return "break"
-        except Exception:
-            return None
+        return self._focus_desde(widget, -1)
 
     def _campos_minimos_completos(self):
         nombre = (self.entry_nombre.get() or "").strip()
@@ -11938,15 +11949,6 @@ class App:
                 pass
         self._notif_after_id = self.root.after(autohide_ms, self._ocultar_notificacion)
 
-    def validar_numerico(self, value, tipo):
-        if value == "":
-            return True
-        if tipo == 'cedula':
-            return value.isdigit() and len(value) <= 11
-        elif tipo == 'telefono':
-            return value.isdigit() and len(value) <= 10
-        return True
-
     def limitar_caracteres(self, entry, max_len):
         current = entry.get()
         if len(current) > max_len:
@@ -12013,6 +12015,24 @@ class App:
         if meses <= 180:
             return "PEDIATRIA"
         return "GENERAL"
+
+    def _actualizar_urgencia(self):
+        """Solo la hoja general admite urgencias; en las otras la casilla se apaga y lo dice."""
+        hoja = self.determinar_hoja() or "GENERAL"
+        admite = "URGENCIA" in service_area.attention_types_for_sheet(hoja)
+        if admite and self._urgencia_en_espera:
+            self._urgencia_en_espera = False
+            self.var_urgencia.set(True)
+        elif not admite and self.var_urgencia.get():
+            self._urgencia_en_espera = True
+            self.var_urgencia.set(False)
+        self.check_urgencia.configure(
+            state=tk.NORMAL if admite else tk.DISABLED,
+            text={
+                "PEDIATRIA": "Urgencia: no aplica en Pediatría",
+                "GINECOLOGIA": "Urgencia: no aplica en Ginecología",
+            }.get(hoja, "Atención de urgencia (conteo aparte)"),
+        )
 
     def _registro_afecta_excel_turno(self, atencion):
         if not atencion:
@@ -12285,6 +12305,7 @@ class App:
         self._replace_entry_value(self.entry_edad, str(edad))
         self.unidad_edad.set(unidad)
         self._bloquear_edad_calculada(True)
+        self._actualizar_urgencia()  # The age was written without its signal.
 
     def _actualizar_edad_desde_nacimiento(self):
         """A complete, valid birth date fills and locks the age; else it stays editable."""
@@ -12522,7 +12543,7 @@ class App:
                 "nss":         self.entry_nss.get(),
                 "sexo":        self.var_sexo.get(),
                 "embarazada":  self.var_embarazada.get(),
-                "urgencia":    self.var_urgencia.get(),
+                "urgencia":    self.var_urgencia.get() or self._urgencia_en_espera,
                 "hoja":        self.determinar_hoja() or "GENERAL",
                 "_widget_foco": widget_con_foco,
             }
@@ -12552,7 +12573,9 @@ class App:
             self.entry_nss.delete(0, tk.END);          self.entry_nss.insert(0, form.get("nss", ""))
             self.var_sexo.set(form.get("sexo") or DEFAULT_NEW_PATIENT_SEX)
             self.var_embarazada.set(form.get("embarazada", False))
+            self._urgencia_en_espera = False
             self.var_urgencia.set(form.get("urgencia", False))
+            self._actualizar_urgencia()
 
             self._restore_all_styles()
             try:
@@ -12615,11 +12638,10 @@ class App:
         self._final_revalidation_ready = False
         self.var_sexo.set(DEFAULT_NEW_PATIENT_SEX)
         self.var_embarazada.set(False)
-        try:
-            self.var_urgencia.set(False)
-        except Exception:
-            pass
+        self._urgencia_en_espera = False
+        self.var_urgencia.set(False)
         self.unidad_edad.set("Años")
+        self._actualizar_urgencia()
         try:
             self.ars_detectado_var.set("Detectado como: pendiente")
             self.nss_detectado_var.set("NSS: pendiente")
@@ -12759,7 +12781,9 @@ class App:
             "Nacionalidad": nacionalidad,
             "Aseguradora (ARS)": ars,
             "NSS": nss,
-            "TipoAtencion": "URGENCIA" if getattr(self, "var_urgencia", tk.BooleanVar(value=False)).get() else "EMERGENCIA",
+            "TipoAtencion": service_area.attention_type_for_sheet(
+                "URGENCIA" if self.var_urgencia.get() else "EMERGENCIA", hoja
+            ),
         }
         return datos, hoja
 
@@ -15048,6 +15072,15 @@ class App:
         form.columnconfigure(0, weight=1)
         form.columnconfigure(2, weight=1)
 
+        def _tipos_para(hoja):
+            """Una urgencia antigua de otra hoja se muestra como está mientras no cambie de hoja."""
+            guardada = (
+                str(at.get("tipo_atencion") or "").strip().upper() == "URGENCIA"
+                and str(at.get("hoja") or "").strip().upper() == hoja
+                and not service_area.is_pediatric()
+            )
+            return service_area.attention_types_for_sheet("GENERAL" if guardada else hoja)
+
         campos = {}
         campos_def = [
             ("Nombre", at.get("nombre", ""), "entry"),
@@ -15088,10 +15121,8 @@ class App:
                 ent = tb.Combobox(form, textvariable=var, state="readonly", values=["Días", "Meses", "Años"])
                 ent.after_idle(lambda ent=ent, v=val_unidad: ent.current(["Días", "Meses", "Años"].index(v)))
             elif kind == "tipo":
-                tipos_atencion = ["EMERGENCIA", "URGENCIA", "CONSULTA"]
-                if service_area.is_pediatric():
-                    tipos_atencion.remove("URGENCIA")
                 valor_tipo = (value or "EMERGENCIA").strip().upper()
+                tipos_atencion = _tipos_para(campos["Hoja"].get())
                 if valor_tipo not in tipos_atencion:
                     valor_tipo = "EMERGENCIA"
                 var = tk.StringVar(value=valor_tipo)
@@ -15114,11 +15145,31 @@ class App:
                         )
                     )
             else:
-                ent = tb.Entry(form)
+                ent = tb.Entry(form, digit_groups=_DIGIT_GROUPS.get(label))
                 ent.insert(0, value or "")
 
             ent.grid(row=row * 2 + 1, column=col, sticky="ew", padx=6, pady=(0, 6), ipady=3)
             campos[label] = ent
+
+        tipo_elegido = {"valor": campos["TipoAtencion"].get(), "ajustando": False}
+
+        def _recordar_tipo(_event=None):
+            if not tipo_elegido["ajustando"]:
+                tipo_elegido["valor"] = campos["TipoAtencion"].get()
+
+        def _ajustar_tipo(_event=None):
+            tipos = _tipos_para(campos["Hoja"].get())
+            tipo_elegido["ajustando"] = True
+            try:
+                campos["TipoAtencion"].configure(values=tipos)
+                campos["TipoAtencion"].set(
+                    tipo_elegido["valor"] if tipo_elegido["valor"] in tipos else "EMERGENCIA"
+                )
+            finally:
+                tipo_elegido["ajustando"] = False
+
+        campos["TipoAtencion"].bind("<<ComboboxSelected>>", _recordar_tipo)
+        campos["Hoja"].bind("<<ComboboxSelected>>", _ajustar_tipo)
 
         busqueda_documento = {"ultimo": None}
 
@@ -15265,6 +15316,7 @@ class App:
                         datos_anteriores,
                         usuario=self.session_context.audit_actor,
                         motivo="Reversión de edición desde historial",
+                        restaurar=True,
                     )
                     turno_cfg_undo = cargar_turno_config()
                     if turno_cfg_undo:
@@ -15414,7 +15466,7 @@ class App:
                 background="#0E1B2B"
             ).grid(row=r, column=0, sticky="w", padx=(5, 4), pady=5)
 
-            ent_izq = tb.Entry(patient_card)
+            ent_izq = tb.Entry(patient_card, digit_groups=_DIGIT_GROUPS.get(campo_izq))
             ent_izq.grid(row=r, column=1, sticky="ew", padx=(0, 12), pady=5, ipady=4)
             try:
                 ent_izq.insert(0, ayudas.get(campo_izq, ""))
@@ -15438,7 +15490,7 @@ class App:
                     )
                     ent_der.current(-1)
                 else:
-                    ent_der = tb.Entry(patient_card)
+                    ent_der = tb.Entry(patient_card, digit_groups=_DIGIT_GROUPS.get(campo_der))
                 ent_der.grid(row=r, column=3, sticky="ew", padx=(0, 5), pady=5, ipady=4)
                 campos[campo_der] = ent_der
             else:

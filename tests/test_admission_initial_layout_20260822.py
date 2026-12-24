@@ -257,7 +257,8 @@ def test_first_show_matches_geometry_after_tab_reactivation(tmp_path, monkeypatc
         restored_geometry = _geometry_snapshot(widget)
 
         assert widget.admission.entry_nombre.text() == "PACIENTE DE PRUEBA VISUAL"
-        assert widget.admission.entry_cedula.text() == "00100000001"
+        assert widget.admission.entry_cedula.text() == "001-0000000-1"
+        assert widget.admission.entry_cedula.get() == "00100000001"
         assert maximized_geometry["direccion"] > geometries[(1366, 768)]["direccion"]
         for key in (
             "name",
