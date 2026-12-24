@@ -385,6 +385,10 @@ def _area_function(con: Any, name: str) -> str:
     return text.replace("r.area<>'PEDIATRIA'", "TRUE")
 
 
+def copy_area_function(con: Any, name: str) -> None:
+    con.execute(_area_function(con, name).replace("%", "%%"), ())
+
+
 def _missing_columns(con: Any) -> list:
     return con.execute(
         """SELECT a.attrelid::regclass::TEXT,quote_ident(a.attname),
@@ -412,7 +416,7 @@ def _copy_missing_columns(con: Any) -> None:
 
 def _install_triggers(con: Any) -> None:
     for name in ("sigeh_capture_billing_close", "trash_receipt_for_cancelled_admission"):
-        con.execute(_area_function(con, name).replace("%", "%%"), ())
+        copy_area_function(con, name)
     con.execute(
         f"""
 DROP TRIGGER IF EXISTS sigeh_capture_billing_close ON {S}.admission_operational_audit;
