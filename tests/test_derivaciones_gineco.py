@@ -1,9 +1,13 @@
+import io
 import json
+import os
 import sqlite3
 from contextlib import closing
+from datetime import datetime
+from email.message import Message
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -530,7 +534,7 @@ def test_selector_de_admision_muestra_y_guarda_opciones(tmp_path, monkeypatch):
 def test_guardar_atencion_persiste_la_salida_y_el_estado_del_documento(
     modo, tmp_path, monkeypatch
 ):
-    from datetime import date, datetime, time
+    from datetime import date, time
     from pathlib import Path
 
     from admission_v15_adapter import DEFAULT_V15_ROOT, _load_v15_modules
@@ -677,3 +681,345 @@ def test_worker_consulta_el_interruptor_y_el_cierre_antes_de_cada_envio():
     app.app_settings[enlace.PREFERENCIA_ENVIO] = True
     app._shutdown_complete = True
     assert not puede_entregar()
+
+
+def respuesta(codigo, cuerpo=b""):
+    return HTTPError(
+        "https://ficticio.invalid", codigo, "Ficticia", Message(), io.BytesIO(cuerpo)
+    )
+
+
+class Consultorio:
+    """Stands in for Gynecology: answers with the error set for each visit."""
+
+    def __init__(self, **errores):
+        self.errores = {int(visita[1:]): error for visita, error in errores.items()}
+        self.intentos = []
+        self.recibidas = []
+
+    def __call__(self, sobre):
+        datos = json.loads(sobre)
+        self.intentos.append(datos["visita"])
+        error = self.errores.get(datos["visita"])
+        if error is not None:
+            raise error() if callable(error) else error
+        self.recibidas.append(datos)
+
+    @property
+    def visitas(self):
+        return [datos["visita"] for datos in self.recibidas]
+
+
+@pytest.fixture
+def cuatro(cola):
+    cola.execute("DELETE FROM atenciones")
+    for visita in (1, 2, 3, 4):
+        cola.execute("INSERT INTO atenciones(id,estado) VALUES (?,'ACTIVA')", (visita,))
+        enlace.encolar(cola, visita, "GINECOLOGIA", paciente())
+    cola.commit()
+    return cola
+
+
+def test_las_pruebas_nunca_ven_el_enlace_real():
+    assert not [nombre for nombre in os.environ if nombre.upper().startswith("GINECO")]
+    assert not enlace.habilitada()
+
+
+def test_un_rechazo_aparta_solo_a_esa_paciente(cuatro):
+    falta = rb'{"code":"P0001","message":"Falta el tel\u00e9fono.\n"}'
+    consultorio = Consultorio(v1=lambda: respuesta(400, falta))
+    original = cuatro.execute(
+        "SELECT sobre FROM gineco_envio WHERE visita=1"
+    ).fetchone()[0]
+
+    assert enlace.entregar_pendientes(cuatro, consultorio) == 3
+    assert consultorio.visitas == [2, 3, 4]
+
+    sobre, motivo, cuando = cuatro.execute(
+        "SELECT sobre,rechazo,rechazado_en FROM gineco_envio WHERE visita=1"
+    ).fetchone()
+    assert sobre == original
+    assert motivo == "Falta el teléfono."
+    assert cuando
+    assert not cuatro.in_transaction
+
+    for _ in range(20):
+        assert enlace.entregar_pendientes(cuatro, consultorio) == 0
+    assert consultorio.intentos == [1, 2, 3, 4]
+
+    consultorio.errores.clear()
+    enlace.encolar(cuatro, 1, "GINECOLOGIA", dict(paciente(), Teléfono="8095550101"))
+    assert enlace.entregar_pendientes(cuatro, consultorio) == 1
+    corregida = consultorio.recibidas[-1]
+    assert corregida["campos"]["telefono"] == "8095550101"
+    assert corregida["id"] == json.loads(original)["id"]
+    assert cuatro.execute(
+        "SELECT sobre,rechazo,rechazado_en FROM gineco_envio WHERE visita=1"
+    ).fetchone() == (None, None, None)
+
+
+@pytest.mark.parametrize("codigo", [400, 409, 410, 413, 422, 499])
+def test_los_demas_4xx_son_un_rechazo_de_la_paciente(cuatro, codigo):
+    consultorio = Consultorio(v2=lambda: respuesta(codigo, b"<html>"))
+    assert enlace.entregar_pendientes(cuatro, consultorio) == 3
+    assert consultorio.visitas == [1, 3, 4]
+    motivo = cuatro.execute(
+        "SELECT rechazo FROM gineco_envio WHERE visita=2"
+    ).fetchone()[0]
+    assert str(codigo) in motivo
+
+
+@pytest.mark.parametrize(
+    "fallo",
+    [
+        *(lambda codigo=codigo: respuesta(codigo) for codigo in (401, 403, 404, 405)),
+        *(lambda codigo=codigo: respuesta(codigo) for codigo in (408, 429)),
+        *(lambda codigo=codigo: respuesta(codigo) for codigo in (500, 502, 503, 504)),
+        *(lambda codigo=codigo: respuesta(codigo) for codigo in (201, 302)),
+        lambda: URLError(OSError("sin red")),
+        TimeoutError,
+        ConnectionResetError,
+    ],
+    ids=[
+        *("401", "403", "404", "405", "408", "429"),
+        *("500", "502", "503", "504", "201", "302"),
+        *("sin-red", "tiempo-agotado", "conexion-cortada"),
+    ],
+)
+def test_un_fallo_del_enlace_detiene_la_vuelta_y_conserva_el_orden(cuatro, fallo):
+    antes = cuatro.execute("SELECT * FROM gineco_envio WHERE visita>1").fetchall()
+    consultorio = Consultorio(v2=fallo)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            enlace.entregar_pendientes(cuatro, consultorio)
+    assert consultorio.intentos == [1, 2, 2]
+    assert (
+        cuatro.execute("SELECT * FROM gineco_envio WHERE visita>1").fetchall() == antes
+    )
+    consultorio.errores.clear()
+    assert enlace.entregar_pendientes(cuatro, consultorio) == 3
+    assert consultorio.visitas == [1, 2, 3, 4]
+
+
+def test_un_rechazo_previo_al_corte_de_red_queda_guardado(cuatro):
+    consultorio = Consultorio(v1=lambda: respuesta(422), v3=TimeoutError)
+    with pytest.raises(TimeoutError):
+        enlace.entregar_pendientes(cuatro, consultorio)
+    assert cuatro.execute(
+        "SELECT visita,sobre IS NULL,rechazo IS NULL FROM gineco_envio ORDER BY visita"
+    ).fetchall() == [(1, 0, 0), (2, 1, 1), (3, 0, 1), (4, 0, 1)]
+
+
+def test_mas_rechazos_que_una_vuelta_no_tapan_la_cola(cola):
+    cola.execute("DELETE FROM atenciones")
+    for visita in range(1, 62):
+        cola.execute("INSERT INTO atenciones(id,estado) VALUES (?,'ACTIVA')", (visita,))
+        enlace.encolar(cola, visita, "GINECOLOGIA", paciente())
+    consultorio = Consultorio(
+        **{f"v{visita}": lambda: respuesta(400) for visita in range(1, 61)}
+    )
+    assert enlace.entregar_pendientes(cola, consultorio) == 0
+    assert enlace.entregar_pendientes(cola, consultorio) == 1
+    assert consultorio.visitas == [61]
+
+
+def test_una_correccion_durante_el_envio_no_hereda_el_rechazo(cuatro):
+    def corregida_mientras_se_enviaba():
+        enlace.encolar(
+            cuatro, 1, "GINECOLOGIA", dict(paciente(), Teléfono="8095550101")
+        )
+        return respuesta(400)
+
+    consultorio = Consultorio(v1=corregida_mientras_se_enviaba)
+    assert enlace.entregar_pendientes(cuatro, consultorio) == 3
+    consultorio.errores.clear()
+    assert enlace.entregar_pendientes(cuatro, consultorio) == 1
+    assert consultorio.recibidas[-1]["campos"]["telefono"] == "8095550101"
+
+
+@pytest.mark.parametrize(
+    ("cuerpo", "motivo"),
+    [
+        (b'{"message":"  NSS\\n repetido "}', "NSS repetido"),
+        (json.dumps({"message": "x" * 900}).encode(), "x" * 300),
+        *(
+            (cuerpo, "Ginecología no aceptó los datos (respuesta 400).")
+            for cuerpo in (b"", b"<html>", b"[]", b'"x"', b'{"message":null}', b"\xff")
+        ),
+    ],
+)
+def test_motivo_del_rechazo(cuerpo, motivo):
+    assert enlace.motivo_del_rechazo(respuesta(400, cuerpo)) == motivo
+
+
+def test_el_transporte_entrega_el_motivo_sin_usar_la_red(cuatro, monkeypatch):
+    monkeypatch.setenv("GINECO_CLAVE_PUBLICA", "sb_publishable_control")
+    salida = Mock()
+    salida.open.side_effect = lambda *_a, **_k: (_ for _ in ()).throw(
+        respuesta(400, b'{"message":"Falta el nombre."}')
+    )
+    monkeypatch.setattr(enlace, "build_opener", lambda *_args: salida)
+    assert enlace.entregar_pendientes(cuatro) == 0
+    assert salida.open.call_count == 4
+    assert cuatro.execute(
+        "SELECT DISTINCT rechazo FROM gineco_envio WHERE sobre IS NOT NULL"
+    ).fetchall() == [("Falta el nombre.",)]
+
+
+@pytest.mark.parametrize(
+    "tabla",
+    [
+        "visita INTEGER PRIMARY KEY, sobre TEXT",
+        "visita INTEGER PRIMARY KEY, sobre TEXT, modo TEXT NOT NULL DEFAULT 'Solo enviar'",
+        """visita INTEGER PRIMARY KEY REFERENCES atenciones(id) ON DELETE CASCADE,
+           sobre TEXT, modo TEXT NOT NULL DEFAULT 'Solo enviar', ultimo_sobre TEXT""",
+    ],
+    ids=["primera", "con-modo", "1.3.29"],
+)
+def test_una_cola_de_otra_version_abre_sin_perder_sobres(tabla):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(f"""
+            CREATE TABLE atenciones(id INTEGER PRIMARY KEY, estado TEXT, hoja TEXT);
+            INSERT INTO atenciones VALUES
+                (1,'ACTIVA','GINECOLOGIA'),(2,'ACTIVA','GINECOLOGIA'),(3,'ACTIVA','GINECOLOGIA');
+            CREATE TABLE gineco_envio({tabla});
+        """)
+        sobres = [
+            (visita, enlace.crear_sobre(visita, paciente())) for visita in (1, 2, 3)
+        ]
+        db.executemany("INSERT INTO gineco_envio(visita,sobre) VALUES (?,?)", sobres)
+        db.commit()
+        enlace.preparar_bandeja(db)
+        enlace.preparar_bandeja(db)
+        assert (
+            db.execute(
+                "SELECT visita,sobre FROM gineco_envio ORDER BY visita"
+            ).fetchall()
+            == sobres
+        )
+        consultorio = Consultorio(v1=lambda: respuesta(400))
+        assert enlace.entregar_pendientes(db, consultorio) == 2
+        assert consultorio.recibidas == [json.loads(sobre) for _, sobre in sobres[1:]]
+        # The previous version still reads and writes this table after a downgrade.
+        db.execute(
+            """INSERT INTO gineco_envio(visita,sobre,modo) VALUES (1,'{}','Solo enviar')
+               ON CONFLICT(visita) DO UPDATE SET sobre=excluded.sobre,modo=excluded.modo"""
+        )
+
+
+def test_los_rechazos_se_ven_se_corrigen_y_se_reenvian(tmp_path, monkeypatch):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QPushButton
+
+    from ADMISION_PYSIDE6_V15 import qt_compat
+    from tests.test_admission_initial_layout_20260822 import _build_admission_widget
+
+    qt, shell, stack, _billing, widget = _build_admission_widget(
+        tmp_path, monkeypatch, host_theme_is_dark=True
+    )
+    admision = widget.admission
+    local = admision.db._database
+    consultorio = Consultorio(
+        v1=lambda: respuesta(400, b'{"message":"Falta el telefono."}'),
+        v3=lambda: respuesta(422, b'{"message":"NSS repetido."}'),
+    )
+    monkeypatch.setattr(
+        type(local),
+        "enviar_derivaciones_pendientes",
+        lambda db, puede: _entregar_con(db, consultorio, puede),
+    )
+    monkeypatch.setattr(admision.db._runtime, "require_write", lambda *_a, **_k: None)
+
+    def esperar(texto):
+        for _ in range(100):
+            QTest.qWait(50)
+            if boton.isVisible() is bool(texto):
+                break
+        assert (boton.isVisible() and boton.text()) == (texto or False)
+
+    def vuelta():
+        admision._start_worker(admision._entregar_ginecologia).join(10)
+
+    def tabla():
+        ventana = admision.rechazos_gineco_win
+        return ventana.findChild(qt_compat.Treeview)
+
+    def filas():
+        arbol = tabla()
+        return [arbol.item(item, "values") for item in arbol.get_children()]
+
+    try:
+        shell.resize(1600, 900)
+        stack.setCurrentWidget(widget)
+        shell.show()
+        admision.app_settings[enlace.PREFERENCIA] = enlace.SOLO_ENVIAR
+        admision.app_settings[enlace.PREFERENCIA_ENVIO] = True
+        ahora = datetime(2026, 11, 18, 10)
+        turno = {
+            "fecha_base": ahora.date(),
+            "turno_codigo": "8AM_8AM",
+            "representante": "OPERADOR PRUEBA",
+            "inicio_real_dt": ahora,
+            "administrative_override": True,
+        }
+        registradas = {}
+        for visita in (1, 2, 3, 4):
+            datos = dict(
+                paciente("10:15"),
+                Nombre=f"PACIENTE FICTICIA {visita}",
+                Sexo="Femenino",
+                Fecha="18/11/2026",
+                Edad_num=30,
+                Hoja="GINECOLOGIA",
+            )
+            registradas[local.guardar_atencion(datos, "GINECOLOGIA", turno)] = datos
+        assert list(registradas) == [1, 2, 3, 4]
+        QTest.qWait(60)
+        boton = admision.boton_rechazos_gineco
+        assert not boton.isVisible()
+
+        vuelta()
+        assert consultorio.visitas == [2, 4]
+        esperar("Rechazadas por Ginecología (2)")
+        assert "no aceptó 2" in admision.status_var.get()
+
+        boton.click()
+        QTest.qWait(60)
+        assert [(fila[0], fila[1], fila[4]) for fila in filas()] == [
+            ("1", "PACIENTE FICTICIA 1", "Falta el telefono."),
+            ("3", "PACIENTE FICTICIA 3", "NSS repetido."),
+        ]
+
+        local.actualizar_atencion_especifica(
+            1,
+            dict(registradas[1], Teléfono="8095550101"),
+            motivo="Completar el telefono",
+        )
+        tabla().selectAll()
+        reenviar = next(
+            b
+            for b in admision.rechazos_gineco_win.findChildren(QPushButton)
+            if b.text() == "Reenviar"
+        )
+        del consultorio.errores[1]
+        reenviar.click()
+        esperar("")
+        assert filas() == []
+
+        vuelta()
+        assert consultorio.visitas == [2, 4, 1]
+        assert consultorio.recibidas[-1]["campos"]["telefono"] == "8095550101"
+        esperar("Rechazadas por Ginecología (1)")
+        assert [fila[0] for fila in filas()] == ["3"]
+    finally:
+        widget.shutdown()
+        shell.close()
+        shell.deleteLater()
+        qt.processEvents()
+
+
+def _entregar_con(db, consultorio, puede_entregar):
+    with closing(db._connect()) as conn:
+        return enlace.entregar_pendientes(
+            conn, consultorio, puede_entregar=puede_entregar
+        )

@@ -16,6 +16,11 @@ blocked_connections = []
 # processes, which do not load this file, cannot leave the computer either.
 os.environ["PGHOSTADDR"] = "127.0.0.1"
 
+# On a linked station these name the real Gynecology system. Dropped unread, so
+# neither a test nor its child processes can send anything there.
+for _name in [name for name in os.environ if name.upper().startswith("GINECO")]:
+    del os.environ[_name]
+
 _open_connection = psycopg2._connect
 
 
