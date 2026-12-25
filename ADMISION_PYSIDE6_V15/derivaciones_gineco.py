@@ -30,8 +30,8 @@ ENVIAR_E_IMPRIMIR = "Enviar e imprimir"
 MODOS = (SOLO_IMPRIMIR, SOLO_ENVIAR, ENVIAR_E_IMPRIMIR)
 PREFERENCIA = "gineco_modo_salida"
 PREFERENCIA_ENVIO = "gineco_envio_activo"
-# 4xx answers about the link or its key, the same for every patient.
-FALLOS_DEL_ENLACE = frozenset({401, 403, 408, 429})
+# 4xx answers about the link, its address or its key, the same for every patient.
+FALLOS_DEL_ENLACE = frozenset({401, 403, 404, 405, 408, 429})
 
 
 def modo_configurado(preferencias):

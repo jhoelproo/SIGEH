@@ -758,7 +758,7 @@ def test_un_rechazo_aparta_solo_a_esa_paciente(cuatro):
     ).fetchone() == (None, None, None)
 
 
-@pytest.mark.parametrize("codigo", [400, 404, 409, 410, 413, 422, 499])
+@pytest.mark.parametrize("codigo", [400, 409, 410, 413, 422, 499])
 def test_los_demas_4xx_son_un_rechazo_de_la_paciente(cuatro, codigo):
     consultorio = Consultorio(v2=lambda: respuesta(codigo, b"<html>"))
     assert enlace.entregar_pendientes(cuatro, consultorio) == 3
@@ -772,7 +772,8 @@ def test_los_demas_4xx_son_un_rechazo_de_la_paciente(cuatro, codigo):
 @pytest.mark.parametrize(
     "fallo",
     [
-        *(lambda codigo=codigo: respuesta(codigo) for codigo in (401, 403, 408, 429)),
+        *(lambda codigo=codigo: respuesta(codigo) for codigo in (401, 403, 404, 405)),
+        *(lambda codigo=codigo: respuesta(codigo) for codigo in (408, 429)),
         *(lambda codigo=codigo: respuesta(codigo) for codigo in (500, 502, 503, 504)),
         *(lambda codigo=codigo: respuesta(codigo) for codigo in (201, 302)),
         lambda: URLError(OSError("sin red")),
@@ -780,7 +781,8 @@ def test_los_demas_4xx_son_un_rechazo_de_la_paciente(cuatro, codigo):
         ConnectionResetError,
     ],
     ids=[
-        *("401", "403", "408", "429", "500", "502", "503", "504", "201", "302"),
+        *("401", "403", "404", "405", "408", "429"),
+        *("500", "502", "503", "504", "201", "302"),
         *("sin-red", "tiempo-agotado", "conexion-cortada"),
     ],
 )
