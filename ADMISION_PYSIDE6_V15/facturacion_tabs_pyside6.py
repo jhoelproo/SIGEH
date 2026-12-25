@@ -2588,6 +2588,10 @@ class DatabaseManager:
                 conn, puede_entregar=puede_entregar
             )
 
+    def listar_rechazos_ginecologia(self):
+        with closing(self._connect()) as conn:
+            return derivaciones_gineco.rechazadas(conn)
+
     def reenviar_a_ginecologia(self, atencion_id, *, preferencias, usuario="", global_attention_id=""):
         modo = derivaciones_gineco.modo_efectivo(preferencias)
         if not derivaciones_gineco.requiere_envio(modo):
@@ -7123,7 +7127,13 @@ class App:
         )
         self.section_patient_label.grid(row=0, column=0, sticky="w")
         self.boton_historial = tb.Button(title_row, text="Historial", command=self.abrir_historial, width=20, bootstyle=INFO)
-        self.boton_historial.grid(row=0, column=1, sticky="e")
+        self.boton_historial.grid(row=0, column=2, sticky="e")
+        self.boton_rechazos_gineco = tb.Button(
+            title_row, text="Rechazadas por Ginecología", bootstyle=WARNING,
+            command=self.abrir_rechazos_ginecologia,
+        )
+        self.boton_rechazos_gineco.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self.boton_rechazos_gineco.grid_remove()
         sep = ttk.Separator(self.frame, orient="horizontal")
         sep.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 14))
 
@@ -7348,10 +7358,12 @@ class App:
         self.configuracion_interna_win = None
         self.salida_pendiente_win = None
         self.trabajos_salida_win = None
+        self.rechazos_gineco_win = None
         self._output_payloads = {}
         self._output_inflight = set()
         self._output_lock = threading.Lock()
         self._envio_gineco = None
+        self._rechazos_gineco = set()
 
         self.menu_contextual = tk.Menu(self.root, tearoff=0)
         self.menu_contextual.add_command(label="Copiar", command=self._copiar)
@@ -7411,6 +7423,7 @@ class App:
             self._summary_after_id = self.root.after(1800, self._programar_refresco_resumen_en_vivo)
             self._date_after_id = self.root.after(1000, self._actualizar_fecha_actual)
             self.root.after(2200, self._avisar_trabajos_salida_pendientes)
+            self.root.after(2400, self._revisar_rechazos_ginecologia)
             if derivaciones_gineco.habilitada():
                 self.root.after(1000, self._sincronizar_ginecologia)
             self.root.after(2600, self._retry_excel_export_jobs)
@@ -7757,6 +7770,7 @@ class App:
             "edicion_paciente_win",
             "salida_pendiente_win",
             "trabajos_salida_win",
+            "rechazos_gineco_win",
         ):
             try:
                 window = getattr(self, attr, None)
@@ -8343,6 +8357,7 @@ class App:
                 "edicion_paciente_win",
                 "salida_pendiente_win",
                 "trabajos_salida_win",
+                "rechazos_gineco_win",
             ):
                 try:
                     w = getattr(self, attr, None)
@@ -8702,6 +8717,8 @@ class App:
             _set_button_font(self.boton_historial, 10, True)
             self.boton_historial.setStyleSheet(primary_action_qss)
             self.boton_historial.setText("Historial")
+            _set_button_font(self.boton_rechazos_gineco, 10, True)
+            self.boton_rechazos_gineco.setMinimumHeight(profile.button_height)
             try:
                 self.boton_historial.setMinimumHeight(profile.button_height)
                 apply_admission_button_icon(
@@ -11977,6 +11994,115 @@ class App:
         except (OSError, ValueError, sqlite3.Error):
             self._post_to_ui(lambda: self.set_status(
                 "Envío a Ginecología pendiente. Se reintentará automáticamente.", "warning"))
+        self._revisar_rechazos_ginecologia()
+
+    def _revisar_rechazos_ginecologia(self):
+        """Read the rejected deliveries from any thread and show them."""
+        if self._shutdown_complete:
+            return
+        try:
+            filas = self.db.listar_rechazos_ginecologia()
+        except Exception:
+            APP_LOG.exception("No se pudieron consultar los rechazos de Ginecología")
+            return
+        self._post_to_ui(lambda: self._mostrar_rechazos_ginecologia(filas))
+
+    def _mostrar_rechazos_ginecologia(self, filas):
+        rechazos = {(fila["id"], fila["rechazado_en"]) for fila in filas}
+        if rechazos == self._rechazos_gineco:
+            return
+        nuevos = rechazos - self._rechazos_gineco
+        self._rechazos_gineco = rechazos
+        self.boton_rechazos_gineco.setText(f"Rechazadas por Ginecología ({len(filas)})")
+        self.boton_rechazos_gineco.setVisible(bool(filas))
+        if nuevos:
+            self.set_status(
+                f"Ginecología no aceptó {len(nuevos)} admisión(es). "
+                "Vea el motivo en «Rechazadas por Ginecología».",
+                "warning",
+            )
+        if self._ventana_activa(self.rechazos_gineco_win):
+            self.rechazos_gineco_win.cargar_rechazos(filas)
+
+    def abrir_rechazos_ginecologia(self):
+        win = self._crear_toplevel_estable(
+            "Rechazadas por Ginecología", "980x560", "rechazos_gineco_win"
+        )
+        if win is None:
+            return
+        cont = tb.Frame(win, padding=14, style="Root.TFrame")
+        cont.pack(fill="both", expand=True)
+        self._crear_header_ventana(
+            cont,
+            "Admisiones que Ginecología no aceptó",
+            "Corrija los datos con «Editar atención» y luego pulse «Reenviar». "
+            "Las demás admisiones se siguen enviando.",
+        )
+
+        columnas = {
+            "id": ("Atención", 80),
+            "paciente": ("Paciente", 230),
+            "llegada": ("Llegada", 140),
+            "rechazado_en": ("Rechazada", 170),
+            "rechazo": ("Motivo", 320),
+        }
+        tree = ttk.Treeview(
+            cont, columns=tuple(columnas), show="headings", style="Modern.Treeview"
+        )
+        for columna, (titulo, ancho) in columnas.items():
+            tree.heading(columna, text=titulo)
+            tree.column(columna, width=ancho, anchor="w")
+        tree.horizontalHeader().setStretchLastSection(True)
+        # A change in Gynecology can reject many at once: let them go back together.
+        tree.setSelectionMode(tree.SelectionMode.ExtendedSelection)
+        tree.pack(fill="both", expand=True)
+        filas_por_item = {}
+
+        def cargar(filas):
+            elegidas = set(tree.selection())
+            tree.delete(*tree.get_children())
+            filas_por_item.clear()
+            for fila in filas:
+                item = tree.insert(
+                    "",
+                    "end",
+                    iid=str(fila["id"]),
+                    values=(
+                        fila["id"],
+                        fila["nombre"],
+                        f"{fila['fecha']} {fila['hora']}",
+                        datetime.fromisoformat(fila["rechazado_en"]).strftime(
+                            "%d/%m/%Y %I:%M %p"
+                        ),
+                        fila["rechazo"],
+                    ),
+                )
+                filas_por_item[item] = fila
+                if item in elegidas:
+                    for columna in range(tree.columnCount()):
+                        tree.item(tree.rowCount() - 1, columna).setSelected(True)
+            tree.resizeRowsToContents()
+
+        def actualizar():
+            if self._ventana_activa(win):
+                cargar(self.db.listar_rechazos_ginecologia())
+            self._revisar_rechazos_ginecologia()
+
+        win.cargar_rechazos = cargar
+        botones = tb.Frame(cont, style="Root.TFrame")
+        botones.pack(fill="x", pady=(10, 0))
+        if self._puede(CAP_EDIT_RECORDS):
+            tb.Button(
+                botones, text="Reenviar", bootstyle=SUCCESS,
+                command=lambda: self.reenviar_ginecologia_seleccionada(tree, filas_por_item),
+            ).pack(side="left")
+            tb.Button(
+                botones, text="Editar atención",
+                command=lambda: self._abrir_editor_atencion_desde_tree(tree, actualizar),
+            ).pack(side="left", padx=8)
+            botones.layout().addStretch(1)
+        tb.Button(botones, text="Cerrar", command=win.destroy).pack(side="right")
+        cargar(self.db.listar_rechazos_ginecologia())
 
     def actualizar_embarazada(self):
         if service_area.is_pediatric():
@@ -14507,21 +14633,30 @@ class App:
                 "Solo las atenciones de Ginecología se pueden reenviar a Ginecología.",
             )
             return
-        identity = int(row["id"] if row is not None else tree.item(selected[0], "values")[0])
-        global_id = str((row or {}).get("global_attention_id") or "")
+        attentions = [
+            (rows or {}).get(item) or {"id": tree.item(item, "values")[0]} for item in selected
+        ]
         preferences = dict(self.app_settings)
         actor = self._actor_actual()
 
+        def resend():
+            for attention in attentions:
+                self.db.reenviar_a_ginecologia(
+                    int(attention["id"]), preferencias=preferences, usuario=actor,
+                    global_attention_id=str(attention.get("global_attention_id") or ""),
+                )
+
         def completed(_result):
             self._mostrar_notificacion("Reenvío a Ginecología pendiente de entrega.")
+            self._revisar_rechazos_ginecologia()
+
+        def failed(error):
+            self._mostrar_dialogo_modal_unico("Ginecología", str(error))
+            self._revisar_rechazos_ginecologia()
 
         self._ejecutar_en_segundo_plano(
-            "Preparando reenvío a Ginecología…",
-            lambda: self.db.reenviar_a_ginecologia(
-                identity, preferencias=preferences, usuario=actor, global_attention_id=global_id,
-            ),
-            al_terminar=completed,
-            al_error=lambda error: self._mostrar_dialogo_modal_unico("Ginecología", str(error)),
+            "Preparando reenvío a Ginecología…", resend,
+            al_terminar=completed, al_error=failed,
         )
 
     def cargar_tabla(self, tree, filtro):
