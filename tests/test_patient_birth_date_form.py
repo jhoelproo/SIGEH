@@ -23,7 +23,11 @@ def form(qapp, tmp_path, monkeypatch):
     try:
         yield widget.admission
     finally:
+        # Without this its pending timers run inside the next test.
+        widget.shutdown()
         shell.close()
+        shell.deleteLater()
+        _app.processEvents()
 
 
 def _years_ago(years: int) -> date:
