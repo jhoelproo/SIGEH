@@ -20,6 +20,16 @@ APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
 OUTPUT_DIR = APP_DIR / "recibos"
 
+# Letter margins in millimetres, and the smallest scale that still prints the
+# text at the size it had when a 324 mm page was reduced to fit the paper.
+LETTER_FIT = {"side": 6, "edge": 5, "footer": 9, "minScale": 0.87}
+# For receipts that need several sheets, from the most to the least readable.
+SHEET_LAYOUTS = (
+    {"scale": 0.92, "compact": False},
+    {"scale": 0.87, "compact": False},
+    {"scale": 0.87, "compact": True},
+)
+
 CAT_COLORS = {
     "Medicamentos": "#124a9f",
     "Materiales": "#0b8b61",
@@ -228,6 +238,36 @@ def render_html_to_pdf(
     return str(output_path)
 
 
+def _sheet_count(pdf: bytes) -> int:
+    from pypdf import PdfReader
+
+    return len(PdfReader(io.BytesIO(pdf)).pages)
+
+
+def _letter_pdf(page, fit_script: str) -> bytes:
+    """Imprime en carta el recibo ya cargado: en una hoja si cabe, o en las menos posibles."""
+
+    def print_page(layout=None):
+        one_sheet = page.evaluate(fit_script, {**LETTER_FIT, "layout": layout})
+        if layout is None and not one_sheet:
+            return None, 0
+        pdf = page.pdf(print_background=True, prefer_css_page_size=True)
+        return pdf, _sheet_count(pdf)
+
+    pdf, sheets = print_page()
+    if sheets == 1:
+        return pdf
+    # Si por muy poco no cupo, se reparte numerado en vez de dejar una firma suelta.
+    best, fewest = b"", 0
+    for layout in SHEET_LAYOUTS:
+        pdf, sheets = print_page(layout)
+        if not best or sheets < fewest:
+            best, fewest = pdf, sheets
+        if fewest <= 2:
+            break
+    return best
+
+
 class ReceiptPDFRenderer:
     def __init__(
         self,
@@ -245,6 +285,7 @@ class ReceiptPDFRenderer:
         self.template = self.env.get_template("template.html")
         css_path = self.base_dir / "styles.css"
         self._inline_css = css_path.read_text(encoding="utf-8") if css_path.exists() else ""
+        self._letter_fit = (self.base_dir / "letter_fit.js").read_text(encoding="utf-8")
         self._logo_cache: Dict[str, str] = {}
         self._playwright = None
         self._browser = None
@@ -476,13 +517,7 @@ class ReceiptPDFRenderer:
 
         def create_pdf(page) -> None:
             page.set_content(html_content, wait_until="domcontentloaded", timeout=15_000)
-            page.pdf(
-                path=str(output_path),
-                format="Letter",
-                print_background=True,
-                prefer_css_page_size=True,
-                margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
-            )
+            output_path.write_bytes(_letter_pdf(page, self._letter_fit))
 
         if self.persistent:
             self.start()

@@ -1,6 +1,7 @@
+/* letter_fit.js replaces this rule once it knows the scale and the number of sheets. */
 @page {
-  size: 216mm 324mm;
-  margin: 3.8mm 5.4mm 3.8mm 5.4mm;
+  size: 8.5in 11in;
+  margin: 5mm 6mm;
 }
 
 :root {
@@ -42,6 +43,7 @@ body {
   position: relative;
   width: 100%;
   min-height: 0;
+  padding: 0 .4mm; /* Keeps the right-hand borders inside the sheet. */
 }
 
 .preliminary-watermark {
@@ -65,7 +67,7 @@ body {
   justify-content: center;
   gap: 4mm;
   min-height: 7mm;
-  margin: 0 1mm 2.4mm;
+  margin: 0 0 2.4mm;
   padding: 1.2mm 3mm;
   border: .3mm solid;
   border-radius: 1.3mm;
@@ -154,8 +156,6 @@ body {
   letter-spacing: 0;
   line-height: 1.08;
   white-space: normal;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .authorization-line b {
@@ -163,9 +163,10 @@ body {
   margin-top: .5mm;
   color: var(--blue);
   font-size: 9.2pt;
-  line-height: 1;
+  line-height: 1.1;
   letter-spacing: .08pt;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .hospital-heading h2 {
@@ -413,17 +414,17 @@ body {
 .category-card {
   position: relative;
   margin: 0 0 1.35mm 0;
-  padding: 6.4mm 2.3mm .65mm 11.2mm;
+  padding: .85mm 2.3mm .65mm 11.2mm;
   border: .31mm solid var(--blue-line);
   border-radius: 1.8mm;
   background: #ffffff;
+  box-decoration-break: clone;
 }
 
 .category-head {
   position: absolute;
-  top: .85mm;
-  left: 2.6mm;
-  right: 2.6mm;
+  top: 0;
+  left: -8.6mm;
   height: 5.2mm;
   display: flex;
   align-items: center;
@@ -438,16 +439,34 @@ body {
   margin-right: 2.6mm;
   margin-top: .8mm;
   border-radius: 1.35mm;
-  background: var(--accent, var(--blue));
-  color: #ffffff;
+  background: var(--accent, var(--blue)) center / 5.6mm no-repeat;
   box-shadow: 0 .35mm .9mm rgba(0,0,0,.14);
   flex: 0 0 auto;
 }
 
-.category-badge svg {
-  width: 5.6mm;
-  height: 5.6mm;
-  display: block;
+/* Backgrounds, because Chromium leaves out inline drawings when it repeats a table header. */
+.badge-medication {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cg transform='rotate(-42 20 20)'%3E%3Crect x='7' y='13' width='26' height='14' rx='7' fill='none' stroke='white' stroke-width='3'/%3E%3Cpath d='M20 13v14' stroke='white' stroke-width='3'/%3E%3Cpath d='M8 20h12' stroke='white' stroke-width='7' opacity='.25'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+.badge-material {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cg transform='rotate(-38 20 20)'%3E%3Crect x='13' y='4' width='14' height='32' rx='6' fill='none' stroke='white' stroke-width='2.6'/%3E%3Cpath d='M13 15h14M13 25h14M17 10h6M17 20h6M17 30h6' stroke='white' stroke-width='2' stroke-linecap='round'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+.badge-laboratory {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath d='M15 5h10M17 5v10L8 31a3 3 0 0 0 3 4h18a3 3 0 0 0 3-4l-9-16V5' fill='none' stroke='white' stroke-width='2.7' stroke-linejoin='round'/%3E%3Cpath d='M12 28h16' stroke='white' stroke-width='3'/%3E%3Ccircle cx='17' cy='25' r='2' fill='white'/%3E%3Ccircle cx='23' cy='29' r='1.7' fill='white'/%3E%3C/svg%3E");
+}
+
+.badge-imaging {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect x='5' y='7' width='30' height='26' rx='2' fill='none' stroke='white' stroke-width='2.7'/%3E%3Ccircle cx='14' cy='15' r='3' fill='white'/%3E%3Cpath d='M8 29l8-9 6 6 4-4 7 7' fill='none' stroke='white' stroke-width='2.7' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+.badge-procedure {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath d='M10 7v11a9 9 0 0 0 18 0V7M7 7h6M25 7h6M28 23v4a6 6 0 0 0 6 6h1' fill='none' stroke='white' stroke-width='2.7' stroke-linecap='round'/%3E%3Ccircle cx='35' cy='33' r='3' fill='none' stroke='white' stroke-width='2.7'/%3E%3C/svg%3E");
+}
+
+.badge-person {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Ccircle cx='20' cy='11' r='7' fill='white'/%3E%3Cpath d='M7 35c1-10 5-15 13-15s12 5 13 15z' fill='white'/%3E%3Cpath d='M17 24h6v8h-6zM14 27h12' fill='white'/%3E%3C/svg%3E");
 }
 
 .category-head h3 {
@@ -456,6 +475,7 @@ body {
   font-size: 9.8pt;
   line-height: 1;
   font-weight: 900;
+  text-align: left;
   text-transform: uppercase;
   white-space: nowrap;
 }
@@ -502,21 +522,32 @@ body {
   border-bottom: .27mm solid #99b8df;
 }
 
+/* The category name is part of the header, so every sheet repeats it. */
+.items-table .category-title th {
+  position: relative;
+  height: 5.55mm;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.description-width { width: 48%; }
+.quantity-width { width: 11%; }
+.amount-width { width: 20.5%; }
+
 .description-col {
-  width: 48%;
   text-align: left;
   overflow-wrap: anywhere;
 }
 
 .quantity-col {
-  width: 11%;
   text-align: center;
   white-space: nowrap;
 }
 
 .price-col,
 .total-col {
-  width: 20.5%;
   text-align: center;
   white-space: nowrap;
 }
@@ -571,9 +602,9 @@ body {
    ========================================================= */
 .billing-summary {
   display: grid;
-  grid-template-columns: 47% 53%;
+  grid-template-columns: minmax(0, 47fr) minmax(0, 53fr);
   column-gap: 4mm;
-  margin: 2mm 2mm 2.3mm 2mm;
+  margin: 2mm 0 2.3mm;
   align-items: stretch;
 }
 
@@ -632,6 +663,8 @@ body {
 
 .grand-total-card {
   position: relative;
+  display: flex;
+  flex-direction: column;
   min-height: 35mm;
   overflow: hidden;
   padding: 3mm 5mm 3.4mm 5mm;
@@ -656,7 +689,8 @@ body {
 .grand-total-value {
   position: relative;
   z-index: 1;
-  margin-top: 5.1mm;
+  margin: auto 0;
+  padding: 2mm 0;
   color: #ffffff;
   font-size: 31.5pt;
   line-height: .95;
@@ -684,7 +718,7 @@ body {
   grid-template-columns: 32% 33% 35%;
   min-height: 17.5mm;
   padding: 2.3mm 3.4mm;
-  margin: 0 1mm 2.1mm 1mm;
+  margin: 0 0 2.1mm;
   border: .31mm solid var(--blue-line);
   border-radius: 1.8mm;
   background: #ffffff;
@@ -824,6 +858,18 @@ body {
     break-inside: avoid;
     page-break-inside: avoid;
   }
+
+  /* No sheet starts with a lone subtotal, nor holds only the total and the signature. */
+  .items-table tbody tr:first-child {
+    break-after: avoid;
+  }
+
+  .items-table tbody tr:last-child,
+  .subtotal-strip,
+  .billing-summary,
+  .signature-card {
+    break-before: avoid;
+  }
 }
 
 /* =========================================================
@@ -933,4 +979,97 @@ body {
 .patient-identifier span {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* =========================================================
+   COMPACT RECEIPT
+   letter_fit.js uses it only when it saves a sheet. The subtotal
+   moves up to the line of the category name.
+   ========================================================= */
+.compact .header {
+  min-height: 0;
+  padding-bottom: 1.6mm;
+  margin-bottom: 2mm;
+}
+
+.compact .document-state-banner {
+  min-height: 6mm;
+  padding: .6mm 3mm;
+  margin-bottom: 1.6mm;
+}
+
+.compact .receipt-card {
+  min-height: 0;
+  padding-top: 2mm;
+  padding-bottom: 2mm;
+}
+
+.compact .receipt-date-label {
+  margin-top: 1.4mm;
+}
+
+.compact .patient-card {
+  padding-top: 1.8mm;
+  padding-bottom: 1.8mm;
+  margin-bottom: 1.8mm;
+}
+
+.compact .section-heading {
+  margin-bottom: 1.4mm;
+}
+
+.compact .patient-grid {
+  min-height: 0;
+}
+
+.compact .patient-divider {
+  padding-bottom: 1.2mm;
+}
+
+.compact .patient-field + .patient-field {
+  margin-top: 1.2mm;
+}
+
+.compact .category-card {
+  padding-bottom: 1mm;
+  margin-bottom: 1.1mm;
+}
+
+.compact .subtotal-strip {
+  position: absolute;
+  top: .75mm;
+  right: 2.3mm;
+  margin: 0;
+}
+
+.compact .items-table .column-titles th,
+.compact .items-table td {
+  padding-top: .42mm;
+  padding-bottom: .42mm;
+}
+
+.compact .billing-summary {
+  margin-top: 1.6mm;
+  margin-bottom: 1.6mm;
+}
+
+.compact .summary-card,
+.compact .grand-total-card {
+  min-height: 0;
+}
+
+.compact .summary-card {
+  padding-top: 1.8mm;
+  padding-bottom: 1.8mm;
+}
+
+.compact .summary-line {
+  min-height: 3.7mm;
+}
+
+.compact .signature-card {
+  min-height: 14mm;
+  padding-top: 1.4mm;
+  padding-bottom: 1.4mm;
+  margin-bottom: 0;
 }
