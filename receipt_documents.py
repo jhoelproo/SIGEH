@@ -15,6 +15,10 @@ STORAGE_SNAPSHOT = "SNAPSHOT"
 STORAGE_HYBRID = "HYBRID"
 STORAGE_MODES = (STORAGE_LEGACY, STORAGE_SNAPSHOT, STORAGE_HYBRID)
 RECEIPT_TEMPLATE_VERSION = "receipt_html_v1"
+# Goes in the name of the PDFs each station keeps. Raise it when the receipt changes
+# its look, so they are drawn again. The version above is stored with every receipt
+# and older programs reject one they do not know.
+RECEIPT_LAYOUT_REVISION = 2
 RECEIPT_SNAPSHOT_SCHEMA_VERSION = 2
 
 

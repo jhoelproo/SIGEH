@@ -226,6 +226,7 @@ from admission_database_import import (
 )
 from private_insurance_exporter import validate_export_payload
 from receipt_documents import (
+    RECEIPT_LAYOUT_REVISION,
     RECEIPT_TEMPLATE_VERSION,
     ReceiptDocumentError,
     SnapshotHashError,
@@ -13722,7 +13723,7 @@ def _receipt_snapshot_cache_path(document_record):
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / (
         f"recibo_{receipt_number}_v{version}_{short_hash}"
-        f"_t{template_tag}.pdf"
+        f"_t{template_tag}_l{RECEIPT_LAYOUT_REVISION}.pdf"
     )
 
 
